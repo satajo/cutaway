@@ -391,7 +391,7 @@ fn module_element(module: &DiscoveredModule) -> Element {
 }
 
 pub(crate) fn module_id(module: &DiscoveredModule) -> ElementId {
-    ElementId::new(format!("package:{}", module.path)).expect("a module path is never empty")
+    ElementId::package(&ElementName::new(&module.path).expect("a module path is never empty"))
 }
 
 #[cfg(test)]

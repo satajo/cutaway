@@ -314,7 +314,7 @@ impl Nodes {
             .iter()
             .map(|dir| {
                 let id = fusion.directories.get(dir).map_or_else(
-                    || ElementId::new(*dir).expect("a directory below the root is never empty"),
+                    || ElementId::path(dir).expect("a directory below the root is never empty"),
                     |index| id_of(*index),
                 );
                 ((*dir).to_owned(), id)
@@ -327,7 +327,7 @@ impl Nodes {
                 let id = match (fusion.dissolved.get(path), fusion.files.get(path)) {
                     (Some(directory), _) => directories[*directory].clone(),
                     (None, Some(index)) => id_of(*index),
-                    (None, None) => ElementId::new(*path).expect("a source path is never empty"),
+                    (None, None) => ElementId::path(path).expect("a source path is never empty"),
                 };
                 ((*path).to_owned(), id)
             })

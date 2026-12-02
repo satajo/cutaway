@@ -49,14 +49,14 @@ pub fn provisional_id(
     name: &ElementName,
 ) -> Result<ElementId, ProvisionalIdError> {
     let inside = || parent.ok_or(ProvisionalIdError::MissingParent { kind });
-    let id = match kind {
-        SemanticKind::Project => return Err(ProvisionalIdError::Whole),
-        SemanticKind::Package => format!("package:{name}"),
-        SemanticKind::Module => format!("{}/{name}", inside()?),
-        SemanticKind::Function => format!("{}#function:{name}", inside()?),
-        SemanticKind::Type => format!("{}#type:{name}", inside()?),
-    };
-    Ok(ElementId::new(id).expect("a name is never empty"))
+    match kind {
+        SemanticKind::Project => Err(ProvisionalIdError::Whole),
+        SemanticKind::Package => Ok(ElementId::package(name)),
+        SemanticKind::Module => Ok(ElementId::nested(inside()?, name)),
+        SemanticKind::Function | SemanticKind::Type => {
+            Ok(ElementId::declaration(inside()?.as_str(), kind, name))
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]

@@ -1134,6 +1134,7 @@ name = "cutaway-e2e"
 version = "0.1.0"
 dependencies = [
  "cucumber",
+ "cutaway-analyzer-go",
  "cutaway-analyzer-rust",
  "cutaway-analyzer-typescript",
  "cutaway-architecture",

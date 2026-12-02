@@ -215,7 +215,7 @@ impl ModuleCatalog {
                 Some(s) if s.is_empty() => {
                     package_id(&packages[package.expect("a src/ tree lies within a package")])
                 }
-                _ => ElementId::new(path).expect("a source path is never empty"),
+                _ => ElementId::path(path).expect("a source path is never empty"),
             };
 
             let expansion = segments.as_ref().filter(|s| !s.is_empty()).and_then(|_| {

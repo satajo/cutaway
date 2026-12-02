@@ -405,7 +405,7 @@ fn package_element(package: &DiscoveredPackage) -> Element {
 }
 
 pub(crate) fn package_id(package: &DiscoveredPackage) -> ElementId {
-    ElementId::new(format!("package:{}", package.name)).expect("a package name is never empty")
+    ElementId::package(&ElementName::new(&package.name).expect("a package name is never empty"))
 }
 
 fn text_of(node: tree_sitter::Node<'_>, text: &str) -> String {

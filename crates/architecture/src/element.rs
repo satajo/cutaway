@@ -3,19 +3,68 @@ use std::fmt;
 
 /// Identifies an [`Element`] within one [`crate::ArchitectureGraph`].
 ///
-/// Ids are opaque: the producer of a graph chooses the scheme, consumers only
-/// compare them. Comparing graphs of the same project across versions relies
-/// on the producer deriving ids deterministically from the sources.
+/// An id derives only from source paths, kinds and names, so the graphs of two
+/// versions of one project align on their ids. Every form has a constructor
+/// of its own:
+///
+/// `project:<name>` is the inspected project.
+/// `package:<name>` is a package, named alone whatever holds it.
+/// `<path>` is a directory or a file, by its path in the source tree.
+/// `<file>#<kind>:<name>` is a declaration, by the path of the file it is
+/// written in, its kind and its name.
+/// `<parent>/<name>` is a boundary named under the id of the boundary that
+/// holds it, the way a path names an entry of its directory.
+///
+/// Consumers only compare ids and never read them apart.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ElementId(String);
 
 impl ElementId {
+    /// Takes an id minted before, whole: one read back from storage or
+    /// written out in full.
     pub fn new(id: impl Into<String>) -> Result<Self, InvalidElementId> {
         let id = id.into();
         if id.is_empty() {
             return Err(InvalidElementId::Empty);
         }
         Ok(Self(id))
+    }
+
+    #[must_use]
+    pub fn project(name: &ElementName) -> Self {
+        Self(format!("project:{name}"))
+    }
+
+    #[must_use]
+    pub fn package(name: &ElementName) -> Self {
+        Self(format!("package:{name}"))
+    }
+
+    /// A directory or a file of the source tree.
+    pub fn path(path: &str) -> Result<Self, InvalidElementId> {
+        Self::new(path)
+    }
+
+    /// What a language declares inside the file at `file`. The path and the
+    /// kind keep same-named declarations of different files, or of different
+    /// namespaces of one file, apart. The name is the one the declaration is
+    /// told apart by within its file, which for a member qualifies it with
+    /// the declaration that holds it.
+    #[must_use]
+    pub fn declaration(file: &str, kind: SemanticKind, name: &ElementName) -> Self {
+        let tag = match kind {
+            SemanticKind::Project => "project",
+            SemanticKind::Package => "package",
+            SemanticKind::Module => "module",
+            SemanticKind::Function => "function",
+            SemanticKind::Type => "type",
+        };
+        Self(format!("{file}#{tag}:{name}"))
+    }
+
+    #[must_use]
+    pub fn nested(parent: &ElementId, name: &ElementName) -> Self {
+        Self(format!("{parent}/{name}"))
     }
 
     #[must_use]
@@ -374,6 +423,57 @@ mod tests {
     #[test]
     fn an_element_id_must_not_be_empty() {
         assert_eq!(ElementId::new(""), Err(InvalidElementId::Empty));
+    }
+
+    #[test]
+    fn a_project_id_names_the_project() {
+        assert_eq!(ElementId::project(&name("cutaway")), id("project:cutaway"));
+    }
+
+    #[test]
+    fn a_package_id_names_the_package_alone() {
+        assert_eq!(
+            ElementId::package(&name("cutaway-architecture")),
+            id("package:cutaway-architecture")
+        );
+    }
+
+    #[test]
+    fn a_path_id_is_the_path_itself() {
+        assert_eq!(
+            ElementId::path("crates/architecture/src/element.rs"),
+            Ok(id("crates/architecture/src/element.rs"))
+        );
+    }
+
+    #[test]
+    fn a_path_id_needs_a_path() {
+        assert_eq!(ElementId::path(""), Err(InvalidElementId::Empty));
+    }
+
+    #[test]
+    fn a_declaration_id_names_its_file_its_kind_and_its_name() {
+        let file = "src/element.rs";
+        assert_eq!(
+            [
+                ElementId::declaration(file, SemanticKind::Module, &name("tests")),
+                ElementId::declaration(file, SemanticKind::Function, &name("id")),
+                ElementId::declaration(file, SemanticKind::Type, &name("ElementId")),
+            ],
+            [
+                id("src/element.rs#module:tests"),
+                id("src/element.rs#function:id"),
+                id("src/element.rs#type:ElementId"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_nested_id_appends_its_name_to_the_id_of_its_parent() {
+        assert_eq!(
+            ElementId::nested(&id("package:cutaway"), &name("planning")),
+            id("package:cutaway/planning")
+        );
     }
 
     #[test]

@@ -118,13 +118,15 @@ fn declared(
         .child_by_field_name("name")?
         .utf8_text(text.as_bytes())
         .expect("node ranges lie within the parsed text");
+    let exported = name.chars().next().is_some_and(char::is_uppercase);
+    let name = ElementName::new(name).expect("a parsed identifier is never empty");
     Some(Declaration {
         element: Element::semantic(
-            declaration_id(path, kind, name),
+            ElementId::declaration(path.as_str(), kind, &name),
             kind,
-            ElementName::new(name).expect("a parsed identifier is never empty"),
+            name,
         ),
-        exported: name.chars().next().is_some_and(char::is_uppercase),
+        exported,
         span: node.byte_range(),
     })
 }
@@ -151,10 +153,11 @@ pub fn nested(
         let holder_name = extended.element.primary_name().as_str();
         found.push(NestedDeclaration {
             element: Element::semantic(
-                declaration_id(
-                    path,
+                ElementId::declaration(
+                    path.as_str(),
                     SemanticKind::Function,
-                    &format!("{holder_name}.{method_name}"),
+                    &ElementName::new(format!("{holder_name}.{method_name}"))
+                        .expect("a qualified name is never empty"),
                 ),
                 SemanticKind::Function,
                 ElementName::new(&method_name).expect("a parsed identifier is never empty"),
@@ -270,18 +273,4 @@ fn receiver_type(method: tree_sitter::Node<'_>) -> Option<tree_sitter::Node<'_>>
         base = base.child_by_field_name("type")?;
     }
     (base.kind() == "type_identifier").then_some(base)
-}
-
-/// Declaration ids embed the path and the kind so that same-named
-/// declarations in different files, or in different namespaces of the same
-/// file, stay distinct.
-fn declaration_id(path: &SourcePath, kind: SemanticKind, name: &str) -> ElementId {
-    let tag = match kind {
-        SemanticKind::Project => "project",
-        SemanticKind::Package => "package",
-        SemanticKind::Module => "module",
-        SemanticKind::Function => "function",
-        SemanticKind::Type => "type",
-    };
-    ElementId::new(format!("{path}#{tag}:{name}")).expect("the id embeds a non-empty path")
 }

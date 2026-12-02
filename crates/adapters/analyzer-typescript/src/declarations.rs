@@ -88,10 +88,11 @@ pub fn nested(
                 continue;
             };
             let name = text_of(name, text);
-            let id = declaration_id(
-                path,
+            let id = ElementId::declaration(
+                path.as_str(),
                 SemanticKind::Function,
-                &format!("{class_name}.{name}"),
+                &ElementName::new(format!("{class_name}.{name}"))
+                    .expect("a qualified name is never empty"),
             );
             if !seen.insert(id.clone()) {
                 continue;
@@ -539,27 +540,14 @@ fn declaration(
     exported: bool,
     span: Range<usize>,
 ) -> Declaration {
+    let name = ElementName::new(name).expect("a parsed identifier is never empty");
     Declaration {
         element: Element::semantic(
-            declaration_id(path, kind, name),
+            ElementId::declaration(path.as_str(), kind, &name),
             kind,
-            ElementName::new(name).expect("a parsed identifier is never empty"),
+            name,
         ),
         exported,
         span,
     }
-}
-
-/// Declaration ids embed the path and the kind so that same-named
-/// declarations in different files, or in different namespaces of the same
-/// file, stay distinct.
-fn declaration_id(path: &SourcePath, kind: SemanticKind, name: &str) -> ElementId {
-    let tag = match kind {
-        SemanticKind::Project => "project",
-        SemanticKind::Package => "package",
-        SemanticKind::Module => "module",
-        SemanticKind::Function => "function",
-        SemanticKind::Type => "type",
-    };
-    ElementId::new(format!("{path}#{tag}:{name}")).expect("the id embeds a non-empty path")
 }

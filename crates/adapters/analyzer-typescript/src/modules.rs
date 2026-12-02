@@ -157,7 +157,7 @@ impl ModuleCatalog {
             catalog.by_path.insert(file.path.clone(), index);
             catalog.modules.push(Module {
                 path: file.path.clone(),
-                id: ElementId::new(path).expect("a source path is never empty"),
+                id: ElementId::path(path).expect("a source path is never empty"),
                 package,
                 name: without_extension(base_name(path)).to_owned(),
                 entry: false,

@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cutaway_analyzer_go::GoSourceAnalyzer;
 use cutaway_analyzer_rust::RustSourceAnalyzer;
 use cutaway_analyzer_typescript::TypeScriptSourceAnalyzer;
 use cutaway_architecture::{
@@ -9,7 +10,7 @@ use cutaway_architecture::{
     SemanticKind,
 };
 use cutaway_comparison::{Comparison, ElementChange, Presence};
-use cutaway_inspection::ports::source_analyzer::AnalysisGap;
+use cutaway_inspection::ports::source_analyzer::{AnalysisGap, SourceAnalyzer};
 use cutaway_inspection::{Inspection, inspect};
 use cutaway_lenses::{BoundaryView, Cut, boundary_view};
 use cutaway_planning::ports::plan_store::PlanStore;
@@ -166,6 +167,14 @@ fn rendered_kind(kind: &str) -> Result<ElementKind, String> {
     }
 }
 
+/// Every language the application reads, in the order the composition root
+/// asks them. Every inspection a scenario triggers reads through this set.
+const ANALYZERS: [&dyn SourceAnalyzer; 3] = [
+    &RustSourceAnalyzer,
+    &GoSourceAnalyzer,
+    &TypeScriptSourceAnalyzer,
+];
+
 /// Drives the application cores in-process, with the same analyzers the
 /// composition root wires into the real application. Scenarios reach for
 /// the ecosystem whose structure they speak about: Cargo manifests where a
@@ -225,8 +234,7 @@ impl InProcessDriver {
     fn reading_of_version(&self, version: &str) -> Result<Inspection, String> {
         let nothing = InMemorySourceTree::default();
         let sources = self.versioned_sources.get(version).unwrap_or(&nothing);
-        inspect(sources, &[&RustSourceAnalyzer, &TypeScriptSourceAnalyzer])
-            .map_err(|error| error.to_string())
+        inspect(sources, &ANALYZERS).map_err(|error| error.to_string())
     }
 
     /// The boundaries the picture draws, by id. A comparison reads a change
@@ -471,11 +479,7 @@ impl ApplicationDriver for InProcessDriver {
     }
 
     fn inspect_project(&mut self) -> Result<(), String> {
-        let inspection = inspect(
-            &self.sources,
-            &[&RustSourceAnalyzer, &TypeScriptSourceAnalyzer],
-        )
-        .map_err(|error| error.to_string())?;
+        let inspection = inspect(&self.sources, &ANALYZERS).map_err(|error| error.to_string())?;
         // Inspecting a project is reading its present, so whatever comparison
         // stood before it ends here.
         self.comparing = None;

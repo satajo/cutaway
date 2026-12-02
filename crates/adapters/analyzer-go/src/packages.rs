@@ -143,7 +143,7 @@ impl DirectoryCatalog {
                 let id = if name.is_empty() {
                     module_id(&modules[module])
                 } else {
-                    ElementId::new(&directory).expect("a non-root directory path is not empty")
+                    ElementId::path(&directory).expect("a non-root directory path is not empty")
                 };
                 let index = directories.len();
                 directories.push(Directory {
@@ -161,7 +161,7 @@ impl DirectoryCatalog {
         let mut catalog_files = Vec::new();
         let mut by_file = BTreeMap::new();
         for (path, index) in placed {
-            let id = ElementId::new(path.as_str()).expect("a source path is never empty");
+            let id = ElementId::path(path.as_str()).expect("a source path is never empty");
             by_file.insert(path, catalog_files.len());
             catalog_files.push(GoFile {
                 directory: index,

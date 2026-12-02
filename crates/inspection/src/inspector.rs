@@ -72,11 +72,8 @@ pub struct Inspection {
 }
 
 fn project_element(name: &ProjectName) -> Element {
-    Element::semantic(
-        ElementId::new(format!("project:{name}")).expect("a project name is never empty"),
-        SemanticKind::Project,
-        ElementName::new(name.as_str()).expect("a project name is never empty"),
-    )
+    let name = ElementName::new(name.as_str()).expect("a project name is never empty");
+    Element::semantic(ElementId::project(&name), SemanticKind::Project, name)
 }
 
 #[derive(Debug, thiserror::Error)]
