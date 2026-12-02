@@ -1,18 +1,23 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::element::{Element, ElementId};
-use crate::relation::Relation;
+use crate::relation::{DependencyOrigin, Relation, RelationKind};
 
 /// The architecture of one version of a software project.
 ///
 /// Invariants, enforced on every mutation:
 /// - Element ids are unique.
 /// - Every relation is unique and both of its endpoints exist in the graph.
+/// - Origins belong to `DependsOn` relations the graph holds, and leave with
+///   them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ArchitectureGraph {
     elements: BTreeMap<ElementId, Element>,
     relations: BTreeSet<Relation>,
+    origins: BTreeMap<Relation, BTreeSet<DependencyOrigin>>,
 }
+
+static NO_ORIGINS: BTreeSet<DependencyOrigin> = BTreeSet::new();
 
 impl ArchitectureGraph {
     #[must_use]
@@ -44,22 +49,41 @@ impl ArchitectureGraph {
             .expect("presence was checked above"))
     }
 
+    /// Adds a relation nobody witnessed: a dependency added here has no
+    /// origins until one is recorded for it.
     pub fn add_relation(&mut self, relation: Relation) -> Result<(), GraphError> {
-        for endpoint in [&relation.from, &relation.to] {
-            if !self.elements.contains_key(endpoint) {
-                return Err(GraphError::UnknownElement {
-                    id: endpoint.clone(),
-                });
-            }
-        }
+        self.require_endpoints(&relation)?;
         if !self.relations.insert(relation.clone()) {
             return Err(GraphError::DuplicateRelation { relation });
         }
         Ok(())
     }
 
+    /// Records that `origin` witnessed a dependency of `from` on `to`. The
+    /// dependency is one relation however many origins witness it: the
+    /// first record adds it, and every record adds its origin to the
+    /// dependency's origins, where an origin recorded twice stands once.
+    pub fn record_dependency(
+        &mut self,
+        from: ElementId,
+        to: ElementId,
+        origin: DependencyOrigin,
+    ) -> Result<(), GraphError> {
+        let relation = Relation {
+            from,
+            to,
+            kind: RelationKind::DependsOn,
+        };
+        self.require_endpoints(&relation)?;
+        self.relations.insert(relation.clone());
+        self.origins.entry(relation).or_default().insert(origin);
+        Ok(())
+    }
+
+    /// Drops the relation together with its origins.
     pub fn remove_relation(&mut self, relation: &Relation) -> Result<(), GraphError> {
         if self.relations.remove(relation) {
+            self.origins.remove(relation);
             Ok(())
         } else {
             Err(GraphError::UnknownRelation {
@@ -80,6 +104,24 @@ impl ArchitectureGraph {
     pub fn relations(&self) -> impl Iterator<Item = &Relation> {
         self.relations.iter()
     }
+
+    /// Who witnessed the relation; empty for a containment, for a relation
+    /// the graph does not hold, and for a dependency nobody witnessed.
+    #[must_use]
+    pub fn origins(&self, relation: &Relation) -> &BTreeSet<DependencyOrigin> {
+        self.origins.get(relation).unwrap_or(&NO_ORIGINS)
+    }
+
+    fn require_endpoints(&self, relation: &Relation) -> Result<(), GraphError> {
+        for endpoint in [&relation.from, &relation.to] {
+            if !self.elements.contains_key(endpoint) {
+                return Err(GraphError::UnknownElement {
+                    id: endpoint.clone(),
+                });
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -99,54 +141,70 @@ pub enum GraphError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::element::{ElementName, SemanticKind};
-    use crate::relation::RelationKind;
+    use crate::analyzer::AnalyzerName;
+    use crate::element::ElementName;
+    use crate::relation::DependencyKind;
 
-    fn element(id: &str) -> Element {
-        Element::semantic(
-            ElementId::new(id).unwrap(),
-            SemanticKind::Module,
-            ElementName::new(id).unwrap(),
-        )
+    fn id(text: &str) -> ElementId {
+        ElementId::new(text).unwrap()
+    }
+
+    fn element(text: &str) -> Element {
+        Element::file(id(text), ElementName::new(text).unwrap(), None)
     }
 
     fn relation(from: &str, to: &str) -> Relation {
         Relation {
-            from: ElementId::new(from).unwrap(),
-            to: ElementId::new(to).unwrap(),
+            from: id(from),
+            to: id(to),
             kind: RelationKind::Contains,
         }
     }
 
+    fn dependency(from: &str, to: &str) -> Relation {
+        Relation {
+            from: id(from),
+            to: id(to),
+            kind: RelationKind::DependsOn,
+        }
+    }
+
+    fn origin(analyzer: &str, kind: DependencyKind) -> DependencyOrigin {
+        DependencyOrigin {
+            analyzer: AnalyzerName::new(analyzer).unwrap(),
+            kind,
+        }
+    }
+
+    fn graph_of(ids: &[&str]) -> ArchitectureGraph {
+        let mut graph = ArchitectureGraph::new();
+        for text in ids {
+            graph.add_element(element(text)).unwrap();
+        }
+        graph
+    }
+
     #[test]
     fn every_element_id_is_unique_within_a_graph() {
-        let mut graph = ArchitectureGraph::new();
-        graph.add_element(element("a")).unwrap();
+        let mut graph = graph_of(&["a"]);
         assert_eq!(
             graph.add_element(element("a")),
-            Err(GraphError::DuplicateElement {
-                id: ElementId::new("a").unwrap()
-            })
+            Err(GraphError::DuplicateElement { id: id("a") })
         );
     }
 
     #[test]
     fn a_relation_requires_both_of_its_endpoints_to_exist() {
-        let mut graph = ArchitectureGraph::new();
-        graph.add_element(element("a")).unwrap();
+        let mut graph = graph_of(&["a"]);
         assert_eq!(
             graph.add_relation(relation("a", "missing")),
-            Err(GraphError::UnknownElement {
-                id: ElementId::new("missing").unwrap()
-            })
+            Err(GraphError::UnknownElement { id: id("missing") })
         );
     }
 
     #[test]
     fn the_same_relation_cannot_be_added_twice() {
-        let mut graph = ArchitectureGraph::new();
-        graph.add_element(element("a")).unwrap();
-        graph.add_element(element("b")).unwrap();
+        let mut graph = graph_of(&["a", "b"]);
         graph.add_relation(relation("a", "b")).unwrap();
         assert_eq!(
             graph.add_relation(relation("a", "b")),
@@ -158,26 +216,153 @@ mod tests {
 
     #[test]
     fn an_element_with_relations_attached_cannot_be_removed() {
-        let mut graph = ArchitectureGraph::new();
-        graph.add_element(element("a")).unwrap();
-        graph.add_element(element("b")).unwrap();
+        let mut graph = graph_of(&["a", "b"]);
         graph.add_relation(relation("a", "b")).unwrap();
         assert_eq!(
-            graph.remove_element(&ElementId::new("b").unwrap()),
-            Err(GraphError::ElementInUse {
-                id: ElementId::new("b").unwrap()
-            })
+            graph.remove_element(&id("b")),
+            Err(GraphError::ElementInUse { id: id("b") })
         );
     }
 
     #[test]
     fn an_element_can_be_removed_after_its_relations_are_retracted() {
-        let mut graph = ArchitectureGraph::new();
-        graph.add_element(element("a")).unwrap();
-        graph.add_element(element("b")).unwrap();
+        let mut graph = graph_of(&["a", "b"]);
         graph.add_relation(relation("a", "b")).unwrap();
         graph.remove_relation(&relation("a", "b")).unwrap();
-        let removed = graph.remove_element(&ElementId::new("b").unwrap()).unwrap();
+        let removed = graph.remove_element(&id("b")).unwrap();
         assert_eq!(removed, element("b"));
+    }
+
+    #[test]
+    fn a_dependency_witnessed_twice_is_one_relation_with_two_origins() {
+        let mut graph = graph_of(&["a", "b"]);
+        let import = origin("Rust", DependencyKind::Import);
+        let declared = origin("Rust", DependencyKind::Declared);
+
+        graph
+            .record_dependency(id("a"), id("b"), import.clone())
+            .unwrap();
+        graph
+            .record_dependency(id("a"), id("b"), declared.clone())
+            .unwrap();
+
+        assert_eq!(
+            graph.relations().collect::<Vec<_>>(),
+            vec![&dependency("a", "b")]
+        );
+        assert_eq!(
+            graph.origins(&dependency("a", "b")),
+            &BTreeSet::from([import, declared])
+        );
+    }
+
+    #[test]
+    fn an_origin_recorded_twice_stands_once() {
+        let mut graph = graph_of(&["a", "b"]);
+        let import = origin("Go", DependencyKind::Import);
+
+        graph
+            .record_dependency(id("a"), id("b"), import.clone())
+            .unwrap();
+        assert_eq!(
+            graph.record_dependency(id("a"), id("b"), import.clone()),
+            Ok(())
+        );
+
+        assert_eq!(
+            graph.origins(&dependency("a", "b")),
+            &BTreeSet::from([import])
+        );
+    }
+
+    #[test]
+    fn recording_a_dependency_requires_both_of_its_endpoints_to_exist() {
+        let mut graph = graph_of(&["a"]);
+        assert_eq!(
+            graph.record_dependency(
+                id("a"),
+                id("missing"),
+                origin("Rust", DependencyKind::Import)
+            ),
+            Err(GraphError::UnknownElement { id: id("missing") })
+        );
+        assert_eq!(graph.relations().count(), 0);
+    }
+
+    #[test]
+    fn a_dependency_added_without_a_witness_has_no_origins() {
+        let mut graph = graph_of(&["a", "b"]);
+        graph.add_relation(dependency("a", "b")).unwrap();
+        assert!(graph.origins(&dependency("a", "b")).is_empty());
+    }
+
+    #[test]
+    fn a_containment_and_an_unknown_relation_have_no_origins() {
+        let mut graph = graph_of(&["a", "b"]);
+        graph.add_relation(relation("a", "b")).unwrap();
+        assert!(graph.origins(&relation("a", "b")).is_empty());
+        assert!(graph.origins(&dependency("b", "a")).is_empty());
+    }
+
+    #[test]
+    fn a_witness_can_be_recorded_for_a_dependency_added_without_one() {
+        let mut graph = graph_of(&["a", "b"]);
+        let import = origin("Rust", DependencyKind::Import);
+        graph.add_relation(dependency("a", "b")).unwrap();
+
+        graph
+            .record_dependency(id("a"), id("b"), import.clone())
+            .unwrap();
+
+        assert_eq!(
+            graph.origins(&dependency("a", "b")),
+            &BTreeSet::from([import])
+        );
+    }
+
+    #[test]
+    fn a_witnessed_dependency_cannot_be_added_again() {
+        let mut graph = graph_of(&["a", "b"]);
+        graph
+            .record_dependency(id("a"), id("b"), origin("Rust", DependencyKind::Import))
+            .unwrap();
+        assert_eq!(
+            graph.add_relation(dependency("a", "b")),
+            Err(GraphError::DuplicateRelation {
+                relation: dependency("a", "b")
+            })
+        );
+    }
+
+    #[test]
+    fn removing_a_dependency_removes_its_origins_with_it() {
+        let mut graph = graph_of(&["a", "b"]);
+        graph
+            .record_dependency(id("a"), id("b"), origin("Rust", DependencyKind::Import))
+            .unwrap();
+
+        graph.remove_relation(&dependency("a", "b")).unwrap();
+        graph.add_relation(dependency("a", "b")).unwrap();
+
+        assert!(graph.origins(&dependency("a", "b")).is_empty());
+        assert_eq!(graph, {
+            let mut unwitnessed = graph_of(&["a", "b"]);
+            unwitnessed.add_relation(dependency("a", "b")).unwrap();
+            unwitnessed
+        });
+    }
+
+    #[test]
+    fn graphs_whose_dependencies_differ_only_in_their_origins_differ() {
+        let mut imported = graph_of(&["a", "b"]);
+        imported
+            .record_dependency(id("a"), id("b"), origin("Rust", DependencyKind::Import))
+            .unwrap();
+        let mut declared = graph_of(&["a", "b"]);
+        declared
+            .record_dependency(id("a"), id("b"), origin("Rust", DependencyKind::Declared))
+            .unwrap();
+
+        assert_ne!(imported, declared);
     }
 }

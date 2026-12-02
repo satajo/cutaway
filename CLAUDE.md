@@ -26,68 +26,53 @@ For ad-hoc tools not in the shell: `nix shell nixpkgs#<pkg> --command <cmd>`.
 
 ## Architecture
 
+What the product should do, and why, is stated in `docs/design/`. Those
+documents bind the code:
+
+- `model.md` - the directory tree as the one structure, identity by path,
+  and what analyzers add to the tree (marks, declarations, dependencies).
+- `picture.md` - boxes, folding, marks as labels, arrows, and the switches
+  over analyzers and kinds of result.
+- `comparison.md` - what reads as a change between two versions, and what
+  does not.
+- `plans.md` - what a plan can add, and how it refers to elements.
+
 Strict hexagonal architecture, one crate per concern, named after the domain
 concept it serves (screaming architecture):
 
 ```
 crates/
-  architecture/        Domain: the architecture model (elements, relations, graph).
-                       The source tree is the containment skeleton: directories
-                       hold what lies in them, files hold the declarations
-                       written in them. One node carries up to two readings of
-                       the same boundary, each under its own name - what a
-                       language read (project, package, module, type, function)
-                       and what the tree shows (directory, file) - because the
-                       module `element` and the file `element.rs` are one
-                       boundary a reader addresses, not two. Every file-backed
-                       node carries a fingerprint - its contents condensed to a
-                       digest - so a comparison can read a content change in any
-                       file at all.
-  inspection/          Application core: builds the model from sources.
-                       Inspection is total: every file and directory of the
-                       tree stands in the graph. An analyzer never states where
-                       an element sits; it states what it read and the extent it
-                       read it over - a whole file, a whole directory, a file
-                       together with its expansion directory, the repository
-                       root, or a span inside a file. The core builds the tree
-                       and fuses an element onto the piece it interprets whole
-                       and alone; two interpretations of one piece are
-                       contested, so neither fuses and both stand inside it. A
-                       plain directory earns a boundary only where it groups two
-                       things or more - a single-child chain dissolves and hands
-                       its segments to the substrate name below it - while a
-                       directory an extent names always survives. Analysis is
-                       total too: input an analyzer cannot read degrades to a
-                       best-effort read of everything around it and a declared
-                       gap - the path and the reason - carried beside the graph
-                       as `Inspection { graph, gaps }`.
+  architecture/        Domain: the architecture model, a graph whose structure
+                       is the directory tree. Every directory and file is an
+                       element under its name on disk, the root included; a
+                       file carries a fingerprint of its contents. Analyzers
+                       add marks on directories, declarations inside files,
+                       and dependencies (imports and declared dependencies),
+                       each addition naming the analyzer that made it.
+  inspection/          Application core: builds the model from sources. The
+                       core builds the tree from the files alone, adds what
+                       each analyzer read, mints every id, and stamps the
+                       analyzer's name on every result. Inspection is total:
+                       what an analyzer cannot read is a declared gap carried
+                       beside the graph as `Inspection { graph, gaps }`.
     src/ports/         SourceTree, SourceAnalyzer, ProjectHistory. One file
                        per port.
-  lenses/              Domain: boundary views - rollups of the graph along a
-                       Cut, with provenance per rolled-up edge. A Cut holds two
-                       independent decisions: the frontier (the set of open
-                       boundaries; opening one reveals exactly one layer) and
-                       the vocabulary (the element kinds the picture renders; a
-                       node draws while the vocabulary holds any of its readings
-                       and speaks as that one, and a node no rendered kind
-                       reaches is transparent, so its contents hoist to the
-                       nearest rendered ancestor). Edges attach to the
-                       nearest rendered boundary, leaves and frames alike: an
-                       edge ending at a frame speaks about the frame's own
-                       code or the frame as a whole, and what passes between a
-                       boundary and its own contents stays inside it.
-  comparison/          Domain: two architecture versions held together - the
-                       delta (what appeared, what disappeared, what changed:
-                       a surviving id whose readings or fingerprint differ),
-                       the union graph a comparison picture lays out, and
-                       readings that attribute every change to the nearest
-                       rendered boundary: what arrives reads as added, what
-                       goes as removed, and a surviving boundary hiding churn
-                       or a content change as modified. The union draws a
-                       survivor where it arrives, because a picture nests as a
-                       tree; a moved element's readings still climb from both
-                       places it stood.
-  planning/            Planning core: plans, change sets, notes, annotations.
+  lenses/              Domain: the boundary lens - the tree as nested boxes
+                       along a Cut, which holds the frontier of open
+                       boundaries, the switches that are off, and an optional
+                       scope. Dependencies roll up to the nearest drawn box,
+                       each edge remembering the relations it stands for.
+                       Folds single-directory chains into one box, and
+                       searches the whole graph by name and by mark.
+  comparison/          Domain: two versions held together - the delta, the
+                       union graph a comparison picture lays out, and how each
+                       drawn box reads (added, removed, modified). Elements
+                       match by id, so a moved file is one removal and one
+                       addition.
+  planning/            Planning core: plans, change sets, modifications, notes,
+                       annotations. A planned directory, file, type or
+                       function carries the id inspection mints for it once it
+                       exists.
     src/ports/         PlanStore.
   adapters/            Named role-first (<port concept>-<technology>), so the
                        adapters of one port sit together in any sorted listing.
@@ -105,7 +90,8 @@ crates/
     gui/               Driving adapter: eframe/egui shell with the boundary
                        canvas. Two modes on a left rail: Explore (read and
                        annotate one architecture) and Compare (two versions
-                       against each other, the plan staying out).
+                       against each other, the plan staying out). A switch
+                       panel turns analyzers and kinds of result on and off.
   cutaway/             Composition root: wires adapters to the cores, starts the GUI.
   e2e/                 Cucumber suite + the ApplicationDriver port it drives.
 ```
@@ -113,8 +99,8 @@ crates/
 ### Rules
 
 - Dependencies point inward only: adapters depend on the cores and the
-  domain, never the reverse. The domain crates depend on nothing but
-  `thiserror`.
+  domain, never the reverse. The domain crates depend on nothing outside
+  the workspace but `thiserror`.
 - Every need a core has from the outside world is an explicit port: a trait
   in `src/ports/<port>.rs` together with the value and error types that cross
   the boundary. One file per port.
@@ -126,9 +112,18 @@ crates/
 - Only the analyzer crates under `crates/adapters/` know which languages
   exist, one language each. A new language = a new analyzer crate under
   `crates/adapters/` + wiring in the composition root.
-- Element ids are deterministic and derive only from source paths, kinds,
-  and names (`project:<name>`, `package:<name>`, `<path>`,
-  `<path>#<kind>:<name>`), so graphs of different versions align.
+- An analyzer only adds to the tree. It states what it read in terms of
+  paths, declaration kinds and names; it never mints an id and never
+  reshapes the tree.
+- The GUI names no ecosystem. The label and colour of a mark and the name
+  of an analyzer are data the analyzer supplies; the GUI paints them.
+- Element ids are deterministic and derive only from paths, declaration
+  kinds and names, so graphs of different versions align. The scheme: `.`
+  for the root, the path for a directory or file (`crates/engine/src`),
+  and `<file path>#<kind>:<name>` for a declaration
+  (`crates/engine/src/lib.rs#type:Config`). Only the inspection core and
+  planning mint ids, through the constructors on `ElementId`; everything
+  else compares ids and never reads them apart.
 
 ### Adding a port
 
@@ -145,7 +140,7 @@ crates/
 - Defaults are strict. Input that cannot be read degrades to a best-effort
   read with a declared, user-visible gap; the declaration is the strictness.
   Skipping a file silently or repairing it silently (lossy decoding, guessed
-  syntax) remains forbidden.
+  syntax) is forbidden.
 - Tests are named after the behavior they pin down
   (`a_relation_requires_both_of_its_endpoints_to_exist`), not after the code
   they call.

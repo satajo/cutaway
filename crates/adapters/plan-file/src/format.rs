@@ -4,10 +4,13 @@
 //! while the domain evolves. Parsing validates back into domain invariants;
 //! a file that fails validation is corrupt, not partially usable.
 
-use cutaway_architecture::{Element, ElementId, ElementName, Relation, RelationKind, SemanticKind};
+use std::collections::{BTreeMap, BTreeSet};
+
+use cutaway_architecture::{ElementId, ElementName, Relation, RelationKind};
 use cutaway_planning::ports::plan_store::PlanStoreError;
 use cutaway_planning::{
-    Modification, ModificationKind, Note, Plan, ProposedChange, SplitParts, Subject,
+    Modification, ModificationKind, Note, Plan, PlannedElement, PlannedKind, ProposedChange,
+    SplitParts, Subject,
 };
 use serde::{Deserialize, Serialize};
 
@@ -49,23 +52,14 @@ struct StoredElement {
     kind: StoredKind,
 }
 
-/// The kind of an element a plan adds.
-///
-/// Only what a language reads is planned, so writing a plan turns a
-/// [`SemanticKind`] into one of these and nothing else can be written.
-/// `Directory` and `File` survive as variants a file may still carry:
-/// reading one is refused with the law that governs it, which a variant
-/// serde does not know would turn into an unknown-variant parse error.
+/// The kind of an element a plan adds, one for each [`PlannedKind`].
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum StoredKind {
-    Project,
-    Package,
     Directory,
-    Module,
     File,
-    Function,
     Type,
+    Function,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -158,9 +152,10 @@ impl StoredPlan {
                 reason: format!("unsupported plan version {}", self.version),
             });
         }
+        let containers = Containers::of(&self.changes)?;
         let mut plan = Plan::new();
         for stored in self.changes {
-            let change = stored.action.into_change()?;
+            let change = stored.action.into_change(&containers)?;
             plan.propose(change.clone()).map_err(corrupt)?;
             if let Some(note) = stored.note {
                 plan.explain(&change, Some(Note::new(note).map_err(corrupt)?))
@@ -241,22 +236,13 @@ impl StoredModificationKind {
 impl StoredAction {
     fn from_change(change: &ProposedChange) -> Self {
         match change {
-            ProposedChange::AddElement(element) => {
-                // Both ways into a plan - the addition the application
-                // states and the file this one reads - carry a
-                // `SemanticKind`, so a planned element always has the
-                // reading this writes.
-                let planned = element
-                    .semantic_aspect()
-                    .expect("a plan states what a language reads, and nothing else");
-                Self::AddElement {
-                    element: StoredElement {
-                        id: element.id.as_str().to_owned(),
-                        name: planned.name.as_str().to_owned(),
-                        kind: StoredKind::from_semantic(planned.kind),
-                    },
-                }
-            }
+            ProposedChange::AddElement(element) => Self::AddElement {
+                element: StoredElement {
+                    id: element.id.as_str().to_owned(),
+                    name: element.name().as_str().to_owned(),
+                    kind: StoredKind::from_planned(element.kind()),
+                },
+            },
             ProposedChange::RemoveElement(id) => Self::RemoveElement {
                 element: id.as_str().to_owned(),
             },
@@ -269,13 +255,11 @@ impl StoredAction {
         }
     }
 
-    fn into_change(self) -> Result<ProposedChange, PlanStoreError> {
+    fn into_change(self, containers: &Containers) -> Result<ProposedChange, PlanStoreError> {
         Ok(match self {
-            Self::AddElement { element } => ProposedChange::AddElement(Element::semantic(
-                element_id(element.id)?,
-                element.kind.into_semantic()?,
-                ElementName::new(element.name).map_err(corrupt)?,
-            )),
+            Self::AddElement { element } => {
+                ProposedChange::AddElement(element.into_planned(containers)?)
+            }
             Self::RemoveElement { element } => ProposedChange::RemoveElement(element_id(element)?),
             Self::AddRelation { relation } => {
                 ProposedChange::AddRelation(relation.into_relation()?)
@@ -287,38 +271,92 @@ impl StoredAction {
     }
 }
 
+/// Every element a planned containment puts somewhere, with the elements
+/// the plan puts it inside: the `from` of each `add-relation` entry of kind
+/// `contains`, gathered under its `to`.
+struct Containers(BTreeMap<ElementId, BTreeSet<ElementId>>);
+
+impl Containers {
+    fn of(changes: &[StoredChange]) -> Result<Self, PlanStoreError> {
+        let mut containers: BTreeMap<ElementId, BTreeSet<ElementId>> = BTreeMap::new();
+        for stored in changes {
+            if let StoredAction::AddRelation {
+                relation:
+                    StoredRelation {
+                        from,
+                        to,
+                        kind: StoredRelationKind::Contains,
+                    },
+            } = &stored.action
+            {
+                containers
+                    .entry(element_id(to.clone())?)
+                    .or_default()
+                    .insert(element_id(from.clone())?);
+            }
+        }
+        Ok(Self(containers))
+    }
+
+    /// The one element the plan puts `id` inside.
+    fn of_element(&self, id: &ElementId) -> Result<&ElementId, String> {
+        let containers: Vec<&ElementId> = self.0.get(id).into_iter().flatten().collect();
+        match containers[..] {
+            [container] => Ok(container),
+            [] => Err("no add-relation of kind contains has it as its to".to_owned()),
+            _ => Err(format!(
+                "add-relations of kind contains put it inside each of {}",
+                containers
+                    .iter()
+                    .map(|container| container.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+}
+
+impl StoredElement {
+    /// The planned element this entry states: the one planning makes for
+    /// its kind and name inside the element its containment names, which
+    /// carries the id the entry gives.
+    fn into_planned(self, containers: &Containers) -> Result<PlannedElement, PlanStoreError> {
+        let id = element_id(self.id)?;
+        let kind = self.kind.into_planned();
+        let unfit = |reason: String| PlanStoreError::Corrupt {
+            reason: format!("the added {kind} {id} does not fit the plan: {reason}"),
+        };
+        let container = containers.of_element(&id).map_err(unfit)?;
+        let name = ElementName::new(self.name).map_err(|error| unfit(error.to_string()))?;
+        let element = PlannedElement::within(container, kind, name)
+            .map_err(|error| unfit(error.to_string()))?;
+        if element.id != id {
+            return Err(unfit(format!(
+                "a {kind} named {} inside {container} is {}",
+                element.name(),
+                element.id
+            )));
+        }
+        Ok(element)
+    }
+}
+
 impl StoredKind {
-    fn from_semantic(kind: SemanticKind) -> Self {
+    fn from_planned(kind: PlannedKind) -> Self {
         match kind {
-            SemanticKind::Project => Self::Project,
-            SemanticKind::Package => Self::Package,
-            SemanticKind::Module => Self::Module,
-            SemanticKind::Function => Self::Function,
-            SemanticKind::Type => Self::Type,
+            PlannedKind::Directory => Self::Directory,
+            PlannedKind::File => Self::File,
+            PlannedKind::Type => Self::Type,
+            PlannedKind::Function => Self::Function,
         }
     }
 
-    /// The reading a stored addition states. A plan states what a language
-    /// is to read in the sources; the directories and files a repository
-    /// lies in are found by inspecting it and never stated ahead of it, so a
-    /// file that plans one of them is refused with that law rather than
-    /// loaded into a plan the application itself could never have written.
-    fn into_semantic(self) -> Result<SemanticKind, PlanStoreError> {
+    fn into_planned(self) -> PlannedKind {
         match self {
-            Self::Project => Ok(SemanticKind::Project),
-            Self::Package => Ok(SemanticKind::Package),
-            Self::Module => Ok(SemanticKind::Module),
-            Self::Function => Ok(SemanticKind::Function),
-            Self::Type => Ok(SemanticKind::Type),
-            Self::Directory | Self::File => Err(PlanStoreError::Corrupt {
-                reason: format!(
-                    "a {} is read out of the source tree, never planned",
-                    match self {
-                        Self::Directory => "directory",
-                        _ => "file",
-                    }
-                ),
-            }),
+            Self::Directory => PlannedKind::Directory,
+            Self::File => PlannedKind::File,
+            Self::Type => PlannedKind::Type,
+            Self::Function => PlannedKind::Function,
         }
     }
 }

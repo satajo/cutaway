@@ -21,10 +21,11 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, ElementKind, RelationKind};
+use cutaway_architecture::{ArchitectureGraph, ElementId, RelationKind};
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 
-use crate::label::{Labels, Renames};
+use crate::canvas::{LABEL_SIZE, MARK_CLEARANCE, MARK_SIZE, MARK_SPACING};
+use crate::label::{Label, Labels, MarkTag, Renames};
 
 /// The height of the smallest box a leaf ever gets: room for one label and
 /// the space around it.
@@ -45,6 +46,10 @@ const SIDE_GAP: f32 = 24.0;
 /// Box growth in points per square root of the contained concept count:
 /// the box area, not its edge length, tracks the content.
 const WEIGHT_GROWTH: f32 = 7.0;
+/// The width a character of a name takes at [`LABEL_SIZE`], generous enough
+/// that a name measured by its character count never outruns its box. A
+/// mark label's characters take the same share of its own size.
+const ADVANCE: f32 = 7.4;
 /// Barycenter passes over the columns; a handful settles the order.
 const ORDERING_SWEEPS: usize = 4;
 /// The fewest members a run inside a frame holds before its band may
@@ -173,7 +178,6 @@ pub fn concept_weights(graph: &ArchitectureGraph) -> BTreeMap<ElementId, usize> 
 pub fn compute(
     view: &ArchitectureGraph,
     weights: &BTreeMap<ElementId, usize>,
-    vocabulary: &BTreeSet<ElementKind>,
     renames: &Renames,
 ) -> Layout {
     let mut parents: BTreeMap<ElementId, ElementId> = BTreeMap::new();
@@ -231,10 +235,10 @@ pub fn compute(
         .collect();
 
     // A box must fit the label the canvas writes on it, glyph, shortened
-    // name and the plan's rename included, so both read the label from the
-    // same place.
-    let labels = Labels::renaming(view, vocabulary, renames);
-    let label_of = |id: &ElementId| -> String { labels.label(id).text() };
+    // name, the plan's rename and the row of mark labels included, so both
+    // read the label from the same place.
+    let labels = Labels::renaming(view, renames);
+    let label_width_of = |id: &ElementId| -> f32 { label_extent(&labels.label(id)) };
 
     // Refinement must read each frame the way its own flow does, and the
     // flow follows from how deep the frame nests.
@@ -253,20 +257,20 @@ pub fn compute(
 
     // Arrange twice: the first pass reveals where everything lands, the
     // second reorders siblings toward their dependency partners.
-    let first = arrange(&columns, &orders, weights, &label_of);
+    let first = arrange(&columns, &orders, weights, &label_width_of);
     refine_sibling_orders(&mut orders, &depends, &flows, &first);
-    arrange(&columns, &orders, weights, &label_of)
+    arrange(&columns, &orders, weights, &label_width_of)
 }
 
 fn arrange(
     columns: &[Vec<ElementId>],
     orders: &BTreeMap<ElementId, Vec<Vec<ElementId>>>,
     weights: &BTreeMap<ElementId, usize>,
-    label_of: &impl Fn(&ElementId) -> String,
+    label_width_of: &impl Fn(&ElementId) -> f32,
 ) -> Layout {
     let mut measures = Measures::default();
     for root in columns.iter().flatten() {
-        measure(root, 0, orders, weights, label_of, &mut measures);
+        measure(root, 0, orders, weights, label_width_of, &mut measures);
     }
 
     let mut layout = Layout {
@@ -303,10 +307,10 @@ fn measure(
     depth: usize,
     orders: &BTreeMap<ElementId, Vec<Vec<ElementId>>>,
     weights: &BTreeMap<ElementId, usize>,
-    label_of: &impl Fn(&ElementId) -> String,
+    label_width_of: &impl Fn(&ElementId) -> f32,
     measures: &mut Measures,
 ) -> Vec2 {
-    let label = label_width(&label_of(id));
+    let label = label_width_of(id);
     let size = match orders.get(id) {
         None => {
             let growth = growth_of(weights.get(id).copied().unwrap_or(0));
@@ -317,7 +321,9 @@ fn measure(
                 .iter()
                 .map(|band| {
                     band.iter()
-                        .map(|child| measure(child, depth + 1, orders, weights, label_of, measures))
+                        .map(|child| {
+                            measure(child, depth + 1, orders, weights, label_width_of, measures)
+                        })
                         .collect()
                 })
                 .collect();
@@ -681,55 +687,61 @@ fn growth_of(weight: usize) -> f32 {
     f32::from(u16::try_from(weight).unwrap_or(u16::MAX)).sqrt() * WEIGHT_GROWTH
 }
 
+/// The width a box offers what it writes along its top: its name, glyph
+/// included, and beside the name the row of its mark labels, so the canvas
+/// never has to write a label over the name.
+fn label_extent(label: &Label) -> f32 {
+    label_width(&label.text()) + marks_width(&label.marks)
+}
+
 fn label_width(name: &str) -> f32 {
-    let chars: f32 = f32::from(u16::try_from(name.chars().count()).unwrap_or(u16::MAX));
-    (chars * 7.4 + 26.0).max(60.0)
+    (characters(name) * ADVANCE + 26.0).max(60.0)
+}
+
+/// The width the row of mark labels claims beside a name: the clearance
+/// that keeps it off the name, and the labels with the spacing between
+/// them. A box without marks claims nothing.
+fn marks_width(marks: &[MarkTag]) -> f32 {
+    if marks.is_empty() {
+        return 0.0;
+    }
+    let advance = ADVANCE * MARK_SIZE / LABEL_SIZE;
+    let text: f32 = marks
+        .iter()
+        .map(|mark| characters(&mark.text) * advance)
+        .sum();
+    let between = counted(marks.len() - 1) * MARK_SPACING;
+    MARK_CLEARANCE + text + between
+}
+
+fn characters(text: &str) -> f32 {
+    counted(text.chars().count())
+}
+
+fn counted(count: usize) -> f32 {
+    f32::from(u16::try_from(count).unwrap_or(u16::MAX))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fixture::{add, contain, id};
     use crate::glyph;
-    use cutaway_architecture::{Element, ElementName, Relation, SemanticKind};
+    use cutaway_architecture::{
+        AnalyzerName, Colour, Element, ElementName, Mark, MarkLabel, PackageName, Relation,
+    };
 
-    fn add_package(graph: &mut ArchitectureGraph, name: &str) -> ElementId {
-        let id = ElementId::new(format!("package:{name}")).unwrap();
-        graph
-            .add_element(Element::semantic(
-                id.clone(),
-                SemanticKind::Package,
-                ElementName::new(name).unwrap(),
-            ))
-            .unwrap();
-        id
+    /// An element of the kind its id names, standing on its own.
+    fn add_top(graph: &mut ArchitectureGraph, text: &str) -> ElementId {
+        add(graph, text);
+        id(text)
     }
 
-    fn add_module(graph: &mut ArchitectureGraph, parent: &ElementId, path: &str) -> ElementId {
-        add_named_module(graph, parent, path, path)
-    }
-
-    fn add_named_module(
-        graph: &mut ArchitectureGraph,
-        parent: &ElementId,
-        path: &str,
-        name: &str,
-    ) -> ElementId {
-        let id = ElementId::new(path).unwrap();
-        graph
-            .add_element(Element::semantic(
-                id.clone(),
-                SemanticKind::Module,
-                ElementName::new(name).unwrap(),
-            ))
-            .unwrap();
-        graph
-            .add_relation(Relation {
-                from: parent.clone(),
-                to: id.clone(),
-                kind: RelationKind::Contains,
-            })
-            .unwrap();
-        id
+    /// An element of the kind its id names, inside `parent`.
+    fn add_inside(graph: &mut ArchitectureGraph, parent: &ElementId, text: &str) -> ElementId {
+        add(graph, text);
+        contain(graph, parent.as_str(), text);
+        id(text)
     }
 
     fn depend(graph: &mut ArchitectureGraph, from: &ElementId, to: &ElementId) {
@@ -746,36 +758,29 @@ mod tests {
         BTreeMap::new()
     }
 
-    /// The vocabulary the labels read under. The arrangement follows the
-    /// text of a label and not the reading behind it, so every test lays
-    /// its picture out under the whole vocabulary.
-    fn drawn() -> BTreeSet<ElementKind> {
-        cutaway_lenses::Cut::whole().kinds
-    }
-
     #[test]
     fn a_dependency_reads_from_left_to_right() {
         let mut graph = ArchitectureGraph::new();
-        let dependent = add_package(&mut graph, "app");
-        let dependency = add_package(&mut graph, "domain");
+        let dependent = add_top(&mut graph, "app");
+        let dependency = add_top(&mut graph, "domain");
         depend(&mut graph, &dependent, &dependency);
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         assert!(layout.rects[&dependent].max.x < layout.rects[&dependency].min.x);
     }
 
     #[test]
     fn boxes_of_unrelated_boundaries_do_not_overlap() {
         let mut graph = ArchitectureGraph::new();
-        let left = add_package(&mut graph, "left");
-        let right = add_package(&mut graph, "right");
-        let left_a = add_module(&mut graph, &left, "left/a.rs");
-        let left_b = add_module(&mut graph, &left, "left/b.rs");
-        let right_a = add_module(&mut graph, &right, "right/a.rs");
+        let left = add_top(&mut graph, "left");
+        let right = add_top(&mut graph, "right");
+        let left_a = add_inside(&mut graph, &left, "left/a.rs");
+        let left_b = add_inside(&mut graph, &left, "left/b.rs");
+        let right_a = add_inside(&mut graph, &right, "right/a.rs");
         depend(&mut graph, &left_a, &right_a);
         depend(&mut graph, &left_b, &right_a);
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         let separate = [
             (&left, &right),
             (&left_a, &left_b),
@@ -795,24 +800,24 @@ mod tests {
     #[test]
     fn a_boundary_with_more_concepts_gets_a_bigger_box() {
         let mut graph = ArchitectureGraph::new();
-        let heavy = add_package(&mut graph, "alpha");
-        let light = add_package(&mut graph, "omega");
+        let heavy = add_top(&mut graph, "alpha");
+        let light = add_top(&mut graph, "omega");
 
         let weights = BTreeMap::from([(heavy.clone(), 49), (light.clone(), 0)]);
-        let layout = compute(&graph, &weights, &drawn(), &Renames::default());
+        let layout = compute(&graph, &weights, &Renames::default());
         assert!(layout.rects[&heavy].area() > layout.rects[&light].area());
     }
 
     #[test]
     fn a_crowded_container_packs_into_a_readable_block() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "crowded");
+        let directory = add_top(&mut graph, "crowded");
         for index in 0..16 {
-            add_module(&mut graph, &package, &format!("crowded/m{index:02}.rs"));
+            add_inside(&mut graph, &directory, &format!("crowded/m{index:02}.rs"));
         }
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
-        let box_of = layout.rects[&package];
+        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let box_of = layout.rects[&directory];
         let aspect = box_of.width() / box_of.height();
         assert!(
             (0.34..=3.0).contains(&aspect),
@@ -823,15 +828,15 @@ mod tests {
     #[test]
     fn packed_children_never_overlap() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "mixed");
+        let directory = add_top(&mut graph, "mixed");
         let mut children = Vec::new();
         for index in 0..12 {
-            let child = add_module(&mut graph, &package, &format!("mixed/m{index:02}.rs"));
+            let child = add_inside(&mut graph, &directory, &format!("mixed/m{index:02}.rs"));
             // Every third child holds two of its own, so rows meet boxes of
             // very different heights.
             if index % 3 == 0 {
                 for inner in 0..2 {
-                    add_module(
+                    add_inside(
                         &mut graph,
                         &child,
                         &format!("mixed/m{index:02}/i{inner}.rs"),
@@ -841,10 +846,10 @@ mod tests {
             children.push(child);
         }
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         for (index, a) in children.iter().enumerate() {
             assert!(
-                layout.rects[&package].contains_rect(layout.rects[a]),
+                layout.rects[&directory].contains_rect(layout.rects[a]),
                 "{a} escapes its container"
             );
             for b in &children[index + 1..] {
@@ -861,46 +866,46 @@ mod tests {
     #[test]
     fn a_siblings_dependency_sits_in_a_band_beneath_it() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "pkg");
+        let directory = add_top(&mut graph, "pkg");
         // The dependent sorts after its dependency by id, so only the
         // layering can put it first along the flow.
-        let dependent = add_module(&mut graph, &package, "pkg/z-app.rs");
-        let dependency = add_module(&mut graph, &package, "pkg/a-domain.rs");
+        let dependent = add_inside(&mut graph, &directory, "pkg/z-app.rs");
+        let dependency = add_inside(&mut graph, &directory, "pkg/a-domain.rs");
         depend(&mut graph, &dependent, &dependency);
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         assert!(layout.rects[&dependent].max.y < layout.rects[&dependency].min.y);
     }
 
     #[test]
     fn a_dependency_between_nested_descendants_orders_their_enclosing_frames() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "pkg");
+        let directory = add_top(&mut graph, "pkg");
         // The frames hold no direct edge of their own; only the edge
         // between their grandchildren says which one reads first.
-        let dependent_frame = add_module(&mut graph, &package, "pkg/z-user");
-        let dependency_frame = add_module(&mut graph, &package, "pkg/a-used");
-        let dependent = add_module(&mut graph, &dependent_frame, "pkg/z-user/inner.rs");
-        let dependency = add_module(&mut graph, &dependency_frame, "pkg/a-used/inner.rs");
+        let dependent_frame = add_inside(&mut graph, &directory, "pkg/z-user");
+        let dependency_frame = add_inside(&mut graph, &directory, "pkg/a-used");
+        let dependent = add_inside(&mut graph, &dependent_frame, "pkg/z-user/inner.rs");
+        let dependency = add_inside(&mut graph, &dependency_frame, "pkg/a-used/inner.rs");
         depend(&mut graph, &dependent, &dependency);
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         assert!(layout.rects[&dependent_frame].max.y < layout.rects[&dependency_frame].min.y);
     }
 
     #[test]
     fn the_flow_turns_at_each_nesting_level() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "pkg");
+        let directory = add_top(&mut graph, "pkg");
         // Every dependent sorts after its dependency by id, so only the
         // layering can put it first along each level's flow.
-        let outer_dependent = add_module(&mut graph, &package, "pkg/z-user");
-        let outer_dependency = add_module(&mut graph, &package, "pkg/a-used");
-        let inner_dependent = add_module(&mut graph, &outer_dependent, "pkg/z-user/z-caller");
-        let inner_dependency = add_module(&mut graph, &outer_dependent, "pkg/z-user/a-callee");
+        let outer_dependent = add_inside(&mut graph, &directory, "pkg/z-user");
+        let outer_dependency = add_inside(&mut graph, &directory, "pkg/a-used");
+        let inner_dependent = add_inside(&mut graph, &outer_dependent, "pkg/z-user/z-caller");
+        let inner_dependency = add_inside(&mut graph, &outer_dependent, "pkg/z-user/a-callee");
         let deep_dependent =
-            add_module(&mut graph, &inner_dependent, "pkg/z-user/z-caller/z-top.rs");
-        let deep_dependency = add_module(
+            add_inside(&mut graph, &inner_dependent, "pkg/z-user/z-caller/z-top.rs");
+        let deep_dependency = add_inside(
             &mut graph,
             &inner_dependent,
             "pkg/z-user/z-caller/a-bottom.rs",
@@ -909,7 +914,7 @@ mod tests {
         depend(&mut graph, &inner_dependent, &inner_dependency);
         depend(&mut graph, &deep_dependent, &deep_dependency);
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         assert!(
             layout.rects[&outer_dependent].max.y < layout.rects[&outer_dependency].min.y,
             "a top-level frame's contents flow downward"
@@ -927,16 +932,16 @@ mod tests {
     #[test]
     fn a_wide_layer_wraps_into_adjacent_runs_instead_of_one_long_line() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "hub");
-        let sink = add_module(&mut graph, &package, "hub/sink.rs");
+        let directory = add_top(&mut graph, "hub");
+        let sink = add_inside(&mut graph, &directory, "hub/sink.rs");
         let callers: Vec<ElementId> = (0..10)
-            .map(|index| add_module(&mut graph, &package, &format!("hub/c{index}.rs")))
+            .map(|index| add_inside(&mut graph, &directory, &format!("hub/c{index}.rs")))
             .collect();
         for caller in &callers {
             depend(&mut graph, caller, &sink);
         }
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         let mut runs: BTreeMap<u32, usize> = BTreeMap::new();
         for caller in &callers {
             assert!(
@@ -957,12 +962,12 @@ mod tests {
     #[test]
     fn independent_children_spread_into_several_runs() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "flat");
+        let directory = add_top(&mut graph, "flat");
         let children: Vec<ElementId> = (0..12)
-            .map(|index| add_module(&mut graph, &package, &format!("flat/m{index:02}.rs")))
+            .map(|index| add_inside(&mut graph, &directory, &format!("flat/m{index:02}.rs")))
             .collect();
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         let runs: BTreeSet<u32> = children
             .iter()
             .map(|child| layout.rects[child].min.y.to_bits())
@@ -971,7 +976,7 @@ mod tests {
             runs.len() > 1,
             "twelve independent children form one long line"
         );
-        let box_of = layout.rects[&package];
+        let box_of = layout.rects[&directory];
         let aspect = box_of.width() / box_of.height();
         assert!(
             (0.34..=3.0).contains(&aspect),
@@ -982,12 +987,12 @@ mod tests {
     #[test]
     fn three_or_fewer_children_line_up_in_one_run() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "small");
+        let directory = add_top(&mut graph, "small");
         let children: Vec<ElementId> = (0..3)
-            .map(|index| add_module(&mut graph, &package, &format!("small/m{index}.rs")))
+            .map(|index| add_inside(&mut graph, &directory, &format!("small/m{index}.rs")))
             .collect();
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         let runs: BTreeSet<u32> = children
             .iter()
             .map(|child| layout.rects[child].min.y.to_bits())
@@ -998,30 +1003,30 @@ mod tests {
     #[test]
     fn the_same_view_yields_the_same_layout_every_time() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "det");
-        let sink = add_module(&mut graph, &package, "det/sink.rs");
+        let directory = add_top(&mut graph, "det");
+        let sink = add_inside(&mut graph, &directory, "det/sink.rs");
         for index in 0..7 {
-            let module = add_module(&mut graph, &package, &format!("det/m{index}.rs"));
+            let module = add_inside(&mut graph, &directory, &format!("det/m{index}.rs"));
             depend(&mut graph, &module, &sink);
         }
 
-        let first = compute(&graph, &no_weights(), &drawn(), &Renames::default());
-        let second = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let first = compute(&graph, &no_weights(), &Renames::default());
+        let second = compute(&graph, &no_weights(), &Renames::default());
         assert_eq!(first.rects, second.rects);
     }
 
     #[test]
     fn packing_keeps_the_dependency_reading_order() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "chain");
+        let directory = add_top(&mut graph, "chain");
         let chain: Vec<ElementId> = (0..9)
-            .map(|index| add_module(&mut graph, &package, &format!("chain/m{index}.rs")))
+            .map(|index| add_inside(&mut graph, &directory, &format!("chain/m{index}.rs")))
             .collect();
         for pair in chain.windows(2) {
             depend(&mut graph, &pair[0], &pair[1]);
         }
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         for pair in chain.windows(2) {
             let (dependent, dependency) = (layout.rects[&pair[0]], layout.rects[&pair[1]]);
             let reads_first = dependent.center().y < dependency.center().y
@@ -1037,14 +1042,14 @@ mod tests {
     }
 
     #[test]
-    fn a_box_measures_the_name_it_shows_and_not_the_path_it_carries() {
+    fn a_box_measures_the_name_it_shows_and_not_the_qualifier_it_carries() {
         let mut graph = ArchitectureGraph::new();
-        let nested_frame = add_package(&mut graph, "alpha");
-        let nested = add_named_module(&mut graph, &nested_frame, "alpha/x.rs", "alpha::x");
-        let plain_frame = add_package(&mut graph, "beta");
-        let plain = add_named_module(&mut graph, &plain_frame, "beta/y.rs", "y");
+        let nested_frame = add_top(&mut graph, "alpha.rs#type:Alpha");
+        let nested = add_inside(&mut graph, &nested_frame, "alpha.rs#function:Alpha::x");
+        let plain_frame = add_top(&mut graph, "beta.rs#type:Beta");
+        let plain = add_inside(&mut graph, &plain_frame, "beta.rs#function:y");
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         let difference = (layout.rects[&nested].width() - layout.rects[&plain].width()).abs();
         assert!(
             difference < 1.0,
@@ -1055,24 +1060,98 @@ mod tests {
     #[test]
     fn a_box_leaves_room_for_the_kind_glyph_beside_the_name() {
         let mut graph = ArchitectureGraph::new();
-        let package = add_package(&mut graph, "app");
+        let directory = add_top(&mut graph, "app");
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
-        assert!(layout.rects[&package].width() >= label_width(&format!("{} app", glyph::PACKAGE)));
+        let layout = compute(&graph, &no_weights(), &Renames::default());
+        assert!(
+            layout.rects[&directory].width() >= label_width(&format!("{} app", glyph::DIRECTORY))
+        );
+    }
+
+    /// A lone directory `engine` carrying a mark of each of these labels.
+    fn marked(labels: &[&str]) -> ArchitectureGraph {
+        let marks = labels
+            .iter()
+            .map(|label| Mark {
+                analyzer: AnalyzerName::new("Alpha").unwrap(),
+                label: MarkLabel::new(*label).unwrap(),
+                package: PackageName::new("acme-engine").unwrap(),
+                colour: Colour {
+                    red: 10,
+                    green: 20,
+                    blue: 30,
+                },
+            })
+            .collect();
+        let mut graph = ArchitectureGraph::new();
+        graph
+            .add_element(Element::directory(
+                id("engine"),
+                ElementName::new("engine").unwrap(),
+                marks,
+            ))
+            .unwrap();
+        graph
+    }
+
+    fn width_of_engine(graph: &ArchitectureGraph) -> f32 {
+        compute(graph, &no_weights(), &Renames::default()).rects[&id("engine")].width()
+    }
+
+    #[test]
+    fn a_box_without_marks_reserves_nothing_beside_its_name() {
+        let graph = marked(&[]);
+        let name = Labels::of(&graph).label(&id("engine")).text();
+        assert!((width_of_engine(&graph) - label_width(&name)).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_marked_box_reserves_room_for_its_row_of_labels_beside_its_name() {
+        let one = width_of_engine(&marked(&["alpha package"]));
+        let two = width_of_engine(&marked(&["alpha package", "alpha workspace"]));
+        let bare = width_of_engine(&marked(&[]));
+        let row = |labels: &[&str]| -> f32 {
+            let advance = ADVANCE * MARK_SIZE / LABEL_SIZE;
+            let text: f32 = labels.iter().map(|label| characters(label) * advance).sum();
+            text + MARK_SPACING * counted(labels.len() - 1)
+        };
+        assert!(
+            one >= bare + MARK_CLEARANCE + row(&["alpha package"]),
+            "the box widens by the clearance and the label"
+        );
+        assert!(
+            two >= bare + MARK_CLEARANCE + row(&["alpha package", "alpha workspace"]),
+            "a second label widens the row by itself and the spacing before it"
+        );
+    }
+
+    #[test]
+    fn the_name_and_the_row_of_mark_labels_never_overlap() {
+        let graph = marked(&["alpha package", "alpha workspace"]);
+        let label = Labels::of(&graph).label(&id("engine"));
+        let width = width_of_engine(&graph);
+        let inset = crate::canvas::NAME_INSET.x;
+        let name_ends = inset + characters(&label.text()) * ADVANCE;
+        let row = marks_width(&label.marks) - MARK_CLEARANCE;
+        let row_starts = width - inset - row;
+        assert!(
+            row_starts - name_ends >= MARK_CLEARANCE,
+            "the name ends at {name_ends} and the labels start at {row_starts}"
+        );
     }
 
     #[test]
     fn columns_reorder_so_that_edges_do_not_cross() {
         let mut graph = ArchitectureGraph::new();
-        let upper = add_package(&mut graph, "a-upper");
-        let lower = add_package(&mut graph, "b-lower");
-        let crossed = add_package(&mut graph, "x-crossed");
-        let straight = add_package(&mut graph, "y-straight");
+        let upper = add_top(&mut graph, "a-upper");
+        let lower = add_top(&mut graph, "b-lower");
+        let crossed = add_top(&mut graph, "x-crossed");
+        let straight = add_top(&mut graph, "y-straight");
         // With alphabetic order in both columns these two edges cross.
         depend(&mut graph, &upper, &straight);
         depend(&mut graph, &lower, &crossed);
 
-        let layout = compute(&graph, &no_weights(), &drawn(), &Renames::default());
+        let layout = compute(&graph, &no_weights(), &Renames::default());
         let above =
             |a: &ElementId, b: &ElementId| layout.rects[a].center().y < layout.rects[b].center().y;
         assert_eq!(above(&upper, &lower), above(&straight, &crossed));

@@ -2,40 +2,59 @@
 //! [`cutaway_inspection::ports::source_analyzer::SourceAnalyzer`] for Rust
 //! projects.
 //!
-//! Cargo manifests locate the packages; the source text alone witnesses
-//! what depends on what, through `use` declarations, every qualified path
-//! the code mentions, and the bare names its calls and type positions
-//! speak. A dependency the manifest declares but nothing names produces no
-//! relation: the sources are the one truth about coupling.
+//! The directory tree already holds every file and directory; this analyzer
+//! adds to it what Rust says about them. Each package a Cargo manifest
+//! declares is a mark on the manifest's directory - the root for a manifest
+//! at the top of the tree - and a manifest declaring only a workspace marks
+//! nothing. A package is no element, and neither is a module: the module
+//! `physics` is the file `physics.rs` or `physics/mod.rs`, and a directory
+//! `physics/` beside `physics.rs` is a directory of its own.
 //!
-//! A dependency speaks from the declaration that writes it: a call in a
-//! function's body is the function's edge, a field's type the struct's, and
-//! what an `impl` block references belongs to the type it implements. A
-//! `use` declaration, top-level code, and everything a private declaration
-//! writes speak from the module - a private declaration is no element, so
-//! its coupling is the module's own.
+//! Inside a file, only declarations with a visibility modifier stand: its
+//! functions, types, and inline modules, whose own contents stay unread. A
+//! public method of an inherent impl of a public type stands inside its type
+//! as `Type::method`; what a trait impl gives a type stays the type's own.
+//! A bare declaration is its file's internals.
 //!
-//! Modules are files: the module tree of a package derives from the `src/`
-//! file layout (`foo.rs` or `foo/mod.rs`), and inline `mod` blocks stay
-//! items of their enclosing file. A module whose name also names a directory
-//! reads the file and that directory as one boundary, so what lies in `foo/`
-//! belongs to the module `foo`. Only declarations with a visibility modifier
-//! become items: a bare declaration is the module's internals, and a path
-//! that names one lands on the module. The crate root file is the package's
-//! own code rather than a module of its own, and so is every standalone
-//! crate root (`tests/`, `benches/`, `examples/`, `build.rs`, `src/bin/`):
-//! such a file reads nothing, it stands where the tree puts it holding the
-//! declarations written in it, and an import that resolves to a crate root
-//! lands on the package. Imports resolve down to the deepest
-//! file module that exists, one segment further onto a top-level
-//! declaration of that module when the path continues, and one more onto a
-//! public method the declaration holds (`Config::new`). A public method of
-//! an inherent impl is an element of its own, contained by its type; what
-//! a trait impl gives a type stays the type's own. A module that re-exports the
-//! named item instead of declaring it forwards the import onwards, so
-//! facades (`pub use element::Element;`) resolve to the item behind them.
-//! Targets outside the project (std, third-party crates) are not part of
-//! the architecture and produce no relation.
+//! The source text witnesses imports, through `use` declarations, every
+//! qualified path the code mentions, and the bare names its calls and type
+//! positions speak. The manifests witness declared dependencies: every entry
+//! of `[dependencies]`, `[dev-dependencies]` and `[build-dependencies]`, the
+//! `[target.<platform>]` forms included, that points by `path` at the
+//! directory of another package of the tree runs from the manifest file to
+//! that directory, once however many sections name it. The path is the
+//! entry's own, or that of the workspace root's `[workspace.dependencies]`
+//! entry it inherits through `workspace = true`. An entry
+//! without a path comes from a registry or a git repository and is no
+//! dependency, whatever its name. Code importing a package its manifest
+//! declares gives both: the declared dependency and the imports.
+//!
+//! An import starts at the declaration that writes it: a call in a
+//! function's body is the function's, a field's type the struct's, and what
+//! an `impl` block references belongs to the type it implements. A `use`
+//! declaration, top-level code, and everything a private declaration writes
+//! start at the file - a private declaration stands nowhere, so its coupling
+//! is its file's. The crate root (`src/lib.rs`, or `src/main.rs` without a
+//! lib) is a file like any other, and so is every standalone crate root
+//! (`tests/`, `benches/`, `examples/`, `build.rs`, `src/bin/`).
+//!
+//! An import ends at the most specific thing it names. It resolves down the
+//! module tree of the `src/` layout to the deepest file module that exists
+//! and ends at the file defining it; one segment further onto a top-level
+//! declaration of that file when the path continues and names a public one,
+//! and one more onto a method the declaration holds (`Config::new`). A
+//! private item ends at its file, the crate root's private items at the
+//! crate root file. A crate whose root file the sources do not hold ends at
+//! the directory its manifest marks. A module that re-exports the named item
+//! instead of declaring it forwards the import onwards, so facades (`pub use
+//! element::Element;`) resolve to the item behind them. Targets outside the
+//! project (std, third-party crates) are no dependency.
+//!
+//! A crate name several packages of the project share cannot be told apart:
+//! an import through it draws nothing, and every manifest declaring that
+//! name carries a gap saying so. The name is a conflict only once something
+//! names it. Two files defining one module (`foo.rs` and `foo/mod.rs`) are a
+//! gap at both files, and imports of that module are not followed.
 //!
 //! Nothing outside this crate knows any of this is Rust-specific.
 
@@ -47,13 +66,14 @@ mod reexports;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::{Element, ElementId, ElementName, Relation, RelationKind, SemanticKind};
+use cutaway_architecture::{AnalyzerName, Colour, ElementId, MarkLabel};
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, Extent, GapReason, Interpretation, SourceAnalyzer, SourceStructure,
+    AnalysisGap, DeclarationRef, Dependency, DependencyEnd, DependencyStart, DirectoryMark,
+    GapReason, OtherManifests, SourceAnalyzer, SourceStructure,
 };
-use cutaway_inspection::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
+use cutaway_inspection::ports::source_tree::{SourceFile, SourcePath};
 
-use crate::declarations::{Attributions, Declaration, DeclarationIndex, NestedDeclaration};
+use crate::declarations::{Attributions, DeclarationIndex, FileDeclarations};
 use crate::imports::{Import, Reference};
 use crate::manifest::DiscoveredPackage;
 use crate::modules::{ModuleCatalog, ModuleSurface, ResolvedTarget};
@@ -61,13 +81,16 @@ use crate::reexports::ReexportTable;
 
 pub struct RustSourceAnalyzer;
 
+/// The colour every Rust crate's mark is painted in.
+const CRATE_COLOUR: Colour = Colour {
+    red: 222,
+    green: 165,
+    blue: 132,
+};
+
 /// What one source file contributes before import resolution.
 struct ParsedFile {
-    path: SourcePath,
-    declarations: Vec<Declaration>,
-    /// The public methods the file's inherent impl blocks declare for its
-    /// public types.
-    nested: Vec<NestedDeclaration>,
+    declarations: FileDeclarations,
     imports: Vec<Import>,
     /// Paths the file mentions outside its `use` declarations.
     references: Vec<Reference>,
@@ -75,27 +98,27 @@ struct ParsedFile {
     attributions: Attributions,
 }
 
+impl ParsedFile {
+    fn path(&self) -> &SourcePath {
+        &self.declarations.path
+    }
+}
+
 impl SourceAnalyzer for RustSourceAnalyzer {
+    fn name(&self) -> AnalyzerName {
+        AnalyzerName::new("Rust").expect("the analyzer's name is not empty")
+    }
+
     fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
-        let (packages, mut gaps) = manifest::discover_packages(files);
-        let (catalog, contested) = ModuleCatalog::build(&packages, files);
-        gaps.extend(contested);
+        let manifest::Manifests {
+            packages,
+            dependencies: declared,
+            mut gaps,
+        } = manifest::read(files);
+        let (catalog, conflicting_definitions) = ModuleCatalog::build(&packages, files);
+        gaps.extend(conflicting_definitions);
 
-        let mut interpretations = Vec::new();
-        let mut relations = BTreeSet::new();
-
-        for package in &packages {
-            interpretations.push(Interpretation {
-                element: package_element(package),
-                extent: package_extent(package),
-            });
-        }
-
-        interpretations.extend(
-            catalog
-                .modules()
-                .filter_map(modules::Module::interpretation),
-        );
+        let marks = packages.iter().map(crate_mark).collect();
 
         // Two passes over the sources: imports resolve against the
         // declarations and re-exports of every file, so all files parse
@@ -117,18 +140,14 @@ impl SourceAnalyzer for RustSourceAnalyzer {
             let (tree, gap) = parse(text, &file.path);
             gaps.extend(gap);
             let root = tree.root_node();
-            let declarations = declarations::top_level(root, text, &file.path);
-            declaration_index.add(&file.path, &declarations);
-            let nested = declarations::nested(root, text, &file.path, &declarations);
-            declaration_index.add_nested(&file.path, &nested);
+            let declarations = FileDeclarations::read(root, text, &file.path);
+            declaration_index.add(&declarations);
             let imports = imports::declared(root, text);
             reexports.add(&file.path, &imports);
             let references = imports::referenced(root, text);
-            let attributions = declarations::attributions(root, text, &declarations, &nested);
+            let attributions = declarations.attributions(root, text);
             parsed.push(ParsedFile {
-                path: file.path.clone(),
                 declarations,
-                nested,
                 imports,
                 references,
                 attributions,
@@ -139,66 +158,54 @@ impl SourceAnalyzer for RustSourceAnalyzer {
             declarations: &declaration_index,
             reexports: &reexports,
         };
-        for file in parsed {
-            let module = catalog
-                .module_of(&file.path)
-                .expect("the first pass kept only cataloged files");
-            for declaration in &file.declarations {
-                // Only the module's surface joins the architecture; bare
-                // declarations are its internals.
-                if !declaration.public {
-                    continue;
-                }
-                interpretations.push(Interpretation {
-                    element: declaration.element.clone(),
-                    extent: Extent::Within {
-                        file: file.path.clone(),
-                        parent: None,
-                    },
-                });
-            }
-            for declaration in &file.nested {
-                interpretations.push(Interpretation {
-                    element: declaration.element.clone(),
-                    extent: Extent::Within {
-                        file: file.path.clone(),
-                        parent: Some(declaration.holder.clone()),
-                    },
-                });
-            }
-
-            witness_dependencies(&file, module, &catalog, &packages, surface, &mut relations);
+        let mut declarations = Vec::new();
+        let mut witnessed = Witnessed::default();
+        for file in &parsed {
+            declarations.extend(file.declarations.declared());
+            witness_dependencies(file, &catalog, surface, &mut witnessed);
         }
+        gaps.extend(shared_name_gaps(&packages, &witnessed.shared_names));
 
         SourceStructure {
-            interpretations,
-            relations: relations.into_iter().collect(),
+            marks,
+            declarations,
+            dependencies: declared.into_iter().chain(witnessed.dependencies).collect(),
             gaps,
         }
     }
 }
 
-/// What a package reads: the directory its manifest sits in - the whole
-/// repository for a manifest at the root, because a repository whose root
-/// manifest names a package is that package's territory.
-fn package_extent(package: &DiscoveredPackage) -> Extent {
-    Extent::directory(
-        DirectoryPath::new(&package.dir).expect("a manifest directory carries no trailing slash"),
-    )
+/// The mark of one package on the directory its manifest sits in.
+fn crate_mark(package: &DiscoveredPackage) -> DirectoryMark {
+    DirectoryMark {
+        directory: package.directory(),
+        label: MarkLabel::new("rust crate").expect("the mark label is not empty"),
+        package: package.name.clone(),
+        colour: CRATE_COLOUR,
+    }
 }
 
-/// Turns one file's imports and references into dependency relations. A
-/// `use` declaration is the module's plumbing whatever wrote it, so its
-/// edge speaks from the module; a reference speaks from the declaration
-/// enclosing it.
+/// What the sources witness across all files: the dependencies drawn, and
+/// the crate names imports went through that several packages share.
+#[derive(Default)]
+struct Witnessed {
+    dependencies: BTreeSet<Dependency>,
+    shared_names: BTreeSet<String>,
+}
+
+/// Turns one file's imports and references into dependencies. A `use`
+/// declaration is the file's plumbing whatever wrote it, so it starts at the
+/// file; a reference starts at the declaration enclosing it.
 fn witness_dependencies(
     file: &ParsedFile,
-    module: &modules::Module,
-    catalog: &ModuleCatalog,
-    packages: &[DiscoveredPackage],
+    catalog: &ModuleCatalog<'_>,
     surface: ModuleSurface<'_>,
-    relations: &mut BTreeSet<Relation>,
+    witnessed: &mut Witnessed,
 ) {
+    let module = catalog
+        .module_of(file.path())
+        .expect("the first pass kept only cataloged files");
+
     // What a `use` binds in this file, so a bare name resolves to what the
     // import brought in. The first `use` of a name in source order answers,
     // as everywhere else.
@@ -209,66 +216,34 @@ fn witness_dependencies(
         }
     }
 
-    // The containment chain within this file: a method sits in its type, a
-    // declaration in its module. An edge along that chain, in either
-    // direction, restates containment rather than witnessing a dependency.
-    let holder_of = |id: &ElementId| -> Option<ElementId> {
-        if let Some(nested) = file.nested.iter().find(|n| n.element.id == *id) {
-            return Some(nested.holder.clone());
+    let mut depend = |from: DependencyStart, target: ResolvedTarget| match target {
+        ResolvedTarget::SharedName(name) => {
+            witnessed.shared_names.insert(name);
         }
-        file.declarations
-            .iter()
-            .any(|d| d.element.id == *id)
-            .then(|| module.id())
-    };
-    let holders = |id: &ElementId| -> Vec<ElementId> {
-        let mut chain = Vec::new();
-        let mut current = id.clone();
-        while let Some(above) = holder_of(&current) {
-            chain.push(above.clone());
-            current = above;
-        }
-        chain
-    };
-    let mut depend = |from: ElementId, target: ResolvedTarget<'_>| {
-        let to = match target {
-            ResolvedTarget::Element(id) => {
-                if id == from
-                    || id == module.id()
-                    || holders(&from).contains(&id)
-                    || holders(&id).contains(&from)
-                {
-                    return;
-                }
-                id
+        ResolvedTarget::End(to) => {
+            if !restates_containment(&file.declarations, &from, &to) {
+                witnessed
+                    .dependencies
+                    .insert(Dependency::Import { from, to });
             }
-            ResolvedTarget::Package(package) => package_id(package),
-        };
-        if to == from {
-            return;
         }
-        relations.insert(Relation {
-            from,
-            to,
-            kind: RelationKind::DependsOn,
-        });
     };
 
     for import in &file.imports {
-        if let Some(target) = catalog.resolve(module, &import.path, packages, surface) {
-            depend(module.id(), target);
+        if let Some(target) = catalog.resolve(module, &import.path, surface) {
+            depend(DependencyStart::File(file.path().clone()), target);
         }
     }
     for reference in &file.references {
         let resolved = catalog
-            .resolve(module, &reference.path, packages, surface)
+            .resolve(module, &reference.path, surface)
             .or_else(|| {
                 // A name no declaration of this module claims may be one a
                 // `use` brought in: the bound path says where it leads.
                 let bound = bindings.get(reference.path.first()?.as_str())?;
                 let mut expanded = bound.to_vec();
                 expanded.extend_from_slice(&reference.path[1..]);
-                catalog.resolve(module, &expanded, packages, surface)
+                catalog.resolve(module, &expanded, surface)
             });
         let Some(target) = resolved else {
             continue;
@@ -277,9 +252,79 @@ fn witness_dependencies(
             .attributions
             .speaker_at(reference.span.start)
             .cloned()
-            .unwrap_or_else(|| module.id());
+            .map_or_else(
+                || DependencyStart::File(file.path().clone()),
+                DependencyStart::Declaration,
+            );
         depend(from, target);
     }
+}
+
+/// Whether a dependency only restates where its ends stand in this file: an
+/// edge onto the file itself, or along the chain from a method up through
+/// its type to the file, in either direction.
+fn restates_containment(
+    file: &FileDeclarations,
+    from: &DependencyStart,
+    to: &DependencyEnd,
+) -> bool {
+    let from_declaration = match from {
+        DependencyStart::Declaration(declaration) => Some(declaration),
+        DependencyStart::File(_) => None,
+    };
+    let to_declaration = match to {
+        DependencyEnd::Declaration(declaration) => Some(declaration),
+        DependencyEnd::File(_) | DependencyEnd::Directory(_) => None,
+    };
+    let from = from.element_id();
+    let to = to.element_id();
+    to == from
+        || to == file.path.element_id()
+        || holders(file, from_declaration).contains(&to)
+        || holders(file, to_declaration).contains(&from)
+}
+
+/// What a declaration of this file stands inside, nearest first: its type
+/// for a method, then the file. Nothing for a declaration of another file.
+fn holders(file: &FileDeclarations, declaration: Option<&DeclarationRef>) -> Vec<ElementId> {
+    let Some(declaration) = declaration.filter(|declaration| declaration.file == file.path) else {
+        return Vec::new();
+    };
+    file.enclosing(declaration)
+        .map(|enclosing| enclosing.element_id())
+        .into_iter()
+        .chain([file.path.element_id()])
+        .collect()
+}
+
+/// One gap at each manifest declaring a crate name an import went through
+/// while other packages of the project share it.
+fn shared_name_gaps(
+    packages: &[DiscoveredPackage],
+    shared_names: &BTreeSet<String>,
+) -> Vec<AnalysisGap> {
+    let mut gaps = Vec::new();
+    for name in shared_names {
+        let sharing: Vec<&DiscoveredPackage> = packages
+            .iter()
+            .filter(|package| package.import_name() == *name)
+            .collect();
+        for package in &sharing {
+            let others = sharing
+                .iter()
+                .filter(|other| other.manifest != package.manifest)
+                .map(|other| other.manifest.clone());
+            gaps.push(AnalysisGap {
+                path: package.manifest.clone(),
+                reason: GapReason::SharedPackageName {
+                    name: package.name.clone(),
+                    others: OtherManifests::new(others)
+                        .expect("a shared name is declared by at least two manifests"),
+                },
+            });
+        }
+    }
+    gaps
 }
 
 /// The syntax tree of one file, and the gap where the grammar lost the
@@ -340,18 +385,6 @@ fn collect_unreadable(node: tree_sitter::Node<'_>, out: &mut Vec<tree_sitter::Po
     for child in node.children(&mut cursor) {
         collect_unreadable(child, out);
     }
-}
-
-fn package_element(package: &DiscoveredPackage) -> Element {
-    Element::semantic(
-        package_id(package),
-        SemanticKind::Package,
-        ElementName::new(&package.name).expect("a package name is never empty"),
-    )
-}
-
-pub(crate) fn package_id(package: &DiscoveredPackage) -> ElementId {
-    ElementId::package(&ElementName::new(&package.name).expect("a package name is never empty"))
 }
 
 #[cfg(test)]

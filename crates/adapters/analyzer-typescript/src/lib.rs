@@ -7,41 +7,70 @@
 //! declares the packages, and the same grammar family reads the sources. A
 //! project that mixes `.ts` and `.js` files has one architecture, not two.
 //!
-//! package.json manifests locate the packages; the source text alone
-//! witnesses what depends on what, through every specifier a file names, every
-//! name it takes across that boundary, and every name the rest of the file
-//! writes where a name can only mean a declaration: a call, a constructor, a
-//! heritage clause, a type position, a JSX element. Such a name resolves
-//! against the file's own declarations first, then through what its imports
-//! bound. A dependency the manifest declares but nothing names produces no
-//! relation: the sources are the one truth about coupling.
+//! The directory tree is the structure of the picture, and this analyzer only
+//! adds to it. A package.json naming a package marks the directory it stands
+//! in - the root, for a manifest at the top of the tree - as an npm package
+//! under that name. The mark changes nothing about the directory, and no
+//! element stands for the package or for a file read as a module: a file is
+//! a file, and what the analyzer reads in it are its declarations and its
+//! dependencies.
 //!
-//! A dependency speaks from the declaration that writes it: a call in a
-//! function's body is the function's edge, a property's type the interface's,
-//! and a component rendered in a component's body the renderer's. A public
-//! method of an exported class is an element of its own, contained by the
-//! class and speaking for itself; a private member keeps speaking as the
-//! class. An import statement, top-level code, and everything an unexported
-//! declaration writes speak from the module - an unexported declaration is no
-//! element, so its coupling is the module's own.
+//! A package.json declares what its package depends on in its
+//! `dependencies`, `devDependencies`, `peerDependencies` and
+//! `optionalDependencies`, all alike. An entry naming a package of the
+//! repository is a declared dependency from the package.json file to that
+//! package's directory, however many sections name it. An entry whose value
+//! is a path names its package by the directory the path leads to, whatever
+//! its key; an entry whose value selects a version - a range, a tag, a
+//! `workspace:` range - names the package carrying its key as its name, as
+//! workspaces resolve it; a `workspace:<name>@<range>` alias names the
+//! package `<name>`, whatever its key; an entry whose value fetches a
+//! package from elsewhere - an `npm:` alias, a git or URL specifier, a
+//! tarball - names nothing of the repository, whatever its key. A key no package of the
+//! repository carries names a registry package, and a path to a directory no
+//! manifest marks names no package; neither draws anything, and neither does
+//! a manifest naming its own package.
 //!
-//! Files are modules: a specifier names a file, so the file is the unit of
-//! dependency, and a module is read out of a whole file. The language reads
-//! nothing into a directory, so this analyzer states nothing about
-//! directories at all: the inspection core builds the tree of them and
-//! decides which of them earn a boundary. The entry file of a
-//! package dissolves instead: to every consumer, importing the package by
-//! name and the surface of its entry file are one boundary, so that file is no
-//! element, its declarations are the package's items, and a specifier that
-//! resolves to it lands on the package.
+//! The source text witnesses what depends on what, through every specifier a
+//! file names, every name it takes across that boundary, and every name the
+//! rest of the file writes where a name can only mean a declaration: a call,
+//! a constructor, a heritage clause, a type position, a JSX element. Such a
+//! name resolves against the file's own declarations first, then through what
+//! its imports bound.
 //!
-//! Export decides what joins the architecture: an exported declaration
-//! becomes an item, an unexported one is the module's internals, and a name
-//! that resolves onto it lands on the module. A file that re-exports a name
+//! A dependency starts at the declaration that writes it: a call in a
+//! function's body is the function's, a property's type the interface's, and
+//! a component rendered in a component's body the renderer's. A public method
+//! of an exported class is a declaration inside the class and speaks for
+//! itself; a private member keeps speaking as the class. An import statement,
+//! top-level code, and everything an unexported declaration writes start at
+//! the file - an unexported declaration stands nowhere in the picture, so its
+//! coupling is the file's own. A package's entry file is a file like any
+//! other.
+//!
+//! A dependency ends at the most specific thing it names. A specifier names a
+//! file, and a name taken from it the declaration behind that name when the
+//! file exports it, else the file itself. A specifier naming a package enters
+//! it through its entry file, so a name the entry exports ends at the
+//! declaration behind it, while a bare import and a name the entry keeps
+//! internal end at the entry file. Where no file of the package answers - its
+//! entry is no file the repository holds, or a subpath names none - the
+//! import ends at the package's directory. A file that re-exports a name
 //! instead of declaring it forwards resolution onwards, so an import through
-//! a barrel file reaches the item behind it. Targets outside the project (npm
-//! dependencies, runtime builtins, anything under `node_modules`) are not
-//! part of the architecture and produce no relation.
+//! a barrel file reaches the declaration behind it. An import statement
+//! every name of which reaches a declaration ends at those declarations
+//! alone; a statement naming nothing more specific - a bare import, a
+//! namespace import, a name that reaches no declaration - also ends where its
+//! specifier leads. An edge that only
+//! restates where something stands in its file - a declaration on its own
+//! file or on the class around it - is no dependency.
+//!
+//! Targets outside the repository (npm dependencies, runtime builtins,
+//! anything under `node_modules`) are no end of a dependency. Neither is a
+//! package name two packages of the repository share: nothing tells which of
+//! them an import or a manifest entry naming it means, so it draws nothing,
+//! and every manifest declaring a name something names that way carries a
+//! gap saying so.
 //!
 //! tsconfig.json path aliases stay out of scope on purpose: they are a
 //! compiler configuration layer written over the module system, not the
@@ -57,16 +86,17 @@ mod reexports;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::{Element, ElementId, ElementName, Relation, RelationKind, SemanticKind};
+use cutaway_architecture::{AnalyzerName, PackageName};
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, Extent, GapReason, Interpretation, SourceAnalyzer, SourceStructure,
+    AnalysisGap, Dependency, DependencyEnd, DependencyStart, GapReason, SourceAnalyzer,
+    SourceStructure,
 };
-use cutaway_inspection::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
+use cutaway_inspection::ports::source_tree::{SourceFile, SourcePath};
 
 use crate::declarations::{Attributions, Declaration, DeclarationIndex, NestedDeclaration};
 use crate::imports::{Import, Reference};
-use crate::manifest::DiscoveredPackage;
-use crate::modules::{Module, ModuleCatalog, ModuleSurface, ResolvedSpecifier};
+use crate::manifest::{DiscoveredPackage, Manifests, Requirement};
+use crate::modules::{ModuleCatalog, ModuleSurface, RequiredPackage, ResolvedSpecifier, Specified};
 use crate::reexports::ReexportTable;
 
 pub struct TypeScriptSourceAnalyzer;
@@ -84,21 +114,101 @@ struct ParsedFile {
     attributions: Attributions,
 }
 
+impl ParsedFile {
+    /// Whether a dependency of `from` on `to` only restates where one of
+    /// them stands in this file: something on itself, a declaration on its
+    /// file or on a declaration around it, or the other way round.
+    fn restates_containment(&self, from: &DependencyStart, to: &DependencyEnd) -> bool {
+        let from = match from {
+            DependencyStart::File(path) => DependencyEnd::File(path.clone()),
+            DependencyStart::Declaration(declaration) => {
+                DependencyEnd::Declaration(declaration.clone())
+            }
+        };
+        from == *to || self.holders(&from).contains(to) || self.holders(to).contains(&from)
+    }
+
+    /// Everything that holds `place` within this file, innermost first: the
+    /// class around a method, then the file. Nothing for a place outside
+    /// this file.
+    fn holders(&self, place: &DependencyEnd) -> Vec<DependencyEnd> {
+        let mut chain = Vec::new();
+        let mut current = place.clone();
+        while let Some(above) = self.holder_of(&current) {
+            chain.push(above.clone());
+            current = above;
+        }
+        chain
+    }
+
+    fn holder_of(&self, place: &DependencyEnd) -> Option<DependencyEnd> {
+        let DependencyEnd::Declaration(declaration) = place else {
+            return None;
+        };
+        if declaration.file != self.path {
+            return None;
+        }
+        Some(
+            match self
+                .nested
+                .iter()
+                .find(|nested| nested.stated.reference() == *declaration)
+                .and_then(|nested| nested.stated.enclosing_reference())
+            {
+                Some(enclosing) => DependencyEnd::Declaration(enclosing),
+                None => DependencyEnd::File(self.path.clone()),
+            },
+        )
+    }
+}
+
+/// What the files witness about each other across the whole project.
+#[derive(Default)]
+struct Witnessed {
+    dependencies: BTreeSet<Dependency>,
+    /// The package names two packages or more share that an import or a
+    /// manifest entry names.
+    shared_names: BTreeSet<PackageName>,
+}
+
+impl Witnessed {
+    fn depend(&mut self, file: &ParsedFile, from: DependencyStart, to: DependencyEnd) {
+        if !file.restates_containment(&from, &to) {
+            self.dependencies.insert(Dependency::Import { from, to });
+        }
+    }
+
+    fn require(&mut self, requirement: &Requirement, catalog: &ModuleCatalog) {
+        match catalog.resolve_required(&requirement.required) {
+            RequiredPackage::Within(package) => {
+                if package != requirement.manifest.directory() {
+                    self.dependencies.insert(Dependency::Declared {
+                        manifest: requirement.manifest.clone(),
+                        package,
+                    });
+                }
+            }
+            RequiredPackage::Shared(name) => {
+                self.shared_names.insert(name);
+            }
+            RequiredPackage::Outside => {}
+        }
+    }
+}
+
 impl SourceAnalyzer for TypeScriptSourceAnalyzer {
+    fn name(&self) -> AnalyzerName {
+        AnalyzerName::new("TypeScript").expect("the analyzer name is not empty")
+    }
+
     fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
-        let (packages, mut gaps) = manifest::discover_packages(files);
-        let catalog = ModuleCatalog::build(&packages, files);
-
-        let mut interpretations: Vec<Interpretation> = packages
-            .iter()
-            .map(|package| Interpretation {
-                element: package_element(package),
-                extent: package_extent(package),
-            })
-            .collect();
-        let mut relations = BTreeSet::new();
-
-        interpretations.extend(catalog.modules().filter_map(Module::interpretation));
+        let Manifests {
+            packages,
+            requirements,
+            mut gaps,
+        } = manifest::read_manifests(files);
+        let marks = packages.iter().map(DiscoveredPackage::mark).collect();
+        let catalog = ModuleCatalog::build(packages, files);
 
         // Two passes over the sources: a name resolves against the
         // declarations and re-exports of every file, so all files parse
@@ -107,7 +217,7 @@ impl SourceAnalyzer for TypeScriptSourceAnalyzer {
         let mut declaration_index = DeclarationIndex::default();
         let mut reexports = ReexportTable::default();
         for file in files {
-            if catalog.module_of(&file.path).is_none() {
+            if !catalog.holds(&file.path) {
                 continue;
             }
             let Ok(text) = std::str::from_utf8(&file.contents) else {
@@ -139,125 +249,90 @@ impl SourceAnalyzer for TypeScriptSourceAnalyzer {
             declarations: &declaration_index,
             reexports: &reexports,
         };
-        let mut declared_ids = BTreeSet::new();
-        for file in parsed {
-            let module = catalog
-                .module_of(&file.path)
-                .expect("the first pass kept only cataloged files");
-            for declaration in &file.declarations {
-                // Only the module's surface joins the architecture;
-                // unexported declarations are its internals. One file may
-                // bind the same name twice; the first binding in source order
-                // answers, as the declaration index does.
-                if !declaration.exported || !declared_ids.insert(declaration.element.id.clone()) {
-                    continue;
+        let mut declarations = Vec::new();
+        let mut stated = BTreeSet::new();
+        let mut witnessed = Witnessed::default();
+        for file in &parsed {
+            // Only what the file exports stands in the picture; unexported
+            // declarations are its internals. One file may bind the same
+            // name twice; the first binding in source order answers, as the
+            // declaration index does.
+            let exported = file
+                .declarations
+                .iter()
+                .filter(|declaration| declaration.exported)
+                .map(|declaration| &declaration.stated)
+                .chain(file.nested.iter().map(|declaration| &declaration.stated));
+            for declaration in exported {
+                if stated.insert(declaration.reference()) {
+                    declarations.push(declaration.clone());
                 }
-                interpretations.push(Interpretation {
-                    element: declaration.element.clone(),
-                    extent: Extent::Within {
-                        file: file.path.clone(),
-                        parent: None,
-                    },
-                });
             }
-            for declaration in &file.nested {
-                if !declared_ids.insert(declaration.element.id.clone()) {
-                    continue;
-                }
-                interpretations.push(Interpretation {
-                    element: declaration.element.clone(),
-                    extent: Extent::Within {
-                        file: file.path.clone(),
-                        parent: Some(declaration.holder.clone()),
-                    },
-                });
-            }
-
-            witness_dependencies(&file, module, &catalog, &packages, surface, &mut relations);
+            witness_dependencies(file, &catalog, surface, &mut witnessed);
         }
+        for requirement in &requirements {
+            witnessed.require(requirement, &catalog);
+        }
+        gaps.extend(catalog.shared_name_gaps(&witnessed.shared_names));
 
         SourceStructure {
-            interpretations,
-            relations: relations.into_iter().collect(),
+            marks,
+            declarations,
+            dependencies: witnessed.dependencies.into_iter().collect(),
             gaps,
         }
     }
 }
 
-/// What a package reads: the directory its manifest sits in - the whole
-/// repository for a manifest at the root.
-fn package_extent(package: &DiscoveredPackage) -> Extent {
-    Extent::directory(
-        DirectoryPath::new(&package.dir).expect("a manifest directory carries no trailing slash"),
-    )
-}
-
-/// Turns one file's imports and references into dependency relations. An
-/// import statement is the module's plumbing whatever wrote it, so its edge
-/// speaks from the module; a reference speaks from the declaration enclosing
-/// it.
+/// Turns one file's imports and references into dependencies. An import
+/// statement is the file's plumbing whatever wrote it, so it starts at the
+/// file; a reference starts at the declaration enclosing it.
 fn witness_dependencies(
     file: &ParsedFile,
-    module: &Module,
     catalog: &ModuleCatalog,
-    packages: &[DiscoveredPackage],
     surface: ModuleSurface<'_>,
-    relations: &mut BTreeSet<Relation>,
+    witnessed: &mut Witnessed,
 ) {
-    // The containment chain within this file: a method sits in its class, a
-    // declaration in its module. An edge along that chain, in either
-    // direction, restates containment rather than witnessing a dependency.
-    let holder_of = |id: &ElementId| -> Option<ElementId> {
-        if let Some(nested) = file.nested.iter().find(|n| &n.element.id == id) {
-            return Some(nested.holder.clone());
-        }
-        file.declarations
-            .iter()
-            .any(|d| &d.element.id == id)
-            .then(|| module.id())
-    };
-    let holders = |id: &ElementId| -> Vec<ElementId> {
-        let mut chain = Vec::new();
-        let mut current = id.clone();
-        while let Some(above) = holder_of(&current) {
-            chain.push(above.clone());
-            current = above;
-        }
-        chain
-    };
-    let mut depend = |from: &ElementId, to: &ElementId| {
-        if from == to
-            || to == &module.id()
-            || holders(from).contains(to)
-            || holders(to).contains(from)
-        {
-            return;
-        }
-        relations.insert(Relation {
-            from: from.clone(),
-            to: to.clone(),
-            kind: RelationKind::DependsOn,
-        });
-    };
+    let the_file = || DependencyStart::File(file.path.clone());
 
     // What the file's imports leave behind for the rest of it: a namespace
-    // under its qualifier, and every other imported name bound to the element
-    // that answers for it. The first binding of a name in source order
-    // answers, as everywhere else.
+    // under its qualifier, and every other imported name bound to what it
+    // ends at. The first binding of a name in source order answers, as
+    // everywhere else.
     let mut qualifiers: BTreeMap<&str, ResolvedSpecifier> = BTreeMap::new();
-    let mut bindings: BTreeMap<&str, ElementId> = BTreeMap::new();
+    let mut bindings: BTreeMap<&str, DependencyEnd> = BTreeMap::new();
     for import in &file.imports {
-        let Some(target) = catalog.resolve_specifier(&file.path, &import.specifier, packages)
-        else {
-            continue;
-        };
-        depend(&module.id(), &target.id);
-        for imported in &import.names {
-            let to = catalog.resolve_name(&target, &imported.name, packages, surface);
-            depend(&module.id(), &to);
-            if let Some(local) = &imported.local {
-                bindings.entry(local).or_insert(to);
+        let target = match catalog.resolve_specifier(&file.path, &import.specifier) {
+            Specified::Within(target) => target,
+            Specified::Shared(name) => {
+                witnessed.shared_names.insert(name);
+                continue;
             }
+            Specified::Outside => continue,
+        };
+        let ends: Vec<DependencyEnd> = import
+            .names
+            .iter()
+            .map(|imported| {
+                let to = catalog.resolve_name(&target, &imported.name, surface);
+                if let Some(local) = &imported.local {
+                    bindings.entry(local).or_insert_with(|| to.clone());
+                }
+                to
+            })
+            .collect();
+        // The statement names its target as a whole unless every name it
+        // takes reaches a declaration, which is the more specific end.
+        let names_declarations_alone = import.namespace.is_none()
+            && !ends.is_empty()
+            && ends
+                .iter()
+                .all(|end| matches!(end, DependencyEnd::Declaration(_)));
+        if !names_declarations_alone {
+            witnessed.depend(file, the_file(), target.end());
+        }
+        for to in ends {
+            witnessed.depend(file, the_file(), to);
         }
         if let Some(namespace) = &import.namespace {
             qualifiers.entry(namespace).or_insert(target);
@@ -265,23 +340,16 @@ fn witness_dependencies(
     }
 
     for reference in &file.references {
-        let Some(to) = resolve_reference(
-            file,
-            reference,
-            catalog,
-            packages,
-            surface,
-            &qualifiers,
-            &bindings,
-        ) else {
+        let Some(to) = resolve_reference(file, reference, catalog, surface, &qualifiers, &bindings)
+        else {
             continue;
         };
         let from = file
             .attributions
             .speaker_at(reference.span.start)
             .cloned()
-            .unwrap_or_else(|| module.id());
-        depend(&from, &to);
+            .map_or_else(the_file, DependencyStart::Declaration);
+        witnessed.depend(file, from, to);
     }
 }
 
@@ -296,28 +364,24 @@ fn resolve_reference(
     file: &ParsedFile,
     reference: &Reference,
     catalog: &ModuleCatalog,
-    packages: &[DiscoveredPackage],
     surface: ModuleSurface<'_>,
     qualifiers: &BTreeMap<&str, ResolvedSpecifier>,
-    bindings: &BTreeMap<&str, ElementId>,
-) -> Option<ElementId> {
+    bindings: &BTreeMap<&str, DependencyEnd>,
+) -> Option<DependencyEnd> {
     if let Some(qualifier) = &reference.qualifier {
         let target = qualifiers.get(qualifier.as_str())?;
-        return Some(catalog.resolve_name(target, &reference.name, packages, surface));
+        return Some(catalog.resolve_name(target, &reference.name, surface));
     }
     if let Some(own) = surface
         .declarations
         .declaration(&file.path, &reference.name)
     {
-        // An unexported declaration is the module's internals: what names it
-        // says nothing beyond the module it already sits in.
+        // An unexported declaration is the file's internals: what names it
+        // says nothing beyond the file it already stands in.
         return Some(if own.exported {
-            own.id.clone()
+            DependencyEnd::Declaration(own.reference.clone())
         } else {
-            catalog
-                .module_of(&file.path)
-                .expect("the first pass kept only cataloged files")
-                .id()
+            DependencyEnd::File(file.path.clone())
         });
     }
     bindings.get(reference.name.as_str()).cloned()
@@ -394,18 +458,6 @@ fn grammar(extension: Option<&str>) -> tree_sitter::Language {
         Some("ts" | "mts" | "cts") => tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         _ => tree_sitter_typescript::LANGUAGE_TSX.into(),
     }
-}
-
-fn package_element(package: &DiscoveredPackage) -> Element {
-    Element::semantic(
-        package_id(package),
-        SemanticKind::Package,
-        ElementName::new(&package.name).expect("a package name is never empty"),
-    )
-}
-
-pub(crate) fn package_id(package: &DiscoveredPackage) -> ElementId {
-    ElementId::package(&ElementName::new(&package.name).expect("a package name is never empty"))
 }
 
 fn text_of(node: tree_sitter::Node<'_>, text: &str) -> String {

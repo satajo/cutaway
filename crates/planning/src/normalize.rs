@@ -200,14 +200,21 @@ fn stripped_relation(relation: &Relation) -> Relation {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{Element, ElementName, SemanticKind};
+    use std::collections::BTreeSet;
+
+    use cutaway_architecture::{DeclarationKind, Element, ElementName};
 
     use crate::Note;
+    use crate::element::{PlannedElement, PlannedKind};
 
     use super::*;
 
     fn id(text: &str) -> ElementId {
         ElementId::new(text).unwrap()
+    }
+
+    fn name(text: &str) -> ElementName {
+        ElementName::new(text).unwrap()
     }
 
     fn depends(from: &str, to: &str) -> Relation {
@@ -222,32 +229,31 @@ mod tests {
         Note::new(text).unwrap()
     }
 
-    /// package:a ⊃ {a/one, a/two}, package:b ⊃ b/lib ⊃ b/lib#function:go.
-    /// Concrete dependencies: a/one -> b/lib, a/two -> b/lib#function:go,
-    /// and the manifest-style package:a -> package:b.
+    /// a ⊃ {a/one.rs, a/two.rs}, b ⊃ b/lib.rs ⊃ b/lib.rs#function:go.
+    /// Concrete dependencies: a/one.rs -> b/lib.rs and
+    /// a/two.rs -> b/lib.rs#function:go.
     fn base() -> ArchitectureGraph {
         let mut graph = ArchitectureGraph::new();
-        for (element, kind) in [
-            ("package:a", SemanticKind::Package),
-            ("package:b", SemanticKind::Package),
-            ("a/one", SemanticKind::Module),
-            ("a/two", SemanticKind::Module),
-            ("b/lib", SemanticKind::Module),
-            ("b/lib#function:go", SemanticKind::Function),
+        for element in [
+            Element::directory(id("a"), name("a"), BTreeSet::new()),
+            Element::directory(id("b"), name("b"), BTreeSet::new()),
+            Element::file(id("a/one.rs"), name("one.rs"), None),
+            Element::file(id("a/two.rs"), name("two.rs"), None),
+            Element::file(id("b/lib.rs"), name("lib.rs"), None),
+            Element::declaration(
+                id("b/lib.rs#function:go"),
+                name("go"),
+                DeclarationKind::Function,
+                None,
+            ),
         ] {
-            graph
-                .add_element(Element::semantic(
-                    id(element),
-                    kind,
-                    ElementName::new(element).unwrap(),
-                ))
-                .unwrap();
+            graph.add_element(element).unwrap();
         }
         for (from, to) in [
-            ("package:a", "a/one"),
-            ("package:a", "a/two"),
-            ("package:b", "b/lib"),
-            ("b/lib", "b/lib#function:go"),
+            ("a", "a/one.rs"),
+            ("a", "a/two.rs"),
+            ("b", "b/lib.rs"),
+            ("b/lib.rs", "b/lib.rs#function:go"),
         ] {
             graph
                 .add_relation(Relation {
@@ -258,9 +264,8 @@ mod tests {
                 .unwrap();
         }
         for (from, to) in [
-            ("a/one", "b/lib"),
-            ("a/two", "b/lib#function:go"),
-            ("package:a", "package:b"),
+            ("a/one.rs", "b/lib.rs"),
+            ("a/two.rs", "b/lib.rs#function:go"),
         ] {
             graph.add_relation(depends(from, to)).unwrap();
         }
@@ -280,94 +285,79 @@ mod tests {
     #[test]
     fn a_removal_of_a_concrete_relation_survives_normalization_unchanged() {
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::RemoveRelation(depends("a/one", "b/lib")))
-            .unwrap();
+        plan.propose(ProposedChange::RemoveRelation(depends(
+            "a/one.rs", "b/lib.rs",
+        )))
+        .unwrap();
         assert_eq!(plan.normalized(&base()), plan);
     }
 
     #[test]
     fn a_boundary_level_removal_expands_to_the_concrete_dependencies_it_covers() {
-        let mut base = base();
-        // Without the manifest dependency the boundary pair names nothing
-        // concrete, so it must expand instead of standing verbatim.
-        base.remove_relation(&depends("package:a", "package:b"))
-            .unwrap();
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::RemoveRelation(depends(
-            "package:a",
-            "package:b",
-        )))
-        .unwrap();
+        plan.propose(ProposedChange::RemoveRelation(depends("a", "b")))
+            .unwrap();
 
         assert_eq!(
-            removals(&plan.normalized(&base)),
+            removals(&plan.normalized(&base())),
             vec![
-                depends("a/one", "b/lib"),
-                depends("a/two", "b/lib#function:go"),
+                depends("a/one.rs", "b/lib.rs"),
+                depends("a/two.rs", "b/lib.rs#function:go"),
             ]
         );
     }
 
     #[test]
-    fn a_manifest_dependency_naming_the_boundary_verbatim_stays_itself() {
+    fn a_dependency_naming_a_boundary_verbatim_stays_itself() {
+        let mut base = base();
+        // An import of a whole package ends at the directory of the package.
+        base.add_relation(depends("a/one.rs", "b")).unwrap();
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::RemoveRelation(depends(
-            "package:a",
-            "package:b",
-        )))
-        .unwrap();
+        plan.propose(ProposedChange::RemoveRelation(depends("a/one.rs", "b")))
+            .unwrap();
         assert_eq!(
-            removals(&plan.normalized(&base())),
-            vec![depends("package:a", "package:b")],
+            removals(&plan.normalized(&base)),
+            vec![depends("a/one.rs", "b")],
             "the base graph carries the pair verbatim, so it is already concrete"
         );
     }
 
     #[test]
     fn a_self_leaf_endpoint_is_stripped_to_the_frame_it_stands_for() {
-        // The stripped forms are the ids the boundary lens attaches edges to
-        // today: an entry a legacy file wrote on a frame's own-content leaf
-        // lands on the frame, and so matches the frame-attached provenance.
+        // The stripped forms are the ids the boundary lens attaches edges to:
+        // an entry a file wrote on a frame's own-content leaf lands on the
+        // frame, and so matches the frame-attached provenance.
         let mut plan = Plan::new();
         plan.propose(ProposedChange::RemoveRelation(depends(
-            "a/one",
-            "b/lib#self",
+            "a/one.rs",
+            "b/lib.rs#self",
         )))
         .unwrap();
-        plan.propose(ProposedChange::AddRelation(depends(
-            "package:a#self",
-            "b/lib",
-        )))
-        .unwrap();
+        plan.propose(ProposedChange::AddRelation(depends("a#self", "b/lib.rs")))
+            .unwrap();
 
         let normalized = plan.normalized(&base());
-        assert_eq!(removals(&normalized), vec![depends("a/one", "b/lib")]);
-        assert!(normalized.plans_addition_of(&depends("package:a", "b/lib")));
+        assert_eq!(removals(&normalized), vec![depends("a/one.rs", "b/lib.rs")]);
+        assert!(normalized.plans_addition_of(&depends("a", "b/lib.rs")));
     }
 
     #[test]
     fn a_removal_that_covers_nothing_concrete_is_dropped_as_stale() {
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::RemoveRelation(depends(
-            "package:b",
-            "package:a",
-        )))
-        .unwrap();
+        plan.propose(ProposedChange::RemoveRelation(depends("b", "a")))
+            .unwrap();
         assert!(plan.normalized(&base()).is_empty());
     }
 
     #[test]
     fn a_note_on_an_expanded_removal_lands_on_every_concrete_relation() {
-        let mut base = base();
-        base.remove_relation(&depends("package:a", "package:b"))
-            .unwrap();
-        let boundary = ProposedChange::RemoveRelation(depends("package:a", "package:b"));
+        let boundary = ProposedChange::RemoveRelation(depends("a", "b"));
         let mut plan = Plan::new();
         plan.propose(boundary.clone()).unwrap();
         plan.explain(&boundary, Some(note("cut the coupling")))
             .unwrap();
 
-        let normalized = plan.normalized(&base);
+        let normalized = plan.normalized(&base());
         for concrete in removals(&normalized) {
             assert_eq!(
                 normalized.note_of(&ProposedChange::RemoveRelation(concrete)),
@@ -378,23 +368,20 @@ mod tests {
 
     #[test]
     fn overlapping_removals_collapse_into_the_first_occurrence() {
-        let mut base = base();
-        base.remove_relation(&depends("package:a", "package:b"))
-            .unwrap();
-        let concrete = ProposedChange::RemoveRelation(depends("a/one", "b/lib"));
+        let concrete = ProposedChange::RemoveRelation(depends("a/one.rs", "b/lib.rs"));
         let mut plan = Plan::new();
         plan.propose(concrete.clone()).unwrap();
         plan.explain(&concrete, Some(note("first"))).unwrap();
-        let boundary = ProposedChange::RemoveRelation(depends("package:a", "package:b"));
+        let boundary = ProposedChange::RemoveRelation(depends("a", "b"));
         plan.propose(boundary.clone()).unwrap();
         plan.explain(&boundary, Some(note("second"))).unwrap();
 
-        let normalized = plan.normalized(&base);
+        let normalized = plan.normalized(&base());
         assert_eq!(
             removals(&normalized),
             vec![
-                depends("a/one", "b/lib"),
-                depends("a/two", "b/lib#function:go"),
+                depends("a/one.rs", "b/lib.rs"),
+                depends("a/two.rs", "b/lib.rs#function:go"),
             ]
         );
         assert_eq!(
@@ -406,19 +393,16 @@ mod tests {
 
     #[test]
     fn a_relation_annotation_on_a_boundary_pair_lands_on_the_concrete_dependencies() {
-        let mut base = base();
-        base.remove_relation(&depends("package:a", "package:b"))
-            .unwrap();
         let mut plan = Plan::new();
         plan.annotate(
-            Subject::Relation(depends("package:a", "package:b")),
+            Subject::Relation(depends("a", "b")),
             note("watch this seam"),
         );
 
-        let normalized = plan.normalized(&base);
+        let normalized = plan.normalized(&base());
         for concrete in [
-            depends("a/one", "b/lib"),
-            depends("a/two", "b/lib#function:go"),
+            depends("a/one.rs", "b/lib.rs"),
+            depends("a/two.rs", "b/lib.rs#function:go"),
         ] {
             assert_eq!(
                 normalized.annotation_of(&Subject::Relation(concrete)),
@@ -431,7 +415,7 @@ mod tests {
     fn a_stale_relation_annotation_is_dropped() {
         let mut plan = Plan::new();
         plan.annotate(
-            Subject::Relation(depends("package:b", "package:a")),
+            Subject::Relation(depends("b", "a")),
             note("nothing is behind this"),
         );
         assert!(plan.normalized(&base()).is_empty());
@@ -440,9 +424,7 @@ mod tests {
     fn renaming(subject: &str, to: &str) -> Modification {
         Modification {
             subject: id(subject),
-            kind: ModificationKind::Rename {
-                to: ElementName::new(to).unwrap(),
-            },
+            kind: ModificationKind::Rename { to: name(to) },
             note: None,
         }
     }
@@ -450,14 +432,14 @@ mod tests {
     #[test]
     fn a_modification_of_an_element_of_the_architecture_survives_normalization() {
         let mut plan = Plan::new();
-        plan.plan_modification(renaming("a/one", "first"));
+        plan.plan_modification(renaming("a/one.rs", "first.rs"));
         assert_eq!(plan.normalized(&base()), plan);
     }
 
     #[test]
     fn a_modification_of_an_element_the_architecture_no_longer_holds_is_dropped_as_stale() {
         let mut plan = Plan::new();
-        plan.plan_modification(renaming("a/gone", "first"));
+        plan.plan_modification(renaming("a/gone.rs", "first.rs"));
         assert!(plan.normalized(&base()).is_empty());
     }
 
@@ -465,18 +447,20 @@ mod tests {
     fn a_modification_written_on_a_self_leaf_speaks_about_the_frame() {
         let mut plan = Plan::new();
         plan.plan_modification(Modification {
-            subject: id("b/lib#self"),
+            subject: id("b/lib.rs#self"),
             kind: ModificationKind::Merge {
-                with: id("a/one#self"),
+                with: id("a/one.rs#self"),
             },
             note: None,
         });
 
         assert_eq!(
-            plan.normalized(&base()).modification_of(&id("b/lib")),
+            plan.normalized(&base()).modification_of(&id("b/lib.rs")),
             Some(&Modification {
-                subject: id("b/lib"),
-                kind: ModificationKind::Merge { with: id("a/one") },
+                subject: id("b/lib.rs"),
+                kind: ModificationKind::Merge {
+                    with: id("a/one.rs")
+                },
                 note: None,
             })
         );
@@ -486,24 +470,21 @@ mod tests {
     fn a_normalized_plan_contains_no_self_leaf_id() {
         let mut plan = Plan::new();
         plan.propose(ProposedChange::RemoveRelation(depends(
-            "a/one",
-            "b/lib#self",
+            "a/one.rs",
+            "b/lib.rs#self",
         )))
         .unwrap();
-        plan.propose(ProposedChange::AddRelation(depends(
-            "package:a#self",
-            "b/lib",
-        )))
-        .unwrap();
-        plan.annotate(Subject::Element(id("b/lib#self")), note("shrink this"));
+        plan.propose(ProposedChange::AddRelation(depends("a#self", "b/lib.rs")))
+            .unwrap();
+        plan.annotate(Subject::Element(id("b/lib.rs#self")), note("shrink this"));
         plan.annotate(
-            Subject::Relation(depends("a/one", "b/lib#self")),
+            Subject::Relation(depends("a/one.rs", "b/lib.rs#self")),
             note("a seam"),
         );
         plan.plan_modification(Modification {
-            subject: id("a/two#self"),
+            subject: id("a/two.rs#self"),
             kind: ModificationKind::Merge {
-                with: id("b/lib#self"),
+                with: id("b/lib.rs#self"),
             },
             note: None,
         });
@@ -545,7 +526,7 @@ mod tests {
     #[test]
     fn an_element_removal_the_architecture_no_longer_holds_is_dropped_as_stale() {
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::RemoveElement(id("a/gone")))
+        plan.propose(ProposedChange::RemoveElement(id("a/gone.rs")))
             .unwrap();
         assert!(plan.normalized(&base()).is_empty());
     }
@@ -553,21 +534,17 @@ mod tests {
     #[test]
     fn an_element_removal_naming_an_element_of_the_architecture_survives() {
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::RemoveElement(id("a/one")))
+        plan.propose(ProposedChange::RemoveElement(id("a/one.rs")))
             .unwrap();
         assert_eq!(plan.normalized(&base()), plan);
     }
 
     #[test]
     fn a_planned_element_can_be_planned_away_again() {
-        let planned = Element::semantic(
-            id("package:a/new"),
-            SemanticKind::Module,
-            ElementName::new("new").unwrap(),
-        );
+        let planned = PlannedElement::within(&id("a"), PlannedKind::File, name("new.rs")).unwrap();
         let mut plan = Plan::new();
         plan.propose(ProposedChange::AddElement(planned)).unwrap();
-        plan.propose(ProposedChange::RemoveElement(id("package:a/new")))
+        plan.propose(ProposedChange::RemoveElement(id("a/new.rs")))
             .unwrap();
         assert_eq!(
             plan.normalized(&base()),
@@ -578,19 +555,16 @@ mod tests {
 
     #[test]
     fn normalization_is_idempotent() {
-        let mut base = base();
-        base.remove_relation(&depends("package:a", "package:b"))
-            .unwrap();
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::RemoveRelation(depends(
-            "package:a",
-            "package:b",
-        )))
-        .unwrap();
-        plan.annotate(Subject::Relation(depends("a/one", "b/lib")), note("a seam"));
-        plan.plan_modification(renaming("a/one#self", "first"));
+        plan.propose(ProposedChange::RemoveRelation(depends("a", "b")))
+            .unwrap();
+        plan.annotate(
+            Subject::Relation(depends("a/one.rs", "b/lib.rs")),
+            note("a seam"),
+        );
+        plan.plan_modification(renaming("a/one.rs#self", "first.rs"));
 
-        let once = plan.normalized(&base);
-        assert_eq!(once.normalized(&base), once);
+        let once = plan.normalized(&base());
+        assert_eq!(once.normalized(&base()), once);
     }
 }

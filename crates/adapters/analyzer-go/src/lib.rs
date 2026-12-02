@@ -1,45 +1,58 @@
 //! Go ecosystem adapter: implements
 //! [`cutaway_inspection::ports::source_analyzer::SourceAnalyzer`] for Go
-//! projects.
+//! projects, under the name "Go".
 //!
-//! go.mod manifests locate the modules; the source text alone witnesses what
-//! depends on what, through the imports of every file and every name the code
-//! writes where a name can only mean a declaration: a call, a type position,
-//! a composite literal. A qualified name resolves against the directory its
-//! qualifier was imported from, a bare one against the file's own directory,
-//! whose files share a namespace. A requirement the manifest declares but
-//! nothing names produces no relation: the sources are the one truth about
-//! coupling.
+//! Every go.mod marks the directory it sits in as a go module, under the
+//! module path its `module` directive declares; a go.mod at the root marks
+//! the root. A Go package - a directory of `.go` files - is a directory the
+//! tree already holds, and it carries no mark: the name its `package` clause
+//! gives it only binds the qualifier an import introduces.
 //!
-//! A dependency speaks from the declaration that writes it: a call in a
-//! function's body is the function's edge, a field's type the struct's, and
-//! what a method writes belongs to the type its receiver extends. An
-//! exported method of an exported same-file type is an element of its own,
-//! contained by the type and speaking for itself; an unexported method
-//! keeps speaking as the type. An import, top-level code, and everything an
-//! unexported declaration writes speak from the file's own element - an
-//! unexported declaration is no element, so its coupling is the module's
-//! own.
+//! A go.mod's `require` directives declare what its module depends on. Every
+//! required module counts alike, indirect ones included: a require of a
+//! module another go.mod of the repository declares is a declared dependency
+//! from the requiring go.mod to the directory holding the required module's
+//! go.mod. A require names its module by exact module path; `replace`
+//! directives stay unread. A go.mod requiring its own module path draws
+//! nothing.
 //!
-//! Directories are the boundaries. Go compiles and imports a whole
-//! directory at once and lets its files share one namespace, so the
-//! directory is a module element. Go reads nothing into a file, so a file is
-//! no module: it stands where the tree puts it, inside its directory,
-//! holding the declarations written in it. The module root directory is the
-//! module's own code rather than a directory of its own: the go.mod module
-//! is that boundary, and an import that resolves to it lands on the package.
-//! Imports resolve down to the deepest directory that exists, and a
-//! qualified name one step further onto a declaration of that directory.
+//! Capitalization decides what joins the architecture. An exported top-level
+//! function or type is a declaration of the file that writes it, and an
+//! exported method of an exported same-file type is a declaration inside
+//! that type, named `Type.Method`. An unexported name is its package's
+//! internals and stands nowhere. Test files declare nothing importable, so
+//! they contribute no declarations - their imports and references still
+//! witness what they need.
 //!
-//! Capitalization decides what joins the architecture: an upper-case name
-//! leaves its directory and becomes an item of the file that declares it, a
-//! lower-case one is the directory's internals, and a reference naming it
-//! lands on the directory. Every dependency starts at the file that states
-//! the import or the reference. Test files declare nothing importable, so
-//! they contribute no items - their imports and references still witness
-//! what they need.
-//! Targets outside the project (the standard library, third-party modules)
-//! are not part of the architecture and produce no relation.
+//! The source text alone witnesses what depends on what, through the imports
+//! of every file and every name the code writes where a name can only mean a
+//! declaration: a call, a type position, a composite literal. A qualified
+//! name resolves against the package its qualifier was imported from, a bare
+//! one against the file's own package, whose files share a namespace.
+//!
+//! A dependency starts at the declaration that writes it: a call in a
+//! function's body is the function's, a field's type the struct's, and what
+//! an unexported method of an exported type writes is that type's. An
+//! import, top-level code, and everything any other unexported declaration
+//! writes start at the file.
+//!
+//! A dependency ends at the most specific thing it names. A qualified name
+//! reaching an exported declaration of the imported package ends at that
+//! declaration in its file. An import, and a name reaching anything else of
+//! a package, ends at the package's directory. An import naming a directory
+//! the tree does not hold as a package of its module, and every name
+//! qualified through it, ends at the directory holding that module's go.mod.
+//! An edge that restates where something stands - a declaration on itself,
+//! on the type it lies in or the method lying in it, a file on what it
+//! declares, anything on the package directory its file lies in - is no
+//! dependency.
+//!
+//! Only what lies inside the repository is an end: an import of the standard
+//! library, and an import or a require of a module no go.mod of the
+//! repository declares, draws nothing. Where several go.mod files declare
+//! one module path, an import or a require through that path names no one
+//! directory, so it draws nothing, and each of those go.mod files carries a
+//! gap naming the shared path.
 //!
 //! Nothing outside this crate knows any of this is Go-specific.
 
@@ -50,25 +63,28 @@ mod packages;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::{Element, ElementId, ElementName, Relation, RelationKind, SemanticKind};
+use cutaway_architecture::{AnalyzerName, PackageName};
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, Extent, GapReason, Interpretation, SourceAnalyzer, SourceStructure,
+    AnalysisGap, DeclarationRef, Dependency, DependencyEnd, DependencyStart, GapReason,
+    SourceAnalyzer, SourceStructure,
 };
 use cutaway_inspection::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 
-use crate::declarations::{Attributions, Declaration, DeclarationIndex, NestedDeclaration};
+use crate::declarations::{Attributions, DeclarationIndex, Method, TopLevel};
 use crate::imports::{Binding, Import, PackageNames, Reference};
-use crate::manifest::DiscoveredModule;
-use crate::packages::{Directory, DirectoryCatalog, GoFile, ResolvedImport};
+use crate::manifest::{Modules, RequiredModule};
+use crate::packages::{PackageCatalog, Resolution};
 
 pub struct GoSourceAnalyzer;
 
 /// What one source file contributes before import resolution.
 struct ParsedFile {
     path: SourcePath,
-    declarations: Vec<Declaration>,
+    /// The directory of the package the file is built with.
+    package: DirectoryPath,
+    top_level: Vec<TopLevel>,
     /// The exported methods the file declares for its exported types.
-    nested: Vec<NestedDeclaration>,
+    methods: Vec<Method>,
     imports: Vec<Import>,
     /// The names the file writes outside its imports.
     references: Vec<Reference>,
@@ -76,13 +92,74 @@ struct ParsedFile {
     attributions: Attributions,
 }
 
+impl ParsedFile {
+    /// Whether `outer` is the type that `inner`, a method of this file, lies
+    /// in.
+    fn encloses(&self, outer: &DeclarationRef, inner: &DeclarationRef) -> bool {
+        self.methods
+            .iter()
+            .any(|method| method.reference == *inner && method.receiver == *outer)
+    }
+
+    /// Whether an edge from `from`, read in this file, to `to` restates where
+    /// something stands rather than witnessing a dependency: a declaration
+    /// on itself, on the type it lies in or the method lying in it, the file
+    /// on what it declares, and anything on the package directory the file
+    /// lies in.
+    fn restates_containment(&self, from: &DependencyStart, to: &DependencyEnd) -> bool {
+        match to {
+            DependencyEnd::Directory(directory) => *directory == self.package,
+            DependencyEnd::File(path) => *path == self.path,
+            DependencyEnd::Declaration(target) => {
+                target.file == self.path
+                    && match from {
+                        DependencyStart::File(_) => true,
+                        DependencyStart::Declaration(source) => {
+                            source == target
+                                || self.encloses(source, target)
+                                || self.encloses(target, source)
+                        }
+                    }
+            }
+        }
+    }
+}
+
+/// What import resolution reads across the whole project.
+struct Project<'a> {
+    modules: &'a Modules,
+    catalog: &'a PackageCatalog,
+    declarations: &'a DeclarationIndex,
+    package_names: &'a PackageNames,
+}
+
+/// What a qualifier an import binds stands for.
+enum Bound {
+    /// A package of the repository, whose declarations a qualified name
+    /// reaches.
+    Package(DirectoryPath),
+    /// A package the tree does not hold: a qualified name through it reaches
+    /// no further than the directory the import ends at.
+    Unheld(DirectoryPath),
+}
+
+/// What the files of the project witness.
+#[derive(Default)]
+struct Witnessed {
+    dependencies: BTreeSet<Dependency>,
+    /// The module paths several go.mod files declare that an import or a
+    /// require led through.
+    shared: BTreeSet<PackageName>,
+}
+
 impl SourceAnalyzer for GoSourceAnalyzer {
+    fn name(&self) -> AnalyzerName {
+        AnalyzerName::new("Go").expect("the analyzer name is not empty")
+    }
+
     fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
         let (modules, mut gaps) = manifest::discover_modules(files);
-        let catalog = DirectoryCatalog::build(&modules, files);
-
-        let mut interpretations = structure(&modules, &catalog);
-        let mut relations = BTreeSet::new();
+        let catalog = PackageCatalog::build(&modules, files);
 
         // Two passes over the sources: an import binds the package clause
         // name of its target and a reference resolves against that target's
@@ -91,7 +168,7 @@ impl SourceAnalyzer for GoSourceAnalyzer {
         let mut declaration_index = DeclarationIndex::default();
         let mut package_names = PackageNames::default();
         for file in files {
-            let Some(directory) = catalog.file(&file.path).map(|f| catalog.directory_of(f)) else {
+            let Some(package) = catalog.package_of(&file.path) else {
                 continue;
             };
             let Ok(text) = std::str::from_utf8(&file.contents) else {
@@ -107,219 +184,182 @@ impl SourceAnalyzer for GoSourceAnalyzer {
             // The go tool forbids importing a test file, so nothing a test
             // file declares is surface, and its package clause names a
             // namespace no import reaches.
-            let declarations = if is_test_file(&file.path) {
+            let top_level = if is_test_file(&file.path) {
                 Vec::new()
             } else {
-                let declarations = declarations::top_level(root, text, &file.path);
-                declaration_index.add(directory.path(), &declarations);
+                let top_level = declarations::top_level(root, text, &file.path);
+                declaration_index.add(package, &top_level);
                 if let Some(name) = imports::package_clause(root, text) {
-                    package_names.add(directory.path(), name);
+                    package_names.add(package, name);
                 }
-                declarations
+                top_level
             };
-            let nested = declarations::nested(root, text, &file.path, &declarations);
+            let methods = declarations::methods(root, text, &file.path, &top_level);
             parsed.push(ParsedFile {
                 path: file.path.clone(),
-                attributions: declarations::attributions(root, text, &declarations, &nested),
-                declarations,
-                nested,
+                package: package.clone(),
+                attributions: declarations::attributions(root, text, &top_level, &methods),
+                top_level,
+                methods,
                 imports: imports::declared(root, text),
                 references: imports::referenced(root, text),
             });
         }
 
+        let project = Project {
+            modules: &modules,
+            catalog: &catalog,
+            declarations: &declaration_index,
+            package_names: &package_names,
+        };
+        let mut declarations = Vec::new();
+        let mut witnessed = Witnessed::default();
         for file in &parsed {
-            let cataloged = catalog
-                .file(&file.path)
-                .expect("the first pass kept only cataloged files");
-            for declaration in &file.declarations {
-                // Only the directory's surface joins the architecture;
-                // unexported declarations are its internals.
-                if !declaration.exported {
-                    continue;
-                }
-                interpretations.push(Interpretation {
-                    element: declaration.element.clone(),
-                    extent: Extent::Within {
-                        file: file.path.clone(),
-                        parent: None,
-                    },
-                });
-            }
-            for declaration in &file.nested {
-                interpretations.push(Interpretation {
-                    element: declaration.element.clone(),
-                    extent: Extent::Within {
-                        file: file.path.clone(),
-                        parent: Some(declaration.holder.clone()),
-                    },
-                });
-            }
-
-            witness_dependencies(
-                file,
-                cataloged,
-                &catalog,
-                &declaration_index,
-                &package_names,
-                &modules,
-                &mut relations,
+            // Only the package's surface joins the architecture; unexported
+            // declarations are its internals.
+            declarations.extend(
+                file.top_level
+                    .iter()
+                    .filter(|declaration| declaration.exported)
+                    .map(TopLevel::declaration),
             );
+            declarations.extend(file.methods.iter().map(Method::declaration));
+            project.witness(file, &mut witnessed);
         }
+        project.witness_requires(&mut witnessed);
+        gaps.extend(modules.shared_path_gaps(&witnessed.shared));
 
         SourceStructure {
-            interpretations,
-            relations: relations.into_iter().collect(),
+            marks: modules.marks(),
+            declarations,
+            dependencies: witnessed.dependencies.into_iter().collect(),
             gaps,
         }
     }
 }
 
-/// Turns one file's imports and references into dependency relations. An
-/// import is the file's own plumbing whatever wrote it, so its edge speaks
-/// from the element the file speaks as; a reference speaks from the
-/// declaration enclosing it.
-fn witness_dependencies(
-    file: &ParsedFile,
-    cataloged: &GoFile,
-    catalog: &DirectoryCatalog,
-    declarations: &DeclarationIndex,
-    package_names: &PackageNames,
-    modules: &[DiscoveredModule],
-    relations: &mut BTreeSet<Relation>,
-) {
-    let speaks_as = cataloged.id();
-    let directory = catalog.directory_of(cataloged);
-    let own_directory = directory.id();
-    // The containment chain within this file: a method sits in its type, a
-    // declaration in the file that writes it, and the file in its directory.
-    // An edge along that chain, in either direction, restates containment
-    // rather than witnessing a dependency, so the guard drops it - at the
-    // file and at the directory alike, because an edge onto the directory a
-    // file lies in says nothing either.
-    let holder_of = |id: &ElementId| -> Option<ElementId> {
-        if let Some(nested) = file.nested.iter().find(|n| &n.element.id == id) {
-            return Some(nested.holder.clone());
-        }
-        file.declarations
-            .iter()
-            .any(|d| &d.element.id == id)
-            .then(|| speaks_as.clone())
-    };
-    let holders = |id: &ElementId| -> Vec<ElementId> {
-        let mut chain = Vec::new();
-        let mut current = id.clone();
-        while let Some(above) = holder_of(&current) {
-            chain.push(above.clone());
-            current = above;
-        }
-        chain
-    };
-    let mut depend = |from: &ElementId, to: &ElementId| {
-        if from == to
-            || to == &speaks_as
-            || to == &own_directory
-            || holders(from).contains(to)
-            || holders(to).contains(from)
-        {
-            return;
-        }
-        relations.insert(Relation {
-            from: from.clone(),
-            to: to.clone(),
-            kind: RelationKind::DependsOn,
-        });
-    };
-
-    let mut qualifiers: BTreeMap<&str, ResolvedImport> = BTreeMap::new();
-    for import in &file.imports {
-        let Some(target) = catalog.resolve(&import.path, modules) else {
-            continue;
-        };
-        depend(&speaks_as, &target.id);
-        match &import.binding {
-            Binding::Alias(alias) => {
-                qualifiers.insert(alias.as_str(), target);
-            }
-            Binding::PackageName => {
-                if let Some(name) = package_names.of(&target.directory) {
-                    qualifiers.insert(name, target);
+impl Project<'_> {
+    /// Turns every go.mod's requires into declared dependencies, each from
+    /// the requiring go.mod to the directory holding the required module's
+    /// go.mod.
+    fn witness_requires(&self, witnessed: &mut Witnessed) {
+        for module in self.modules.iter() {
+            for required in &module.requires {
+                if *required == module.path {
+                    continue;
+                }
+                match self.modules.required(required) {
+                    RequiredModule::Unique(index) => {
+                        witnessed.dependencies.insert(Dependency::Declared {
+                            manifest: module.manifest.clone(),
+                            package: self.modules.get(index).directory(),
+                        });
+                    }
+                    RequiredModule::Shared => {
+                        witnessed.shared.insert(required.clone());
+                    }
+                    RequiredModule::Outside => {}
                 }
             }
-            Binding::Unbound => {}
         }
     }
 
-    for reference in &file.references {
-        let Some(to) = resolve_reference(reference, directory, declarations, &qualifiers) else {
-            continue;
+    /// Turns one file's imports and references into dependencies. An import
+    /// is the file's own plumbing whatever wrote it, so it starts at the
+    /// file; a reference starts at the declaration that writes it.
+    fn witness(&self, file: &ParsedFile, witnessed: &mut Witnessed) {
+        let mut depend = |from: DependencyStart, to: DependencyEnd| {
+            if !file.restates_containment(&from, &to) {
+                witnessed
+                    .dependencies
+                    .insert(Dependency::Import { from, to });
+            }
         };
-        let from = file
-            .attributions
-            .speaker_at(reference.span.start)
-            .cloned()
-            .unwrap_or_else(|| speaks_as.clone());
-        depend(&from, &to);
-    }
-}
 
-/// Where one written name leads. A qualified name reads against the file's
-/// imports alone, because only an import binds a qualifier that stands for a
-/// directory. A bare name is the file's own directory, whose files share one
-/// namespace: a declaration beside it needs no import to reach.
-fn resolve_reference(
-    reference: &Reference,
-    directory: &Directory,
-    declarations: &DeclarationIndex,
-    qualifiers: &BTreeMap<&str, ResolvedImport>,
-) -> Option<ElementId> {
-    let (target_directory, target_id) = match &reference.qualifier {
-        Some(qualifier) => {
-            let target = qualifiers.get(qualifier.as_str())?;
-            (target.directory.as_str(), target.id.clone())
+        let mut qualifiers: BTreeMap<&str, Bound> = BTreeMap::new();
+        for import in &file.imports {
+            let bound = match self.catalog.resolve(&import.path, self.modules) {
+                Resolution::Inside(package) => Bound::Package(package),
+                Resolution::Unheld(module) => Bound::Unheld(module),
+                Resolution::Shared(path) => {
+                    witnessed.shared.insert(path.clone());
+                    continue;
+                }
+                Resolution::Outside => continue,
+            };
+            let (Bound::Package(end) | Bound::Unheld(end)) = &bound;
+            depend(
+                DependencyStart::File(file.path.clone()),
+                DependencyEnd::Directory(end.clone()),
+            );
+            match &import.binding {
+                Binding::Alias(alias) => {
+                    qualifiers.insert(alias.as_str(), bound);
+                }
+                // The name a package clause gives is known only for a
+                // package the tree holds.
+                Binding::PackageName => {
+                    if let Bound::Package(package) = &bound
+                        && let Some(name) = self.package_names.of(package)
+                    {
+                        qualifiers.insert(name, bound);
+                    }
+                }
+                Binding::Unbound => {}
+            }
         }
-        None => (directory.path(), directory.id()),
-    };
-    Some(
-        match declarations.declaration(target_directory, &reference.name) {
-            Some(declaration) if declaration.exported => declaration.id.clone(),
-            // An unexported or unknown name is the target directory's own
-            // business; the dependency reaches no further than the directory.
-            // For a bare name that directory is the file's own, so the
-            // containment guard drops the edge and the name says nothing.
-            _ => target_id,
-        },
-    )
-}
 
-/// Everything the layout of the sources alone says, before any file is read:
-/// the modules and the directories that hold code. The files stand in the
-/// picture because the tree holds them, not because Go reads anything into
-/// them.
-fn structure(modules: &[DiscoveredModule], catalog: &DirectoryCatalog) -> Vec<Interpretation> {
-    let mut interpretations: Vec<Interpretation> = modules
-        .iter()
-        .map(|module| Interpretation {
-            element: module_element(module),
-            extent: module_extent(module),
-        })
-        .collect();
-    interpretations.extend(catalog.directories().filter_map(Directory::interpretation));
-    interpretations
-}
+        for reference in &file.references {
+            let Some(to) = self.resolve_reference(reference, &file.package, &qualifiers) else {
+                continue;
+            };
+            let from = file
+                .attributions
+                .speaker_at(reference.span.start)
+                .map_or_else(
+                    || DependencyStart::File(file.path.clone()),
+                    |declaration| DependencyStart::Declaration(declaration.clone()),
+                );
+            depend(from, to);
+        }
+    }
 
-/// What a go.mod module reads: the directory its manifest sits in - the
-/// whole repository for a manifest at the root, which is the common case,
-/// where the whole tree nests inside the module.
-fn module_extent(module: &DiscoveredModule) -> Extent {
-    Extent::directory(
-        DirectoryPath::new(&module.dir).expect("a manifest directory carries no trailing slash"),
-    )
+    /// Where one written name leads. A qualified name reads against the
+    /// file's imports alone, because only an import binds a qualifier that
+    /// stands for a package. A bare name is the file's own package, whose
+    /// files share one namespace: a declaration beside it needs no import to
+    /// reach.
+    fn resolve_reference(
+        &self,
+        reference: &Reference,
+        package: &DirectoryPath,
+        qualifiers: &BTreeMap<&str, Bound>,
+    ) -> Option<DependencyEnd> {
+        let target = match &reference.qualifier {
+            Some(qualifier) => match qualifiers.get(qualifier.as_str())? {
+                Bound::Package(package) => package,
+                Bound::Unheld(module) => return Some(DependencyEnd::Directory(module.clone())),
+            },
+            None => package,
+        };
+        Some(
+            match self.declarations.declaration(target, &reference.name) {
+                Some(declaration) if declaration.exported => {
+                    DependencyEnd::Declaration(declaration.reference.clone())
+                }
+                // An unexported or unknown name is the target package's own
+                // business; the dependency reaches no further than its
+                // directory. For a bare name that directory is the file's
+                // own, so the edge restates containment and says nothing.
+                _ => DependencyEnd::Directory(target.clone()),
+            },
+        )
+    }
 }
 
 /// Whether the go tool treats the file as test-only code.
 fn is_test_file(path: &SourcePath) -> bool {
-    path.as_str().ends_with("_test.go")
+    path.file_name().as_str().ends_with("_test.go")
 }
 
 /// The syntax tree of one file, and the gap where the grammar lost the
@@ -380,18 +420,6 @@ fn collect_unreadable(node: tree_sitter::Node<'_>, out: &mut Vec<tree_sitter::Po
     for child in node.children(&mut cursor) {
         collect_unreadable(child, out);
     }
-}
-
-fn module_element(module: &DiscoveredModule) -> Element {
-    Element::semantic(
-        module_id(module),
-        SemanticKind::Package,
-        ElementName::new(&module.path).expect("a module path is never empty"),
-    )
-}
-
-pub(crate) fn module_id(module: &DiscoveredModule) -> ElementId {
-    ElementId::package(&ElementName::new(&module.path).expect("a module path is never empty"))
 }
 
 #[cfg(test)]

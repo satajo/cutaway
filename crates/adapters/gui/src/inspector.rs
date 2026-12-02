@@ -12,10 +12,11 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cutaway_architecture::{
-    ArchitectureGraph, ElementId, ElementKind, ElementName, Relation, SemanticKind,
+    ArchitectureGraph, DependencyKind, DependencyOrigin, Element, ElementId, ElementKind,
+    ElementName, Relation,
 };
-use cutaway_lenses::BoundaryView;
-use cutaway_planning::ModificationKind;
+use cutaway_lenses::{BoundaryView, Cut, Switch};
+use cutaway_planning::{ModificationKind, PlannedKind};
 use eframe::egui;
 
 use crate::canvas::{self, EdgeStatus};
@@ -38,12 +39,10 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session) {
     // everything else and goes on saying it, whatever the reader selects and
     // however far they scroll: the declaration is the only thing standing
     // between a thin picture and a reader taking it for a whole one.
-    let partial = !session.gaps.is_empty();
+    let gaps = session.declared_gaps();
+    let partial = !gaps.is_empty();
     if partial {
-        ui.colored_label(
-            ui.visuals().warn_fg_color,
-            crate::partial_read(&session.gaps),
-        );
+        ui.colored_label(ui.visuals().warn_fg_color, crate::partial_read(&gaps));
         // The warning stands still while everything below it scrolls, and a
         // scrolling line meeting a standing one flush reads as a fault in
         // the painting: the rule between them says the panel is in two
@@ -61,31 +60,31 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session) {
         // warning; down here the list only answers which files to go and
         // look at.
         if partial {
-            crate::partial_read_files(ui, "Where the reading stopped short:", &session.gaps);
+            crate::partial_read_files(ui, "Where the reading stopped short:", &gaps);
         }
     });
 }
 
 /// One row of a list: what it says, and what clicking it selects.
 #[derive(Debug)]
-struct Row {
+pub(crate) struct Row {
     /// The glyph the row opens with. None where the row opens with nothing
     /// but its text.
     glyph: Option<&'static str>,
     /// The ink the whole row speaks in, glyph and text alike, where the row
-    /// answers one of the two questions a selection asks. A row is one
+    /// answers a question the picture paints the answer of. A row is one
     /// answer, so it wears one colour and wears it whole; None leaves the
     /// colour to the theme.
-    ink: Option<egui::Color32>,
+    pub(crate) ink: Option<egui::Color32>,
     text: String,
     /// None when the row names something this view holds no boundary for.
     /// The row still reads; it just leads nowhere.
-    target: Option<Selection>,
+    pub(crate) target: Option<Selection>,
 }
 
 impl Row {
     /// The whole row as one run of text, glyph included.
-    fn reading(&self) -> String {
+    pub(crate) fn reading(&self) -> String {
         match self.glyph {
             Some(glyph) => format!("{glyph} {}", self.text),
             None => self.text.clone(),
@@ -124,7 +123,7 @@ fn nothing_selected(ui: &mut egui::Ui, session: &mut Session) {
             ));
             chosen = list(
                 ui,
-                &unscoped_rows(view, &Labels::of(&session.graph, &session.cut.kinds)),
+                &unscoped_rows(view, &Labels::of(&session.viewed)),
                 Prominence::Quiet,
             )
             .or(chosen);
@@ -133,12 +132,6 @@ fn nothing_selected(ui: &mut egui::Ui, session: &mut Session) {
     if let Some(target) = chosen {
         go_to(session, &target);
     }
-    // A package belongs to the project rather than to any boundary in the
-    // picture, so the panel that stands for the picture as a whole is where
-    // one is planned. It hangs under the project root exactly as an
-    // inspected package does.
-    let root = session.project_root();
-    add_controls(ui, session, "Add a package:", root.as_ref(), None);
     ui.separator();
     help(ui);
 }
@@ -158,7 +151,10 @@ fn help(ui: &mut egui::Ui) {
     ui.label(
         "A connection that ends at a boundary's border speaks about the boundary's own \
          code or the boundary as a whole; the connections into its parts end at the \
-         parts. What passes between a boundary and its own contents stays inside it.",
+         parts. A dependency can end at a directory that holds its start, as a file \
+         importing the package it sits inside does: while that directory is open, the \
+         connection runs from the inner box to the frame around it. What otherwise \
+         passes between a boundary and its own contents stays inside it.",
     );
     ui.label(
         "Double-click a boundary to open one layer of its contents, or \
@@ -166,22 +162,32 @@ fn help(ui: &mut egui::Ui) {
          expand or collapse it from here.",
     );
     ui.label(
-        "Keys 1-6 toggle packages, directories, modules, files, types and functions \
-         in and out of the picture; + and - open and close a whole layer of \
-         boundaries. Whatever you selected carries over to the new picture.",
+        "The switches under the toolbar show and hide what each analyzer read: its \
+         marks, its inline modules, types and functions, its imports and its declared \
+         dependencies. Click a switch, an analyzer to switch all it read, or a column \
+         to switch that kind across every analyzer; the digit keys 1 to 6 switch the \
+         columns, each digit the same kind in every project, and a column's tooltip \
+         names its digit. Directories and files always stand. + and - open and close a \
+         whole layer of boundaries. Whatever you selected carries over to the new \
+         picture.",
     );
     ui.label(
-        "A boundary the sources read two ways - the module written in one file is \
-         that file - speaks as the reading the picture shows: hide modules and it \
-         reads as the file it is. The panel names both.",
+        "A directory where a manifest declares a package names the kind of that \
+         package in small type in its top right corner, in the colour of its \
+         ecosystem; select the directory to read the package's name.",
+    );
+    ui.label(
+        "A directory holding nothing but one directory folds into it as one box named \
+         by both. Acting on that box acts on the deepest directory in it.",
     );
     ui.label(
         "Press F to focus the picture on the selected boundary; Escape shows \
          everything again.",
     );
     ui.label(
-        "Press ctrl+F or / to search every element by either of its names, however \
-         the picture is cut; enter opens the picture down to the one you choose.",
+        "Press ctrl+F or / to search every element by its name, and every directory \
+         by its marks, however the picture is cut; enter opens the picture down to \
+         the one you choose and switches on what hides it.",
     );
     ui.label(
         "Severed connections turn red, drawn ones green; the plan saves to \
@@ -192,7 +198,8 @@ fn help(ui: &mut egui::Ui) {
     ui.label(
         "A boundary planned for removal turns red with everything inside it, and \
          a boundary that exists only in the plan turns green. Select a boundary \
-         to plan its removal, or to plan a new one inside it.",
+         to plan its removal, or to plan a directory or a file inside a directory \
+         and a type or a function inside a file.",
     );
     ui.label(
         "A boundary that stays and changes turns amber: rename, split, merge or \
@@ -211,7 +218,7 @@ fn node(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
         return;
     };
     ui.heading(panel.heading);
-    ui.small(panel.readings);
+    marks(ui, &panel.element);
     // The id is the element's path through the sources: a reader knows the
     // boundary by it even where two short names read alike.
     ui.small(egui::RichText::new(id.as_str()).monospace());
@@ -219,13 +226,7 @@ fn node(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
     modify_controls(ui, session, id);
     opening_controls(ui, session, id);
     note_editor(ui, session);
-    add_controls(
-        ui,
-        session,
-        "Add inside:",
-        Some(id),
-        Some(panel.element_kind),
-    );
+    add_controls(ui, session, id, panel.element.kind());
     let mut chosen = None;
     if !panel.contents.is_empty() {
         ui.separator();
@@ -306,18 +307,22 @@ fn edge(ui: &mut egui::Ui, session: &mut Session, relation: &Relation) {
         }
     }
     note_editor(ui, session);
-    if panel.provenance.is_empty() {
-        return;
-    }
-    ui.separator();
-    ui.label(format!(
-        "Stands for {} concrete dependencies:",
-        panel.provenance.len()
-    ));
-    ui.small("Click a row to jump to its source.");
-    if let Some(target) = list(ui, &panel.provenance, Prominence::Primary) {
+    if let Some(target) = concrete_dependencies(ui, &panel.provenance) {
         go_to(session, &target);
     }
+}
+
+/// Paints the concrete dependencies behind one connection under a line
+/// that counts them, and answers with the selection a click on a row asked
+/// for. A connection standing for nothing concrete lists nothing.
+pub(crate) fn concrete_dependencies(ui: &mut egui::Ui, rows: &[Row]) -> Option<Selection> {
+    if rows.is_empty() {
+        return None;
+    }
+    ui.separator();
+    ui.label(format!("Stands for {} concrete dependencies:", rows.len()));
+    ui.small("Click a row to jump to its source.");
+    list(ui, rows, Prominence::Primary)
 }
 
 /// What the plan does to this boundary, and the one act that changes it.
@@ -347,7 +352,7 @@ fn plan_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
             } else {
                 format!(
                     "Planned for removal: goes with {}.",
-                    Labels::of(&session.viewed, &session.cut.kinds).qualified(&root)
+                    session.qualified(&root)
                 )
             };
             ui.colored_label(canvas::SEVERED, line);
@@ -384,7 +389,7 @@ fn modify_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
     let planned = session.plan.modification_of(&subject).map(|modification| {
         planned_modification(
             &modification.kind,
-            &Labels::renaming(&session.viewed, &session.cut.kinds, &session.renames),
+            &Labels::renaming(&session.viewed, &session.renames),
         )
     });
     if let Some(line) = planned {
@@ -490,49 +495,31 @@ fn modification_field(
     }
 }
 
-/// The kinds of boundary a reader may plan inside one of this kind: the
-/// project takes packages, a package or a directory takes modules, and a
-/// module or a file takes further modules and the items declared in it. An
-/// item holds nothing the picture draws, so nothing is planned inside one.
-///
-/// The file arm answers for the files no language read a boundary out of -
-/// a crate root, a `.go` file, a README alike - because a file a language
-/// did read one out of answers as that reading instead. Such a file may
-/// hold declarations the way a module does, and nothing here can tell code
-/// from prose, so the list offers what a module offers rather than refusing
-/// the case that is legitimate.
-///
-/// Only what a language reads is planned. Directories and files are the
-/// tree the sources lie in, discovered by inspecting it and never stated
-/// ahead of it, so no list offers them.
-fn addable_kinds(parent: Option<ElementKind>) -> &'static [SemanticKind] {
-    match parent {
-        None | Some(ElementKind::Project) => &[SemanticKind::Package],
-        Some(ElementKind::Package | ElementKind::Directory) => &[SemanticKind::Module],
-        Some(ElementKind::Module | ElementKind::File) => &[
-            SemanticKind::Module,
-            SemanticKind::Type,
-            SemanticKind::Function,
-        ],
-        Some(ElementKind::Function | ElementKind::Type) => &[],
+/// One line per mark of a box: its label and the package it names, such as
+/// "alpha package acme-engine", in the colour of the mark. A box without
+/// marks says nothing here.
+pub(crate) fn marks(ui: &mut egui::Ui, element: &Element) {
+    for mark in element.marks() {
+        ui.small(egui::RichText::new(label::mark_text(mark)).color(label::mark_ink(mark)));
     }
 }
 
-/// The field that plans a new boundary: its kind, its name, and the act that
-/// puts it in the plan. `parent` is the boundary the new one sits in, and
-/// None plans at the root of the project.
-///
-/// The name goes through [`cutaway_architecture::ElementName`] like every
-/// other name in the architecture, so an unusable one is refused with the
-/// reason the toolbar shows rather than half-planned.
-fn add_controls(
-    ui: &mut egui::Ui,
-    session: &mut Session,
-    heading: &str,
-    parent: Option<&ElementId>,
-    parent_kind: Option<ElementKind>,
-) {
-    let kinds = addable_kinds(parent_kind);
+/// The kinds of element a reader may plan inside one of this kind: a
+/// directory holds directories and files, a file holds types and functions,
+/// and nothing is planned inside a declaration.
+fn addable_kinds(parent: ElementKind) -> &'static [PlannedKind] {
+    match parent {
+        ElementKind::Directory => &[PlannedKind::Directory, PlannedKind::File],
+        ElementKind::File => &[PlannedKind::Type, PlannedKind::Function],
+        ElementKind::Module | ElementKind::Type | ElementKind::Function => &[],
+    }
+}
+
+/// The field that plans a new element inside a box: its kind, its name, and
+/// the act that puts it in the plan. A name or a parent the plan refuses
+/// reads under the field, with the reason, until the reader asks again.
+fn add_controls(ui: &mut egui::Ui, session: &mut Session, parent: &ElementId, kind: ElementKind) {
+    let kinds = addable_kinds(kind);
     let Some(&first) = kinds.first() else {
         return;
     };
@@ -540,22 +527,20 @@ fn add_controls(
         session.addition.kind = first;
     }
     ui.separator();
-    ui.label(heading);
-    if kinds.len() > 1 {
-        ui.horizontal(|ui| {
-            for kind in kinds {
-                if ui
-                    .selectable_label(
-                        session.addition.kind == *kind,
-                        kind_name(ElementKind::from(*kind)),
-                    )
-                    .clicked()
-                {
-                    session.addition.kind = *kind;
-                }
+    ui.label("Add inside:");
+    ui.horizontal(|ui| {
+        for kind in kinds {
+            if ui
+                .selectable_label(
+                    session.addition.kind == *kind,
+                    kind_name(ElementKind::from(*kind)),
+                )
+                .clicked()
+            {
+                session.addition.kind = *kind;
             }
-        });
-    }
+        }
+    });
     let mut asked = false;
     ui.horizontal(|ui| {
         let field = ui.text_edit_singleline(&mut session.addition.name);
@@ -564,6 +549,9 @@ fn add_controls(
         asked = field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         asked |= ui.button("Add").clicked();
     });
+    if let Some(refused) = &session.addition.refused {
+        ui.colored_label(ui.visuals().error_fg_color, refused);
+    }
     if asked {
         session.add_element(parent, session.addition.kind);
     }
@@ -781,11 +769,9 @@ fn run(written: &mut egui::text::LayoutJob, text: &str, font: &egui::FontId, col
 /// What the panel says about a selected boundary.
 struct NodePanel {
     heading: String,
-    /// Every reading the boundary carries, in one line.
-    readings: String,
-    /// What the boundary is, for the panel to decide what may be planned
-    /// inside it.
-    element_kind: ElementKind,
+    /// The box as the view draws it: its kind decides what may be planned
+    /// inside it, and its marks are the ones switched on.
+    element: Element,
     contents: Vec<Row>,
     connections: Connections,
 }
@@ -796,16 +782,11 @@ fn node_panel(session: &Session, id: &ElementId) -> Option<NodePanel> {
     };
     // The heading is where a reader reads what a boundary is called, so a
     // renamed one says what it becomes right there.
-    let labels = Labels::renaming(&view.graph, &session.cut.kinds, &session.renames);
-    let element = session.element_of(id)?;
+    let labels = Labels::renaming(&view.graph, &session.renames);
+    let element = view.graph.element(id)?;
     Some(NodePanel {
-        heading: format!(
-            "{} {}",
-            kind_symbol(label::spoken(element, &session.cut.kinds).0),
-            labels.qualified(id)
-        ),
-        readings: label::readings(element, &labels.source_name(id)),
-        element_kind: element.primary_kind(),
+        heading: format!("{} {}", kind_symbol(element.kind()), labels.qualified(id)),
+        element: element.clone(),
         contents: contents_rows(&view.graph, &labels, id),
         connections: connection_rows(view, &labels, id),
     })
@@ -821,7 +802,7 @@ fn edge_panel(session: &Session, relation: &Relation) -> Option<EdgePanel> {
     let Ok(Scene { view, .. }) = &session.scene else {
         return None;
     };
-    let labels = Labels::of(&view.graph, &session.cut.kinds);
+    let labels = Labels::of(&view.graph);
     Some(EdgePanel {
         heading: format!(
             "{} {} {}",
@@ -831,12 +812,25 @@ fn edge_panel(session: &Session, relation: &Relation) -> Option<EdgePanel> {
         ),
         provenance: provenance_rows(
             view,
-            &session.graph,
-            &Labels::of(&session.graph, &session.cut.kinds),
+            &session.viewed,
+            &Labels::of(&session.viewed),
             relation,
-            &session.plan,
+            &session.cut,
+            |dependency| planned(&session.plan, dependency),
         ),
     })
+}
+
+/// What the plan does to one concrete dependency, as its row says it.
+fn planned(plan: &cutaway_planning::Plan, dependency: &Relation) -> Fate {
+    let word = if plan.plans_removal_of(dependency) {
+        Some("severed")
+    } else if plan.plans_addition_of(dependency) {
+        Some("planned addition")
+    } else {
+        None
+    };
+    Fate { word, ink: None }
 }
 
 /// The boundaries a frame directly holds.
@@ -925,40 +919,96 @@ fn unscoped_rows(view: &BoundaryView, concrete: &Labels<'_>) -> Vec<Row> {
         .collect()
 }
 
+/// What happens to one concrete dependency in the picture its connection
+/// stands in, as the dependency's row says it: a word ahead of the row's two
+/// ends, and the ink the whole row speaks in. A dependency nothing happens
+/// to says no word, and a row without an ink leaves its colour to the theme.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Fate {
+    pub(crate) word: Option<&'static str>,
+    pub(crate) ink: Option<egui::Color32>,
+}
+
 /// The concrete dependencies behind one rolled-up edge, each leading to the
-/// boundary its source shows up as at this detail. A dependency the plan
-/// removes says so, which is how a partly severed connection lists which of
-/// its dependencies are going.
+/// boundary its source shows up as at this detail. Each row opens with what
+/// happens to its dependency, which is how a connection only part of which
+/// goes lists which of its dependencies are going, and ends with the kind
+/// its dependency was read as, so the arrow's detail tells apart what the
+/// canvas draws alike.
 ///
 /// A row names elements below the detail the view cuts at, so it reads them
-/// through the labels of the full graph: only that graph holds them.
-fn provenance_rows(
+/// through the labels of the full graph: only that graph holds them, and
+/// only that graph holds the origins of each dependency.
+pub(crate) fn provenance_rows(
     view: &BoundaryView,
     graph: &ArchitectureGraph,
     concrete: &Labels<'_>,
     relation: &Relation,
-    plan: &cutaway_planning::Plan,
+    cut: &Cut,
+    fate: impl Fn(&Relation) -> Fate,
 ) -> Vec<Row> {
     let behind = || view.provenance.get(relation).into_iter().flatten();
     let names = concrete.distinct(behind().flat_map(|edge| [&edge.from, &edge.to]));
     behind()
-        .map(|edge| Row {
-            glyph: None,
-            ink: None,
-            text: format!(
-                "{}{} {} {}",
-                if plan.plans_removal_of(edge) {
-                    "(severed) "
-                } else {
-                    ""
-                },
-                names.name(&edge.from),
-                glyph::OUTWARD,
-                names.name(&edge.to)
-            ),
-            target: focus::boundary_in_view(&view.graph, graph, &edge.from).map(Selection::Node),
+        .map(|edge| {
+            let Fate { word, ink } = fate(edge);
+            Row {
+                glyph: None,
+                ink,
+                text: format!(
+                    "{}{} {} {}{}",
+                    word.map(|word| format!("({word}) ")).unwrap_or_default(),
+                    names.name(&edge.from),
+                    glyph::OUTWARD,
+                    names.name(&edge.to),
+                    Witness::of(graph.origins(edge), cut)
+                        .map(|witness| format!(" ({})", witness.text()))
+                        .unwrap_or_default()
+                ),
+                target: view.box_showing(graph, &edge.from).map(Selection::Node),
+            }
         })
         .collect()
+}
+
+/// The kind one dependency was read as, counting only the readings whose
+/// switch is on: an import, a declared dependency, or both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Witness {
+    Import,
+    Declared,
+    ImportAndDeclared,
+}
+
+impl Witness {
+    /// None for a dependency no analyzer witnessed, such as one a plan
+    /// draws, and for one analyzers read only through switches that are
+    /// off: either way there is no kind of it to tell.
+    fn of(origins: &BTreeSet<DependencyOrigin>, cut: &Cut) -> Option<Self> {
+        let read_as = |kind: DependencyKind| {
+            origins
+                .iter()
+                .any(|origin| origin.kind == kind && cut.is_on(&Switch::of_origin(origin)))
+        };
+        match (
+            read_as(DependencyKind::Import),
+            read_as(DependencyKind::Declared),
+        ) {
+            (true, true) => Some(Self::ImportAndDeclared),
+            (true, false) => Some(Self::Import),
+            (false, true) => Some(Self::Declared),
+            (false, false) => None,
+        }
+    }
+
+    /// The kind as a row of the arrow's detail names it.
+    fn text(self) -> &'static str {
+        match self {
+            Self::Import => "import",
+            Self::Declared => "declared",
+            Self::ImportAndDeclared => "import, declared",
+        }
+    }
 }
 
 /// The dependencies that cross one boundary's border, gathered by the
@@ -1024,39 +1074,11 @@ fn ranked(tally: Tally<'_>) -> Vec<Crossing<'_>> {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{Element, ElementKind, ElementName, RelationKind};
-    use cutaway_lenses::{Cut, boundary_view};
+    use cutaway_architecture::RelationKind;
+    use cutaway_lenses::{Cut, ResultKind, Switch, boundary_view};
 
     use super::*;
-
-    fn id(text: &str) -> ElementId {
-        ElementId::new(text).unwrap()
-    }
-
-    /// The vocabulary the rows read under: everything the picture can
-    /// render, which is what a reader who has hidden nothing looks at.
-    /// Labels borrow the vocabulary they speak under, so the set stands for
-    /// the whole run rather than per call.
-    static DRAWN: std::sync::LazyLock<BTreeSet<ElementKind>> =
-        std::sync::LazyLock::new(|| Cut::whole().kinds);
-
-    fn drawn() -> &'static BTreeSet<ElementKind> {
-        &DRAWN
-    }
-
-    fn add(graph: &mut ArchitectureGraph, id_text: &str, kind: SemanticKind) {
-        add_named(graph, id_text, id_text, kind);
-    }
-
-    fn add_named(graph: &mut ArchitectureGraph, id_text: &str, name: &str, kind: SemanticKind) {
-        graph
-            .add_element(Element::semantic(
-                id(id_text),
-                kind,
-                ElementName::new(name).unwrap(),
-            ))
-            .unwrap();
-    }
+    use crate::fixture::{add, analyzer, depend, depends, graph_of, id};
 
     fn relate(graph: &mut ArchitectureGraph, from: &str, to: &str, kind: RelationKind) {
         graph
@@ -1068,68 +1090,52 @@ mod tests {
             .unwrap();
     }
 
-    fn depends(from: &str, to: &str) -> Relation {
-        Relation {
-            from: id(from),
-            to: id(to),
-            kind: RelationKind::DependsOn,
-        }
-    }
-
-    /// package:a ⊃ {a/one, a/two ⊃ a/two#type:X}, package:b ⊃ {b/one},
-    /// package:c ⊃ {c/one}. a/two reaches b/one twice, once through the
-    /// type inside it; a/one reaches b/one and c/one once each; b/one
-    /// reaches back into a/one.
+    /// a ⊃ {a/one.rs, a/two.rs ⊃ a/two.rs#type:X}, b ⊃ {b/one.rs},
+    /// c ⊃ {c/one.rs}. a/two.rs reaches b/one.rs twice, once through the
+    /// type inside it; a/one.rs reaches b/one.rs and c/one.rs once each;
+    /// b/one.rs reaches back into a/one.rs.
     fn graph() -> ArchitectureGraph {
-        let mut graph = ArchitectureGraph::new();
-        for package in ["package:a", "package:b", "package:c"] {
-            add(&mut graph, package, SemanticKind::Package);
-        }
-        for module in ["a/one", "a/two", "b/one", "c/one"] {
-            add(&mut graph, module, SemanticKind::Module);
-        }
-        add(&mut graph, "a/two#type:X", SemanticKind::Type);
-        for (frame, inner) in [
-            ("package:a", "a/one"),
-            ("package:a", "a/two"),
-            ("package:b", "b/one"),
-            ("package:c", "c/one"),
-            ("a/two", "a/two#type:X"),
-        ] {
-            relate(&mut graph, frame, inner, RelationKind::Contains);
-        }
-        for (from, to) in [
-            ("a/one", "b/one"),
-            ("a/two", "b/one"),
-            ("a/two#type:X", "b/one"),
-            ("a/one", "c/one"),
-            ("b/one", "a/one"),
-        ] {
-            relate(&mut graph, from, to, RelationKind::DependsOn);
-        }
-        graph
+        graph_of(
+            &[
+                "a",
+                "b",
+                "c",
+                "a/one.rs",
+                "a/two.rs",
+                "b/one.rs",
+                "c/one.rs",
+                "a/two.rs#type:X",
+            ],
+            &[
+                ("a", "a/one.rs"),
+                ("a", "a/two.rs"),
+                ("b", "b/one.rs"),
+                ("c", "c/one.rs"),
+                ("a/two.rs", "a/two.rs#type:X"),
+            ],
+            &[
+                ("a/one.rs", "b/one.rs"),
+                ("a/two.rs", "b/one.rs"),
+                ("a/two.rs#type:X", "b/one.rs"),
+                ("a/one.rs", "c/one.rs"),
+                ("b/one.rs", "a/one.rs"),
+            ],
+        )
     }
 
-    /// The cut the module-level tests read the fixtures at: every package
+    /// The cut the file-level tests read the fixtures at: every directory
     /// open, everything deeper closed.
-    fn all_packages_open() -> Cut {
+    fn all_directories_open() -> Cut {
         let mut cut = Cut::whole();
-        cut.open = [
-            "package:a",
-            "package:b",
-            "package:c",
-            "package:app",
-            "package:engine",
-            "package:store",
-        ]
-        .into_iter()
-        .map(id)
-        .collect();
+        cut.open = ["a", "b", "c", "app", "engine", "store"]
+            .into_iter()
+            .map(id)
+            .collect();
         cut
     }
 
     fn rows_of(view: &BoundaryView, id_text: &str) -> Connections {
-        let labels = Labels::of(&view.graph, drawn());
+        let labels = Labels::of(&view.graph);
         connection_rows(view, &labels, &id(id_text))
     }
 
@@ -1138,35 +1144,45 @@ mod tests {
         rows.iter().map(Row::reading).collect()
     }
 
+    /// Two partners named `one.rs` stand in one list, so each reads with
+    /// the directory that holds it.
+    fn in_b() -> String {
+        ["b", "one.rs"].join(glyph::CONTAINER_STEP)
+    }
+
+    fn in_c() -> String {
+        ["c", "one.rs"].join(glyph::CONTAINER_STEP)
+    }
+
     #[test]
     fn a_boundary_lists_what_it_depends_on_apart_from_what_uses_it() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
-        let connections = rows_of(&view, "package:a");
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
+        let connections = rows_of(&view, "a");
         assert_eq!(
             texts(&connections.depends_on),
             [
-                format!("{} b/one (3)", glyph::OUTWARD),
-                format!("{} c/one (1)", glyph::OUTWARD)
+                format!("{} {} (3)", glyph::OUTWARD, in_b()),
+                format!("{} {} (1)", glyph::OUTWARD, in_c())
             ],
             "one list answers what the boundary leans on"
         );
         assert_eq!(
             texts(&connections.used_by),
-            [format!("{} b/one (1)", glyph::INWARD)],
+            [format!("{} {} (1)", glyph::INWARD, in_b())],
             "and the other answers what leans on it"
         );
     }
 
     #[test]
     fn a_boundary_nothing_crosses_lists_neither_way() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
         assert!(
-            rows_of(&view, "c/one").depends_on.is_empty(),
-            "c/one is reached and reaches nothing"
+            rows_of(&view, "c/one.rs").depends_on.is_empty(),
+            "c/one.rs is reached and reaches nothing"
         );
-        assert!(!rows_of(&view, "c/one").is_empty());
+        assert!(!rows_of(&view, "c/one.rs").is_empty());
         assert!(
-            rows_of(&view, "a/two#type:X").is_empty(),
+            rows_of(&view, "a/two.rs#type:X").is_empty(),
             "a boundary outside the picture's cut crosses nothing at all"
         );
     }
@@ -1174,33 +1190,25 @@ mod tests {
     #[test]
     fn a_frames_own_connections_list_beside_the_ones_of_its_parts() {
         let mut graph = graph();
-        relate(
-            &mut graph,
-            "package:a",
-            "package:c",
-            RelationKind::DependsOn,
-        );
-        let view = boundary_view(&graph, &all_packages_open()).unwrap();
-        let rows = rows_of(&view, "package:a").depends_on;
+        depend(&mut graph, "a", "c");
+        let view = boundary_view(&graph, &all_directories_open()).unwrap();
+        let rows = rows_of(&view, "a").depends_on;
         assert_eq!(
             texts(&rows),
             [
-                format!("{} b/one (3)", glyph::OUTWARD),
-                format!("{} c/one (1)", glyph::OUTWARD),
-                format!("{} package:c (1)", glyph::OUTWARD)
+                format!("{} {} (3)", glyph::OUTWARD, in_b()),
+                format!("{} c (1)", glyph::OUTWARD),
+                format!("{} {} (1)", glyph::OUTWARD, in_c())
             ],
             "the edge attached to the frame itself is one row among the others"
         );
-        assert_eq!(
-            rows[2].target,
-            Some(Selection::Edge(depends("package:a", "package:c")))
-        );
+        assert_eq!(rows[1].target, Some(Selection::Edge(depends("a", "c"))));
     }
 
     #[test]
     fn a_connection_row_wears_the_ink_the_canvas_paints_it_in() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
-        let connections = rows_of(&view, "package:a");
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
+        let connections = rows_of(&view, "a");
         let worn = |rows: &[Row]| -> Vec<(Option<&'static str>, Option<egui::Color32>)> {
             rows.iter().map(|row| (row.glyph, row.ink)).collect()
         };
@@ -1221,9 +1229,9 @@ mod tests {
 
     #[test]
     fn a_row_that_answers_no_question_leaves_its_colour_to_the_theme() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
-        let labels = Labels::of(&view.graph, drawn());
-        for row in contents_rows(&view.graph, &labels, &id("package:a")) {
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
+        let labels = Labels::of(&view.graph);
+        for row in contents_rows(&view.graph, &labels, &id("a")) {
             assert_eq!(
                 row.ink, None,
                 "what a boundary holds is not one of the two answers a selection asks for"
@@ -1233,73 +1241,72 @@ mod tests {
 
     #[test]
     fn a_connection_row_counts_every_concrete_dependency_behind_it() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
-        let rows = rows_of(&view, "a/two").depends_on;
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
+        let rows = rows_of(&view, "a/two.rs").depends_on;
         assert_eq!(
             texts(&rows),
-            [format!("{} b/one (2)", glyph::OUTWARD)],
-            "the type inside a/two counts toward the module that holds it"
+            [format!("{} one.rs (2)", glyph::OUTWARD)],
+            "the type inside a/two.rs counts toward the file that holds it"
         );
     }
 
     #[test]
     fn a_connection_row_selects_the_heaviest_edge_to_its_partner() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
-        let rows = rows_of(&view, "package:a").depends_on;
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
+        let rows = rows_of(&view, "a").depends_on;
         assert_eq!(
             rows[0].target,
-            Some(Selection::Edge(depends("a/two", "b/one"))),
-            "package:a reaches b/one through both of its modules"
+            Some(Selection::Edge(depends("a/two.rs", "b/one.rs"))),
+            "a reaches b/one.rs through both of its files"
         );
     }
 
     #[test]
     fn the_connections_of_a_leaf_are_the_edges_that_touch_it() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
-        let connections = rows_of(&view, "a/one");
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
+        let connections = rows_of(&view, "a/one.rs");
         assert_eq!(
             texts(&connections.depends_on),
             [
-                format!("{} b/one (1)", glyph::OUTWARD),
-                format!("{} c/one (1)", glyph::OUTWARD)
+                format!("{} {} (1)", glyph::OUTWARD, in_b()),
+                format!("{} {} (1)", glyph::OUTWARD, in_c())
             ]
         );
         assert_eq!(
             texts(&connections.used_by),
-            [format!("{} b/one (1)", glyph::INWARD)]
+            [format!("{} {} (1)", glyph::INWARD, in_b())]
         );
         assert_eq!(
             connections.used_by[0].target,
-            Some(Selection::Edge(depends("b/one", "a/one")))
+            Some(Selection::Edge(depends("b/one.rs", "a/one.rs")))
         );
     }
 
     #[test]
-    fn two_partners_of_one_name_carry_the_package_that_holds_them() {
+    fn two_partners_of_one_name_carry_the_directory_that_holds_them() {
         let mut graph = ArchitectureGraph::new();
-        for package in ["app", "engine", "store"] {
-            let package_id = format!("package:{package}");
-            let root = format!("{package}/lib.rs");
-            add_named(&mut graph, &package_id, package, SemanticKind::Package);
-            add_named(&mut graph, &root, "crate", SemanticKind::Module);
-            relate(&mut graph, &package_id, &root, RelationKind::Contains);
+        for directory in ["app", "engine", "store"] {
+            let library = format!("{directory}/lib.rs");
+            add(&mut graph, directory);
+            add(&mut graph, &library);
+            relate(&mut graph, directory, &library, RelationKind::Contains);
         }
         for partner in ["engine/lib.rs", "store/lib.rs"] {
-            relate(&mut graph, "app/lib.rs", partner, RelationKind::DependsOn);
+            depend(&mut graph, "app/lib.rs", partner);
         }
-        let view = boundary_view(&graph, &all_packages_open()).unwrap();
+        let view = boundary_view(&graph, &all_directories_open()).unwrap();
         assert_eq!(
             texts(&rows_of(&view, "app/lib.rs").depends_on),
             [
                 format!(
                     "{} {} (1)",
                     glyph::OUTWARD,
-                    ["engine", "crate"].join(glyph::CONTAINER_STEP)
+                    ["engine", "lib.rs"].join(glyph::CONTAINER_STEP)
                 ),
                 format!(
                     "{} {} (1)",
                     glyph::OUTWARD,
-                    ["store", "crate"].join(glyph::CONTAINER_STEP)
+                    ["store", "lib.rs"].join(glyph::CONTAINER_STEP)
                 )
             ]
         );
@@ -1307,82 +1314,231 @@ mod tests {
 
     #[test]
     fn a_frame_lists_the_boundaries_it_directly_holds() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
-        let labels = Labels::of(&view.graph, drawn());
-        let rows = contents_rows(&view.graph, &labels, &id("package:a"));
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
+        let labels = Labels::of(&view.graph);
+        let rows = contents_rows(&view.graph, &labels, &id("a"));
         assert_eq!(
             texts(&rows),
             [
-                format!("{} a/one", glyph::MODULE),
-                format!("{} a/two", glyph::MODULE)
+                format!("{} one.rs", glyph::FILE),
+                format!("{} two.rs", glyph::FILE)
             ]
         );
-        assert_eq!(rows[0].target, Some(Selection::Node(id("a/one"))));
+        assert_eq!(rows[0].target, Some(Selection::Node(id("a/one.rs"))));
     }
 
     #[test]
     fn a_dependency_outside_every_boundary_leads_nowhere() {
         let mut graph = graph();
-        add(&mut graph, "project", SemanticKind::Project);
-        add(&mut graph, "stray", SemanticKind::Module);
-        relate(&mut graph, "project", "stray", RelationKind::Contains);
-        relate(&mut graph, "stray", "b/one", RelationKind::DependsOn);
-        let mut cut = Cut::whole();
-        cut.kinds = BTreeSet::from([ElementKind::Package]);
+        add(&mut graph, "loose.rs#type:Stray");
+        depend(&mut graph, "loose.rs#type:Stray", "b/one.rs");
+        let mut cut = all_directories_open();
+        cut.off.insert(Switch {
+            analyzer: analyzer(),
+            kind: ResultKind::Types,
+        });
         let view = boundary_view(&graph, &cut).unwrap();
-        let rows = unscoped_rows(&view, &Labels::of(&graph, drawn()));
-        assert_eq!(texts(&rows), [format!("stray {} b/one", glyph::OUTWARD)]);
+        let rows = unscoped_rows(&view, &Labels::of(&graph));
+        assert_eq!(
+            texts(&rows),
+            [format!("Stray {} one.rs", glyph::OUTWARD)],
+            "a switched-off declaration nothing holds has no box to roll up into"
+        );
         assert_eq!(rows[0].target, None);
+    }
+
+    fn origin(kind: DependencyKind) -> DependencyOrigin {
+        DependencyOrigin {
+            analyzer: analyzer(),
+            kind,
+        }
+    }
+
+    /// The fixture graph with every dependency read as an import, and the
+    /// one from a/one.rs to b/one.rs read as a declared dependency too.
+    fn witnessed_graph() -> ArchitectureGraph {
+        let mut graph = graph();
+        let dependencies: Vec<Relation> = graph
+            .relations()
+            .filter(|relation| relation.kind == RelationKind::DependsOn)
+            .cloned()
+            .collect();
+        for relation in dependencies {
+            graph
+                .record_dependency(relation.from, relation.to, origin(DependencyKind::Import))
+                .unwrap();
+        }
+        graph
+            .record_dependency(
+                id("a/one.rs"),
+                id("b/one.rs"),
+                origin(DependencyKind::Declared),
+            )
+            .unwrap();
+        graph
+    }
+
+    fn provenance_of_a_to_b(plan: &cutaway_planning::Plan, cut: &Cut) -> Vec<Row> {
+        let graph = witnessed_graph();
+        let view = boundary_view(&graph, cut).unwrap();
+        provenance_rows(
+            &view,
+            &graph,
+            &Labels::of(&graph),
+            &depends("a", "b"),
+            cut,
+            |dependency| planned(plan, dependency),
+        )
     }
 
     #[test]
     fn a_concrete_dependency_leads_to_the_boundary_its_source_shows_up_as() {
-        let graph = graph();
-        let view = boundary_view(&graph, &Cut::whole()).unwrap();
-        let rows = provenance_rows(
-            &view,
-            &graph,
-            &Labels::of(&graph, drawn()),
-            &depends("package:a", "package:b"),
-            &cutaway_planning::Plan::new(),
-        );
+        let rows = provenance_of_a_to_b(&cutaway_planning::Plan::new(), &Cut::whole());
+        let in_a = ["a", "one.rs"].join(glyph::CONTAINER_STEP);
         assert_eq!(
             texts(&rows),
             [
-                format!("a/one {} b/one", glyph::OUTWARD),
-                format!("a/two {} b/one", glyph::OUTWARD),
-                format!("a/two#type:X {} b/one", glyph::OUTWARD)
+                format!("{in_a} {} {} (import, declared)", glyph::OUTWARD, in_b()),
+                format!("two.rs {} {} (import)", glyph::OUTWARD, in_b()),
+                format!("X {} {} (import)", glyph::OUTWARD, in_b())
             ]
         );
         for row in &rows {
-            assert_eq!(row.target, Some(Selection::Node(id("package:a"))));
+            assert_eq!(row.target, Some(Selection::Node(id("a"))));
         }
     }
 
     #[test]
     fn a_partly_severed_connection_lists_which_dependencies_are_going() {
-        let graph = graph();
-        let view = boundary_view(&graph, &Cut::whole()).unwrap();
         let mut plan = cutaway_planning::Plan::new();
         plan.propose(cutaway_planning::ProposedChange::RemoveRelation(depends(
-            "a/one", "b/one",
+            "a/one.rs", "b/one.rs",
         )))
         .unwrap();
-        let rows = provenance_rows(
-            &view,
-            &graph,
-            &Labels::of(&graph, drawn()),
-            &depends("package:a", "package:b"),
-            &plan,
-        );
+        let rows = provenance_of_a_to_b(&plan, &Cut::whole());
+        let in_a = ["a", "one.rs"].join(glyph::CONTAINER_STEP);
         assert_eq!(
             texts(&rows),
             [
-                format!("(severed) a/one {} b/one", glyph::OUTWARD),
-                format!("a/two {} b/one", glyph::OUTWARD),
-                format!("a/two#type:X {} b/one", glyph::OUTWARD)
+                format!(
+                    "(severed) {in_a} {} {} (import, declared)",
+                    glyph::OUTWARD,
+                    in_b()
+                ),
+                format!("two.rs {} {} (import)", glyph::OUTWARD, in_b()),
+                format!("X {} {} (import)", glyph::OUTWARD, in_b())
             ]
         );
+    }
+
+    #[test]
+    fn a_dependency_names_only_the_kinds_whose_switch_is_on() {
+        let mut cut = Cut::whole();
+        cut.off.insert(Switch {
+            analyzer: analyzer(),
+            kind: ResultKind::Imports,
+        });
+        let rows = provenance_of_a_to_b(&cutaway_planning::Plan::new(), &cut);
+        let in_a = ["a", "one.rs"].join(glyph::CONTAINER_STEP);
+        assert_eq!(
+            texts(&rows),
+            [format!("{in_a} {} {} (declared)", glyph::OUTWARD, in_b())],
+            "with imports off only the declared dependency stands, and says so"
+        );
+    }
+
+    fn witness(kinds: &[DependencyKind], cut: &Cut) -> Option<Witness> {
+        let origins: BTreeSet<DependencyOrigin> = kinds.iter().copied().map(origin).collect();
+        Witness::of(&origins, cut)
+    }
+
+    #[test]
+    fn a_dependency_no_analyzer_witnessed_has_no_kind() {
+        assert_eq!(witness(&[], &Cut::whole()), None);
+    }
+
+    #[test]
+    fn a_dependency_the_plan_draws_says_so_and_names_no_kind() {
+        let mut graph = witnessed_graph();
+        add(&mut graph, "b/two.rs");
+        relate(&mut graph, "b", "b/two.rs", RelationKind::Contains);
+        let mut plan = cutaway_planning::Plan::new();
+        plan.propose(cutaway_planning::ProposedChange::AddRelation(depends(
+            "a/one.rs", "b/two.rs",
+        )))
+        .unwrap();
+        let viewed = plan.viewed_architecture(&graph);
+        let cut = Cut::whole();
+        let view = boundary_view(&viewed, &cut).unwrap();
+        let rows = provenance_rows(
+            &view,
+            &viewed,
+            &Labels::of(&viewed),
+            &depends("a", "b"),
+            &cut,
+            |dependency| planned(&plan, dependency),
+        );
+        let drawn = format!(
+            "(planned addition) {} {} {}",
+            ["a", "one.rs"].join(glyph::CONTAINER_STEP),
+            glyph::OUTWARD,
+            ["b", "two.rs"].join(glyph::CONTAINER_STEP)
+        );
+        assert!(texts(&rows).contains(&drawn), "{:?}", texts(&rows));
+    }
+
+    #[test]
+    fn a_dependency_reads_as_the_kind_it_was_witnessed_as() {
+        let whole = Cut::whole();
+        assert_eq!(
+            witness(&[DependencyKind::Import], &whole).map(Witness::text),
+            Some("import")
+        );
+        assert_eq!(
+            witness(&[DependencyKind::Declared], &whole).map(Witness::text),
+            Some("declared")
+        );
+        assert_eq!(
+            witness(&[DependencyKind::Import, DependencyKind::Declared], &whole).map(Witness::text),
+            Some("import, declared")
+        );
+    }
+
+    #[test]
+    fn a_kind_switched_off_drops_out_of_a_dependencys_kinds() {
+        let both = [DependencyKind::Import, DependencyKind::Declared];
+        let mut cut = Cut::whole();
+        cut.off.insert(Switch {
+            analyzer: analyzer(),
+            kind: ResultKind::DeclaredDependencies,
+        });
+        assert_eq!(witness(&both, &cut), Some(Witness::Import));
+        cut.off.insert(Switch {
+            analyzer: analyzer(),
+            kind: ResultKind::Imports,
+        });
+        assert_eq!(
+            witness(&both, &cut),
+            None,
+            "a dependency every reading of which is off has no kind to tell"
+        );
+    }
+
+    #[test]
+    fn one_kind_read_by_two_analyzers_counts_while_either_is_on() {
+        let origins = BTreeSet::from([
+            origin(DependencyKind::Import),
+            DependencyOrigin {
+                analyzer: cutaway_architecture::AnalyzerName::new("Beta").unwrap(),
+                kind: DependencyKind::Import,
+            },
+        ]);
+        let mut cut = Cut::whole();
+        cut.off.insert(Switch {
+            analyzer: analyzer(),
+            kind: ResultKind::Imports,
+        });
+        assert_eq!(Witness::of(&origins, &cut), Some(Witness::Import));
     }
 
     #[test]
@@ -1406,74 +1562,60 @@ mod tests {
     #[test]
     fn a_closed_boundary_deepens_as_soon_as_it_can_open() {
         let view = boundary_view(&graph(), &Cut::whole()).unwrap();
-        assert!(can_deepen(&view, &id("package:a")));
+        assert!(can_deepen(&view, &id("a")));
     }
 
     #[test]
     fn an_open_boundary_deepens_while_anything_inside_it_stands_closed() {
-        let view = boundary_view(&graph(), &all_packages_open()).unwrap();
+        let view = boundary_view(&graph(), &all_directories_open()).unwrap();
         assert!(
-            can_deepen(&view, &id("package:a")),
-            "a/two is drawn closed over the type inside it"
+            can_deepen(&view, &id("a")),
+            "a/two.rs is drawn closed over the type inside it"
         );
         assert!(
-            !can_deepen(&view, &id("package:b")),
-            "everything package:b holds is already drawn whole"
+            !can_deepen(&view, &id("b")),
+            "everything b holds is already drawn whole"
         );
     }
 
     #[test]
     fn a_boundary_open_to_its_depth_deepens_no_further() {
-        let mut cut = all_packages_open();
-        cut.open.insert(id("a/two"));
+        let mut cut = all_directories_open();
+        cut.open.insert(id("a/two.rs"));
         let view = boundary_view(&graph(), &cut).unwrap();
-        assert!(!can_deepen(&view, &id("package:a")));
+        assert!(!can_deepen(&view, &id("a")));
     }
 
     #[test]
     fn a_boundary_standing_at_the_border_of_a_focus_deepens_not_at_all() {
-        let mut cut = all_packages_open();
-        cut.focus(Some(id("package:a")));
+        let mut cut = all_directories_open();
+        cut.focus(Some(id("a")));
         let view = boundary_view(&graph(), &cut).unwrap();
-        assert!(view.stubs.contains(&id("package:b")));
-        assert!(!can_deepen(&view, &id("package:b")));
+        assert!(view.stubs.contains(&id("b")));
+        assert!(!can_deepen(&view, &id("b")));
     }
 
     #[test]
-    fn only_what_a_language_reads_is_offered_for_planning() {
-        for parent in [
-            None,
-            Some(ElementKind::Project),
-            Some(ElementKind::Package),
-            Some(ElementKind::Directory),
-            Some(ElementKind::Module),
-            Some(ElementKind::File),
+    fn a_directory_offers_directories_and_files_and_a_file_offers_types_and_functions() {
+        assert_eq!(
+            addable_kinds(ElementKind::Directory),
+            &[PlannedKind::Directory, PlannedKind::File]
+        );
+        assert_eq!(
+            addable_kinds(ElementKind::File),
+            &[PlannedKind::Type, PlannedKind::Function]
+        );
+    }
+
+    #[test]
+    fn nothing_is_planned_inside_a_declaration() {
+        for kind in [
+            ElementKind::Module,
+            ElementKind::Type,
+            ElementKind::Function,
         ] {
-            assert!(
-                !addable_kinds(parent).is_empty()
-                    || matches!(parent, Some(ElementKind::Function | ElementKind::Type)),
-                "a boundary that holds something offers something: {parent:?}"
-            );
+            assert!(addable_kinds(kind).is_empty(), "{kind:?}");
         }
-        assert_eq!(
-            addable_kinds(Some(ElementKind::Package)),
-            &[SemanticKind::Module],
-            "the tree a package lies in is inspected, never planned"
-        );
-        assert_eq!(
-            addable_kinds(Some(ElementKind::Directory)),
-            &[SemanticKind::Module]
-        );
-    }
-
-    #[test]
-    fn a_file_offers_what_a_module_offers() {
-        assert_eq!(
-            addable_kinds(Some(ElementKind::File)),
-            addable_kinds(Some(ElementKind::Module)),
-            "a file no language read a boundary out of may still hold \
-             declarations, and nothing here tells code from prose"
-        );
     }
 
     #[test]
@@ -1488,7 +1630,7 @@ mod tests {
                     ])
                     .unwrap(),
                 },
-                &Labels::of(&graph, drawn())
+                &Labels::of(&graph)
             ),
             "Planned split into engine, transport."
         );
@@ -1499,10 +1641,10 @@ mod tests {
         let graph = graph();
         assert_eq!(
             planned_modification(
-                &ModificationKind::Merge { with: id("b/one") },
-                &Labels::of(&graph, drawn())
+                &ModificationKind::Merge { with: id("b") },
+                &Labels::of(&graph)
             ),
-            "Planned merge into b/one."
+            "Planned merge into b."
         );
     }
 

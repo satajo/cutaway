@@ -4,11 +4,13 @@
 //! plan is enacted; the base graph stays untouched, so a change set can be
 //! previewed, revised, and discarded freely.
 
-use cutaway_architecture::{ArchitectureGraph, Element, ElementId, GraphError, Relation};
+use cutaway_architecture::{ArchitectureGraph, ElementId, GraphError, Relation};
+
+use crate::element::PlannedElement;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProposedChange {
-    AddElement(Element),
+    AddElement(PlannedElement),
     /// Rejected while relations still point at the element; retract them
     /// with [`ProposedChange::RemoveRelation`] earlier in the change set.
     RemoveElement(ElementId),
@@ -43,7 +45,7 @@ impl ChangeSet {
         let mut graph = base.clone();
         for (index, change) in self.changes.iter().enumerate() {
             let applied = match change {
-                ProposedChange::AddElement(element) => graph.add_element(element.clone()),
+                ProposedChange::AddElement(element) => graph.add_element(element.to_element()),
                 ProposedChange::RemoveElement(id) => graph.remove_element(id).map(|_| ()),
                 ProposedChange::AddRelation(relation) => graph.add_relation(relation.clone()),
                 ProposedChange::RemoveRelation(relation) => graph.remove_relation(relation),
@@ -68,16 +70,29 @@ pub enum ChangeSetError {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{ElementName, RelationKind, SemanticKind};
+    use std::collections::BTreeSet;
+
+    use cutaway_architecture::{Element, ElementName, RelationKind};
+
+    use crate::element::PlannedKind;
 
     use super::*;
 
     fn element(id: &str) -> Element {
-        Element::semantic(
+        Element::directory(
             ElementId::new(id).unwrap(),
-            SemanticKind::Module,
+            ElementName::new(id).unwrap(),
+            BTreeSet::new(),
+        )
+    }
+
+    fn planned(id: &str) -> PlannedElement {
+        PlannedElement::within(
+            &ElementId::root(),
+            PlannedKind::Directory,
             ElementName::new(id).unwrap(),
         )
+        .unwrap()
     }
 
     fn relation(from: &str, to: &str) -> Relation {
@@ -94,7 +109,7 @@ mod tests {
         base.add_element(element("a")).unwrap();
 
         let mut changes = ChangeSet::new();
-        changes.propose(ProposedChange::AddElement(element("b")));
+        changes.propose(ProposedChange::AddElement(planned("b")));
         let planned = changes.apply_to(&base).unwrap();
 
         assert_eq!(base.elements().count(), 1);
@@ -124,8 +139,8 @@ mod tests {
         let base = ArchitectureGraph::new();
 
         let mut changes = ChangeSet::new();
-        changes.propose(ProposedChange::AddElement(element("a")));
-        changes.propose(ProposedChange::AddElement(element("a")));
+        changes.propose(ProposedChange::AddElement(planned("a")));
+        changes.propose(ProposedChange::AddElement(planned("a")));
 
         let error = changes.apply_to(&base).unwrap_err();
         assert!(matches!(

@@ -276,7 +276,7 @@ mod tests {
         Layout {
             rects: BTreeMap::from([
                 (
-                    id("package:a"),
+                    id("a"),
                     Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 300.0)),
                 ),
                 (
@@ -300,13 +300,13 @@ mod tests {
                     Rect::from_min_size(pos2(40.0, 80.0), vec2(60.0, 30.0)),
                 ),
                 (
-                    id("package:b"),
+                    id("b"),
                     Rect::from_min_size(pos2(500.0, 0.0), vec2(100.0, 30.0)),
                 ),
             ]),
             containers: vec![
                 Frame {
-                    id: id("package:a"),
+                    id: id("a"),
                     depth: 0,
                 },
                 Frame {
@@ -322,7 +322,7 @@ mod tests {
                 id("a/leaf"),
                 id("a/inner/leaf"),
                 id("a/inner/deep/leaf"),
-                id("package:b"),
+                id("b"),
             ],
         }
     }
@@ -334,7 +334,7 @@ mod tests {
 
         assert_eq!(
             drawn,
-            vec!["package:a", "a/inner", "a/leaf", "package:b"],
+            vec!["a", "a/inner", "a/leaf", "b"],
             "the top-level frames, the level inside them, and the leaves beside them"
         );
     }

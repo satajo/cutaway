@@ -13,8 +13,7 @@
 //! only applies the answer.
 //!
 //! Every walk here reads containment, so the containment queries the rest of
-//! the shell needs - what a boundary holds, what holds it, and which
-//! boundary of a picture answers for an element below its detail - live here
+//! the shell needs - what a boundary holds and what holds it - live here
 //! too, and answer for the full graph as readily as for a view.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -173,12 +172,6 @@ impl Containment {
         self.children.get(frame).map_or(&[], Vec::as_slice)
     }
 
-    /// Every boundary that holds something, for a walk that reads each
-    /// frame's contents against each other.
-    pub(crate) fn frames(&self) -> impl Iterator<Item = &ElementId> {
-        self.children.keys()
-    }
-
     /// The boundary that directly holds this one, if any.
     pub(crate) fn parent(&self, id: &ElementId) -> Option<&ElementId> {
         self.parents.get(id)
@@ -239,99 +232,27 @@ pub(crate) fn contents_of<'a>(
         .collect()
 }
 
-/// The boundary that directly contains this one, if any.
-pub(crate) fn frame_of<'a>(view: &'a ArchitectureGraph, id: &ElementId) -> Option<&'a ElementId> {
-    view.relations()
-        .find(|relation| relation.kind == RelationKind::Contains && relation.to == *id)
-        .map(|relation| &relation.from)
-}
-
-/// The boundary a concrete element shows up as in the view. The element
-/// itself often sits below the detail the view cuts at, so the walk climbs
-/// the containment of the full graph until it meets a boundary the view
-/// holds. Answers None while no boundary above the element is visible.
-pub(crate) fn boundary_in_view(
-    view: &ArchitectureGraph,
-    graph: &ArchitectureGraph,
-    id: &ElementId,
-) -> Option<ElementId> {
-    // Containment is a tree wherever a view exists at all, but a walk that
-    // trusts that and meets a cycle never ends; the seen set bounds it.
-    let mut seen = BTreeSet::new();
-    let mut current = Some(id);
-    while let Some(id) = current {
-        if !seen.insert(id) {
-            return None;
-        }
-        if view.element(id).is_some() {
-            return Some(id.clone());
-        }
-        current = frame_of(graph, id);
-    }
-    None
-}
-
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{Element, ElementName, SemanticKind};
-
     use super::*;
+    use crate::fixture::{depends, graph_of, id};
 
-    fn id(text: &str) -> ElementId {
-        ElementId::new(text).unwrap()
-    }
-
-    fn depends(from: &str, to: &str) -> Relation {
-        Relation {
-            from: id(from),
-            to: id(to),
-            kind: RelationKind::DependsOn,
-        }
-    }
-
-    /// package:a ⊃ {a/one, a/two}, package:b ⊃ {b/one}, and the leaves
-    /// package:c and package:d beside them.
+    /// a ⊃ {a/one.rs, a/two.rs}, b ⊃ {b/one.rs}, and the empty directories
+    /// c and d beside them.
     fn view() -> ArchitectureGraph {
-        let mut graph = ArchitectureGraph::new();
-        for (element, kind) in [
-            ("package:a", SemanticKind::Package),
-            ("package:b", SemanticKind::Package),
-            ("package:c", SemanticKind::Package),
-            ("package:d", SemanticKind::Package),
-            ("a/one", SemanticKind::Module),
-            ("a/two", SemanticKind::Module),
-            ("b/one", SemanticKind::Module),
-        ] {
-            graph
-                .add_element(Element::semantic(
-                    id(element),
-                    kind,
-                    ElementName::new(element).unwrap(),
-                ))
-                .unwrap();
-        }
-        for (from, to) in [
-            ("package:a", "a/one"),
-            ("package:a", "a/two"),
-            ("package:b", "b/one"),
-        ] {
-            graph
-                .add_relation(Relation {
-                    from: id(from),
-                    to: id(to),
-                    kind: RelationKind::Contains,
-                })
-                .unwrap();
-        }
-        graph
+        graph_of(
+            &["a", "b", "c", "d", "a/one.rs", "a/two.rs", "b/one.rs"],
+            &[("a", "a/one.rs"), ("a", "a/two.rs"), ("b", "b/one.rs")],
+            &[],
+        )
     }
 
-    /// One edge inside package:a, one crossing its border, one far outside.
+    /// One edge inside a, one crossing its border, one far outside.
     fn edges() -> Vec<Relation> {
         vec![
-            depends("a/one", "a/two"),
-            depends("a/two", "b/one"),
-            depends("package:c", "package:d"),
+            depends("a/one.rs", "a/two.rs"),
+            depends("a/two.rs", "b/one.rs"),
+            depends("c", "d"),
         ]
     }
 
@@ -339,16 +260,22 @@ mod tests {
     fn selecting_a_frame_keeps_its_subtree_and_border_crossing_edges_lit() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let selected = id("package:a");
+        let selected = id("a");
         let focus = focus_of(&containment, &edges, Selected::Node(&selected));
 
-        for member in ["package:a", "a/one", "a/two"] {
+        for member in ["a", "a/one.rs", "a/two.rs"] {
             assert_eq!(focus.element(&id(member)), Strength::Focused, "{member}");
         }
-        assert_eq!(focus.edge(&depends("a/one", "a/two")), Strength::Focused);
-        assert_eq!(focus.edge(&depends("a/two", "b/one")), Strength::Focused);
         assert_eq!(
-            focus.element(&id("b/one")),
+            focus.edge(&depends("a/one.rs", "a/two.rs")),
+            Strength::Focused
+        );
+        assert_eq!(
+            focus.edge(&depends("a/two.rs", "b/one.rs")),
+            Strength::Focused
+        );
+        assert_eq!(
+            focus.element(&id("b/one.rs")),
             Strength::Focused,
             "the partner across the border answers the question"
         );
@@ -358,66 +285,69 @@ mod tests {
     fn ancestors_of_focused_elements_stay_readable() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let frame = id("package:a");
+        let frame = id("a");
         let focus = focus_of(&containment, &edges, Selected::Node(&frame));
         assert_eq!(
-            focus.element(&id("package:b")),
+            focus.element(&id("b")),
             Strength::Context,
             "the frame around the highlighted partner names it"
         );
 
-        let leaf = id("a/one");
+        let leaf = id("a/one.rs");
         let focus = focus_of(&containment, &edges, Selected::Node(&leaf));
-        assert_eq!(focus.element(&id("package:a")), Strength::Context);
+        assert_eq!(focus.element(&id("a")), Strength::Context);
     }
 
     #[test]
     fn edges_fully_outside_a_selected_frame_fade() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let selected = id("package:a");
+        let selected = id("a");
         let focus = focus_of(&containment, &edges, Selected::Node(&selected));
 
-        assert_eq!(
-            focus.edge(&depends("package:c", "package:d")),
-            Strength::Faded
-        );
-        assert_eq!(focus.element(&id("package:c")), Strength::Faded);
-        assert_eq!(focus.element(&id("package:d")), Strength::Faded);
+        assert_eq!(focus.edge(&depends("c", "d")), Strength::Faded);
+        assert_eq!(focus.element(&id("c")), Strength::Faded);
+        assert_eq!(focus.element(&id("d")), Strength::Faded);
     }
 
     #[test]
     fn selecting_a_leaf_lights_only_the_dependencies_that_touch_it() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let selected = id("a/one");
+        let selected = id("a/one.rs");
         let focus = focus_of(&containment, &edges, Selected::Node(&selected));
 
-        assert_eq!(focus.edge(&depends("a/one", "a/two")), Strength::Focused);
-        assert_eq!(focus.element(&id("a/two")), Strength::Focused);
-        assert_eq!(focus.edge(&depends("a/two", "b/one")), Strength::Faded);
-        assert_eq!(focus.element(&id("b/one")), Strength::Faded);
+        assert_eq!(
+            focus.edge(&depends("a/one.rs", "a/two.rs")),
+            Strength::Focused
+        );
+        assert_eq!(focus.element(&id("a/two.rs")), Strength::Focused);
+        assert_eq!(
+            focus.edge(&depends("a/two.rs", "b/one.rs")),
+            Strength::Faded
+        );
+        assert_eq!(focus.element(&id("b/one.rs")), Strength::Faded);
     }
 
     #[test]
     fn a_selected_boundary_tells_its_dependencies_from_its_dependents() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let selected = id("package:a");
+        let selected = id("a");
         let focus = focus_of(&containment, &edges, Selected::Node(&selected));
 
         assert_eq!(
-            focus.direction(&depends("a/two", "b/one")),
+            focus.direction(&depends("a/two.rs", "b/one.rs")),
             Some(Direction::Outgoing),
             "what the selection reaches is what it depends on"
         );
         assert_eq!(
-            focus.direction(&depends("a/one", "a/two")),
+            focus.direction(&depends("a/one.rs", "a/two.rs")),
             Some(Direction::Internal),
             "an edge with both ends inside answers neither question"
         );
         assert_eq!(
-            focus.direction(&depends("package:c", "package:d")),
+            focus.direction(&depends("c", "d")),
             None,
             "an edge the selection does not light runs no way about it"
         );
@@ -427,11 +357,11 @@ mod tests {
     fn a_connection_reaching_the_selection_runs_inward() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let selected = id("package:b");
+        let selected = id("b");
         let focus = focus_of(&containment, &edges, Selected::Node(&selected));
 
         assert_eq!(
-            focus.direction(&depends("a/two", "b/one")),
+            focus.direction(&depends("a/two.rs", "b/one.rs")),
             Some(Direction::Incoming),
             "the partner reaches into the selection through the part it holds"
         );
@@ -441,7 +371,7 @@ mod tests {
     fn a_selected_connection_runs_no_way_about_itself() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let selected = depends("a/two", "b/one");
+        let selected = depends("a/two.rs", "b/one.rs");
         let focus = focus_of(&containment, &edges, Selected::Edge(&selected));
 
         assert_eq!(focus.edge(&selected), Strength::Focused);
@@ -452,85 +382,21 @@ mod tests {
         );
     }
 
-    /// The view above, plus the type declared inside a/one. The full graph
-    /// holds it; a picture cut at packages does not.
-    fn graph() -> ArchitectureGraph {
-        let mut graph = view();
-        graph
-            .add_element(Element::semantic(
-                id("a/one#type:X"),
-                SemanticKind::Type,
-                ElementName::new("X").unwrap(),
-            ))
-            .unwrap();
-        graph
-            .add_relation(Relation {
-                from: id("a/one"),
-                to: id("a/one#type:X"),
-                kind: RelationKind::Contains,
-            })
-            .unwrap();
-        graph
-    }
-
-    /// A picture holding the packages alone, as a cut at packages leaves it.
-    fn packages() -> ArchitectureGraph {
-        let mut packages = ArchitectureGraph::new();
-        for package in ["package:a", "package:b", "package:c", "package:d"] {
-            packages
-                .add_element(Element::semantic(
-                    id(package),
-                    SemanticKind::Package,
-                    ElementName::new(package).unwrap(),
-                ))
-                .unwrap();
-        }
-        packages
-    }
-
-    #[test]
-    fn an_element_the_picture_already_holds_maps_to_itself() {
-        let graph = graph();
-        assert_eq!(
-            boundary_in_view(&graph, &graph, &id("a/two")),
-            Some(id("a/two"))
-        );
-    }
-
-    #[test]
-    fn an_element_below_the_picture_maps_to_the_boundary_that_holds_it() {
-        assert_eq!(
-            boundary_in_view(&packages(), &graph(), &id("a/one#type:X")),
-            Some(id("package:a")),
-            "the walk climbs until a boundary of this picture answers"
-        );
-    }
-
-    #[test]
-    fn an_element_no_boundary_holds_maps_nowhere() {
-        let mut graph = graph();
-        graph
-            .add_element(Element::semantic(
-                id("stray"),
-                SemanticKind::Module,
-                ElementName::new("stray").unwrap(),
-            ))
-            .unwrap();
-        assert_eq!(boundary_in_view(&packages(), &graph, &id("stray")), None);
-    }
-
     #[test]
     fn selecting_a_connection_lights_its_endpoints_alone() {
         let containment = Containment::of(&view());
         let edges = edges();
-        let selected = depends("a/two", "b/one");
+        let selected = depends("a/two.rs", "b/one.rs");
         let focus = focus_of(&containment, &edges, Selected::Edge(&selected));
 
         assert_eq!(focus.edge(&selected), Strength::Focused);
-        assert_eq!(focus.edge(&depends("a/one", "a/two")), Strength::Faded);
-        assert_eq!(focus.element(&id("a/two")), Strength::Focused);
-        assert_eq!(focus.element(&id("b/one")), Strength::Focused);
-        assert_eq!(focus.element(&id("a/one")), Strength::Faded);
-        assert_eq!(focus.element(&id("package:a")), Strength::Context);
+        assert_eq!(
+            focus.edge(&depends("a/one.rs", "a/two.rs")),
+            Strength::Faded
+        );
+        assert_eq!(focus.element(&id("a/two.rs")), Strength::Focused);
+        assert_eq!(focus.element(&id("b/one.rs")), Strength::Focused);
+        assert_eq!(focus.element(&id("a/one.rs")), Strength::Faded);
+        assert_eq!(focus.element(&id("a")), Strength::Context);
     }
 }

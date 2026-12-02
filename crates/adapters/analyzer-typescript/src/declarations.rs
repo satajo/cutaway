@@ -2,13 +2,14 @@
 //! exports.
 //!
 //! Export is the ecosystem's own rule for what leaves a file. An exported
-//! declaration is an item of the architecture; an unexported one is the
-//! module's internals, and a name that resolves onto it lands on the module.
+//! declaration stands in the picture inside its file; an unexported one is
+//! the file's internals, and a name that resolves onto it ends at the file.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use cutaway_architecture::{Element, ElementId, ElementKind, ElementName, SemanticKind};
+use cutaway_architecture::{DeclarationKind, ElementName};
+use cutaway_inspection::ports::source_analyzer::{self, DeclarationRef, Enclosing};
 use cutaway_inspection::ports::source_tree::SourcePath;
 
 use crate::text_of;
@@ -16,10 +17,12 @@ use crate::text_of;
 /// One top-level declaration and how far it reaches.
 #[derive(Debug, Clone)]
 pub struct Declaration {
-    pub element: Element,
+    /// The declaration as the analyzer states it, written directly in its
+    /// file.
+    pub stated: source_analyzer::Declaration,
     pub exported: bool,
     /// The byte range the declaration covers, so a reference found inside it
-    /// attributes to the declaration rather than to the whole module.
+    /// attributes to the declaration rather than to the whole file.
     pub span: Range<usize>,
 }
 
@@ -33,18 +36,16 @@ pub struct FileSurface {
 }
 
 /// One declaration living inside another: a public method of an exported
-/// class. It is an element of its own, contained by the class that declares
-/// it.
+/// class, enclosed by the class that declares it.
 #[derive(Debug, Clone)]
 pub struct NestedDeclaration {
-    pub element: Element,
-    /// The class element that holds this declaration.
-    pub holder: ElementId,
+    /// The declaration as the analyzer states it, its enclosing class named.
+    pub stated: source_analyzer::Declaration,
     pub span: Range<usize>,
 }
 
-/// The public methods the file's exported classes declare. Each becomes an
-/// element of its class, named `Class.name` in its id so that same-named
+/// The public methods the file's exported classes declare. Each is a
+/// declaration inside its class, named `Class.name` so that same-named
 /// methods of different classes stay distinct; a static and an instance
 /// method sharing a name collapse to the first, as duplicate names do
 /// elsewhere. A `#name` or `private`-modifier member is the class's
@@ -64,8 +65,8 @@ pub fn nested(
         let class_name = text_of(name_node, text);
         let Some(holder) = declarations.iter().find(|declaration| {
             declaration.exported
-                && declaration.element.primary_kind() == ElementKind::Type
-                && declaration.element.primary_name().as_str() == class_name
+                && declaration.stated.kind == DeclarationKind::Type
+                && declaration.stated.name.as_str() == class_name
         }) else {
             continue;
         };
@@ -87,23 +88,21 @@ pub fn nested(
             else {
                 continue;
             };
-            let name = text_of(name, text);
-            let id = ElementId::declaration(
-                path.as_str(),
-                SemanticKind::Function,
-                &ElementName::new(format!("{class_name}.{name}"))
-                    .expect("a qualified name is never empty"),
-            );
-            if !seen.insert(id.clone()) {
+            let name = ElementName::new(format!("{class_name}.{}", text_of(name, text)))
+                .expect("a qualified name is never empty");
+            if !seen.insert(name.clone()) {
                 continue;
             }
             found.push(NestedDeclaration {
-                element: Element::semantic(
-                    id,
-                    SemanticKind::Function,
-                    ElementName::new(&name).expect("a parsed identifier is never empty"),
-                ),
-                holder: holder.element.id.clone(),
+                stated: source_analyzer::Declaration {
+                    file: path.clone(),
+                    kind: DeclarationKind::Function,
+                    name,
+                    enclosing: Some(Enclosing {
+                        kind: holder.stated.kind,
+                        name: holder.stated.name.clone(),
+                    }),
+                },
                 span: member.byte_range(),
             });
         }
@@ -159,12 +158,12 @@ fn is_private_member(member: tree_sitter::Node<'_>, text: &str) -> bool {
         .any(|child| child.kind() == "accessibility_modifier" && text_of(child, text) == "private")
 }
 
-/// Which element speaks for each part of the file, so a reference attributes
-/// to the declaration that writes it rather than to the whole module. Only
-/// exported declarations speak: an unexported one is no element, so what it
-/// references honestly belongs to the module. Anything outside every speaking
-/// span - import statements, top-level code, the bodies of unexported
-/// declarations - is the module's own.
+/// Which declaration speaks for each part of the file, so a reference
+/// attributes to the declaration that writes it rather than to the whole
+/// file. Only exported declarations speak: an unexported one stands nowhere
+/// in the picture, so what it references honestly belongs to the file.
+/// Anything outside every speaking span - import statements, top-level code,
+/// the bodies of unexported declarations - is the file's own.
 ///
 /// A TypeScript declaration carries everything it owns inside its own node: a
 /// class holds its methods, an interface its members, a `const` its arrow
@@ -172,7 +171,7 @@ fn is_private_member(member: tree_sitter::Node<'_>, text: &str) -> bool {
 /// file, so the declaration spans alone answer, and a method's span nests
 /// inside its class's.
 #[derive(Debug, Default)]
-pub struct Attributions(Vec<(Range<usize>, ElementId)>);
+pub struct Attributions(Vec<(Range<usize>, DeclarationRef)>);
 
 impl Attributions {
     pub fn of(declarations: &[Declaration], nested: &[NestedDeclaration]) -> Self {
@@ -180,10 +179,10 @@ impl Attributions {
             declarations
                 .iter()
                 .filter(|declaration| declaration.exported)
-                .map(|declaration| (declaration.span.clone(), declaration.element.id.clone()))
+                .map(|declaration| (declaration.span.clone(), declaration.stated.reference()))
                 .chain(
                     nested.iter().map(|declaration| {
-                        (declaration.span.clone(), declaration.element.id.clone())
+                        (declaration.span.clone(), declaration.stated.reference())
                     }),
                 )
                 .collect(),
@@ -195,27 +194,27 @@ impl Attributions {
     /// declaration is the one that writes the reference. What a private
     /// member writes stays the class's own, since only public methods carry
     /// spans of their own.
-    pub fn speaker_at(&self, offset: usize) -> Option<&ElementId> {
+    pub fn speaker_at(&self, offset: usize) -> Option<&DeclarationRef> {
         self.0
             .iter()
             .filter(|(span, _)| span.contains(&offset))
             .min_by_key(|(span, _)| span.end - span.start)
-            .map(|(_, id)| id)
+            .map(|(_, declaration)| declaration)
     }
 }
 
 /// What the index answers about one declared name.
 #[derive(Debug)]
 pub struct IndexedDeclaration {
-    pub id: ElementId,
+    pub reference: DeclarationRef,
     pub exported: bool,
 }
 
 /// Looks up a top-level declaration of a file by name, so that an imported
-/// name resolves onto the declared item. Unexported declarations are indexed
-/// too: resolution must know that the name lands in this file, even though
-/// the item itself stays out of the architecture. When one name is declared
-/// twice in a file, the first declaration in source order answers.
+/// name resolves onto the declaration. Unexported declarations are indexed
+/// too: resolution must know that the name ends in this file, even though
+/// the declaration itself stays out of the picture. When one name is
+/// declared twice in a file, the first declaration in source order answers.
 #[derive(Debug, Default)]
 pub struct DeclarationIndex {
     by_name: BTreeMap<(SourcePath, String), IndexedDeclaration>,
@@ -226,12 +225,9 @@ impl DeclarationIndex {
     pub fn add(&mut self, path: &SourcePath, surface: &FileSurface) {
         for declaration in &surface.declarations {
             self.by_name
-                .entry((
-                    path.clone(),
-                    declaration.element.primary_name().as_str().to_owned(),
-                ))
+                .entry((path.clone(), declaration.stated.name.as_str().to_owned()))
                 .or_insert_with(|| IndexedDeclaration {
-                    id: declaration.element.id.clone(),
+                    reference: declaration.stated.reference(),
                     exported: declaration.exported,
                 });
         }
@@ -283,7 +279,7 @@ pub fn top_level(root: tree_sitter::Node<'_>, text: &str, path: &SourcePath) -> 
         if let Some(declaration) = surface
             .declarations
             .iter_mut()
-            .find(|declaration| declaration.element.primary_name().as_str() == name)
+            .find(|declaration| declaration.stated.name.as_str() == name)
         {
             declaration.exported = true;
         }
@@ -303,13 +299,13 @@ fn statement(
         if exports_default(node)
             && let Some(first) = declared.first()
         {
-            surface.default_export = Some(first.element.primary_name().as_str().to_owned());
+            surface.default_export = Some(first.stated.name.as_str().to_owned());
         }
         surface.declarations.extend(declared);
         return;
     }
     // `export default f` hands out a declaration the file made elsewhere; an
-    // anonymous default (`export default () => {}`) declares no item at all.
+    // anonymous default (`export default () => {}`) declares nothing at all.
     if let Some(value) = node.child_by_field_name("value") {
         if value.kind() == "identifier" {
             let name = text_of(value, text);
@@ -352,14 +348,14 @@ fn declared(
         "function_declaration"
         | "generator_function_declaration"
         | "function_signature"
-        | "generator_function_signature" => SemanticKind::Function,
+        | "generator_function_signature" => DeclarationKind::Function,
         "class_declaration"
         | "abstract_class_declaration"
         | "interface_declaration"
         | "type_alias_declaration"
-        | "enum_declaration" => SemanticKind::Type,
+        | "enum_declaration" => DeclarationKind::Type,
         // `declare` only states that the declaration inside it exists
-        // elsewhere; the item it names is the same item.
+        // elsewhere; what it names is the same declaration.
         "ambient_declaration" => {
             let mut cursor = node.walk();
             return node
@@ -386,7 +382,7 @@ fn declared(
 
 /// The functions a `const`, `let`, or `var` binds. Modern JavaScript writes
 /// most functions this way, so a binding holding one is a function of the
-/// module. A binding holding anything else is a value, and the architecture
+/// file. A binding holding anything else is a value, and the architecture
 /// speaks about behaviour and shape rather than values.
 fn bound_functions(
     node: tree_sitter::Node<'_>,
@@ -407,7 +403,7 @@ fn bound_functions(
             }
             Some(declaration(
                 path,
-                SemanticKind::Function,
+                DeclarationKind::Function,
                 &text_of(name, text),
                 exported,
                 declarator.byte_range(),
@@ -416,10 +412,11 @@ fn bound_functions(
         .collect()
 }
 
-/// The items a `CommonJS` file hands out. `CommonJS` has no export syntax: a
-/// module builds its exports object by assignment. `exports.Name = f` and
-/// `module.exports.Name = f` declare one item each, while
-/// `module.exports = { a, b }` hands out declarations the file made already.
+/// The declarations a `CommonJS` file hands out. `CommonJS` has no export
+/// syntax: a module builds its exports object by assignment.
+/// `exports.Name = f` and `module.exports.Name = f` declare one function or
+/// type each, while `module.exports = { a, b }` hands out declarations the
+/// file made already.
 fn commonjs(
     node: tree_sitter::Node<'_>,
     text: &str,
@@ -456,14 +453,14 @@ fn commonjs(
         return;
     }
     let kind = if is_function(right) {
-        SemanticKind::Function
+        DeclarationKind::Function
     } else if matches!(right.kind(), "class" | "class_declaration") {
-        SemanticKind::Type
+        DeclarationKind::Type
     } else {
         return;
     };
-    // The assigned value is the declaration: what it writes is the item's, and
-    // the name it is filed under sits outside it.
+    // The assigned value is the declaration: what it writes is the
+    // declaration's, and the name it is filed under sits outside it.
     declarations.push(declaration(
         path,
         kind,
@@ -535,18 +532,18 @@ fn export_specifiers(node: tree_sitter::Node<'_>) -> Vec<tree_sitter::Node<'_>> 
 
 fn declaration(
     path: &SourcePath,
-    kind: SemanticKind,
+    kind: DeclarationKind,
     name: &str,
     exported: bool,
     span: Range<usize>,
 ) -> Declaration {
-    let name = ElementName::new(name).expect("a parsed identifier is never empty");
     Declaration {
-        element: Element::semantic(
-            ElementId::declaration(path.as_str(), kind, &name),
+        stated: source_analyzer::Declaration {
+            file: path.clone(),
             kind,
-            name,
-        ),
+            name: ElementName::new(name).expect("a parsed identifier is never empty"),
+            enclosing: None,
+        },
         exported,
         span,
     }

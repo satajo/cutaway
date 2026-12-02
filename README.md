@@ -19,27 +19,33 @@ disk and talks to nothing else.
 
 ## Status
 
-Early but usable. The application opens a git repository, inspects the
-Rust, Go, TypeScript, and JavaScript sources of its `HEAD` commit (package
-manifests, module structure, imports), and draws the boundary lens as
-nested boxes with the dependencies that cross boundary lines as arrows.
-The picture starts as the tree a listing shows; opening a box reveals one
-layer of its contents, and a vocabulary of element kinds (packages,
-directories, modules, files, types, functions) picks what the picture speaks
-about — a hidden kind hands its contents to the box above it, so hiding
-directories and files leaves the packages and modules the languages read.
-A box a language and the tree both name says whichever of the two the
-vocabulary speaks. Arrows
-attach to the nearest visible box, framed boxes included: an arrow that ends
-at a box speaks about the box's own code or the box as a whole, and what
-passes between a box and its own contents stays inside it. Existing
-connections are monochrome; severing one turns it
-red, drawing a new one turns it green, and any connection or boundary can
-carry a note. All markup saves immediately to
-`cutaway.json` in the root of the inspected repository — a versioned JSON
-work order ready to hand to an AI agent. A second mode compares two commits
-of the repository in one picture: green for what arrived, red for what went,
-amber for a boundary that stands in both and changed inside itself.
+Early but usable. The application opens a git repository and draws the
+directory tree of its `HEAD` commit as nested boxes: one box for every
+directory and every file, named and nested as on disk, all inside one root
+box. Opening a box reveals one layer of its contents; a file opens to show
+the types, functions and inline modules declared in it. A directory holding
+only one directory folds with it into a single box (`crates/app`).
+
+Analyzers for Rust, Go, and TypeScript/JavaScript add to that tree without
+changing it. A directory whose manifest declares a package carries a small
+label in its top right corner ("rust crate", "go module", "npm package").
+Imports between files and declarations, and dependencies declared in
+manifests, draw as arrows that attach to the nearest visible box. Switches
+turn each analyzer, and each kind of result (package labels, declared
+dependencies, imports, types, functions, inline modules), on and off; the
+directories and files always stay. Search finds a box by its name or by its
+package, and opens the picture where it lives. Where an analyzer cannot read
+a file, the application names the file and the reason instead of leaving it
+out silently.
+
+Existing connections are monochrome; severing one turns it red, drawing a
+new one turns it green, and any connection or box can carry a note. A plan
+can also add directories, files, types and functions. All markup saves
+immediately to `cutaway.json` in the root of the inspected repository — a
+versioned JSON work order ready to hand to an AI agent. A second mode
+compares two commits of the repository in one picture: green for what
+arrived, red for what went, amber for a boundary that stands in both and
+changed inside itself.
 
 ## Installation
 

@@ -160,7 +160,7 @@ impl Plan {
         let mut graph = base.clone();
         for planned in &self.changes {
             if let ProposedChange::AddElement(element) = &planned.change {
-                let _ = graph.add_element(element.clone());
+                let _ = graph.add_element(element.to_element());
             }
         }
         let mut held: BTreeSet<ElementId> = graph
@@ -307,14 +307,14 @@ mod tests {
     }
 
     fn graph_of(elements: &[&str], relations: &[(&str, &str)]) -> ArchitectureGraph {
-        use cutaway_architecture::{Element, ElementName, SemanticKind};
+        use cutaway_architecture::{Element, ElementName};
         let mut graph = ArchitectureGraph::new();
         for id in elements {
             graph
-                .add_element(Element::semantic(
+                .add_element(Element::directory(
                     ElementId::new(*id).unwrap(),
-                    SemanticKind::Module,
                     ElementName::new(*id).unwrap(),
+                    BTreeSet::new(),
                 ))
                 .unwrap();
         }
@@ -341,14 +341,20 @@ mod tests {
 
     #[test]
     fn a_planned_element_joins_the_graph_a_lens_views_with_its_containment() {
-        use cutaway_architecture::{Element, ElementName, SemanticKind};
+        use cutaway_architecture::ElementName;
+
+        use crate::element::{PlannedElement, PlannedKind};
+
         let base = graph_of(&["a"], &[]);
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::AddElement(Element::semantic(
-            ElementId::new("a/new").unwrap(),
-            SemanticKind::Module,
-            ElementName::new("new").unwrap(),
-        )))
+        plan.propose(ProposedChange::AddElement(
+            PlannedElement::within(
+                &ElementId::new("a").unwrap(),
+                PlannedKind::File,
+                ElementName::new("new").unwrap(),
+            )
+            .unwrap(),
+        ))
         .unwrap();
         plan.propose(ProposedChange::AddRelation(Relation {
             from: ElementId::new("a").unwrap(),

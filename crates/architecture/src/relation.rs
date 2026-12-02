@@ -1,8 +1,11 @@
 use std::fmt;
 
+use crate::analyzer::AnalyzerName;
 use crate::element::ElementId;
 
-/// A directed relation between two elements of the same graph.
+/// A directed relation between two elements of the same graph. A relation is
+/// identified by its endpoints and its kind alone; who witnessed a
+/// dependency is held beside it, as its [`DependencyOrigin`]s.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Relation {
     pub from: ElementId,
@@ -22,8 +25,26 @@ impl fmt::Display for Relation {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum RelationKind {
-    /// `from` structurally contains `to`: a file contains a function.
+    /// `from` contains `to`: a directory its entries, a file the declarations
+    /// written in it, a declaration the declarations written inside it.
     Contains,
-    /// `from` needs `to` to work: a module imports another.
+    /// `from` needs `to`: a file imports from another, a manifest declares
+    /// the package of a marked directory.
     DependsOn,
+}
+
+/// One witness of a dependency: the analyzer that read it, and what it read.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DependencyOrigin {
+    pub analyzer: AnalyzerName,
+    pub kind: DependencyKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DependencyKind {
+    /// Code in a file uses something.
+    Import,
+    /// A manifest declares that its package depends on another package, in
+    /// any section of the manifest.
+    Declared,
 }

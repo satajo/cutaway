@@ -5,7 +5,7 @@
 //! either version has something to say, and every box and every connection
 //! then reads as what happened to it between the two.
 //!
-//! The paint is the same vocabulary the plan speaks in: green for what
+//! The paint is the same visual language the plan speaks in: green for what
 //! arrives, red for what goes, amber for a boundary that stands in both
 //! versions and changes inside itself. The mode is what says which story
 //! the colours tell - in Explore they are what the reader intends, here
@@ -17,22 +17,21 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, ElementKind, Relation, RelationKind};
+use cutaway_architecture::{ArchitectureGraph, ElementId, Relation, RelationKind};
 use cutaway_comparison::{Comparison, ElementChange, Presence};
-use cutaway_inspection::Inspection;
 use cutaway_inspection::ports::project_history::{Version, VersionId};
-use cutaway_inspection::ports::source_analyzer::AnalysisGap;
-use cutaway_lenses::{BoundaryView, Cut, boundary_view};
+use cutaway_inspection::{DeclaredGap, Inspection};
+use cutaway_lenses::{BoundaryView, Cut, Hit, Switchboard, boundary_view};
 use eframe::egui::{self, Rect};
 
 use crate::camera::{self, Camera};
 use crate::canvas::{self, CanvasAction, Content, EdgeStatus, EdgeVisual, NodeStatus};
-use crate::focus::{self, Containment};
-use crate::label::{self, Labels, Renames};
+use crate::focus::Containment;
+use crate::label::{Labels, Renames};
 use crate::palette::Palette;
 use crate::{
-    InspectVersionError, Scene, Selection, VersionInspector, glyph, layout, palette, subject_of,
-    vocabulary, whole_reason,
+    InspectVersionError, Scene, Selection, VersionInspector, glyph, inspector, layout, palette,
+    subject_of, switches, whole_reason,
 };
 
 /// How many characters of a version id name it in the interface: enough to
@@ -71,10 +70,11 @@ pub(crate) struct CompareSession {
     readings: BTreeMap<VersionId, Inspection>,
     comparison: Comparison,
     /// Where the picture cuts the union: the frontier of open boundaries
-    /// and the vocabulary of kinds it renders. Element ids hold across
-    /// versions, so a cut made against one pair still names boundaries of
-    /// the next.
+    /// and the switches that are off. Element ids hold across versions, so
+    /// a cut made against one pair still names boundaries of the next.
     cut: Cut,
+    /// The switches the union offers.
+    board: Switchboard,
     scene: Result<Scene, String>,
     /// How many scenes this comparison has built. Every rebuild raises it,
     /// and the number rides along in the scene it produced.
@@ -111,6 +111,7 @@ impl CompareSession {
             // version costs an inspection, and one code path reads them.
             comparison: Comparison::between(&ArchitectureGraph::new(), &ArchitectureGraph::new()),
             cut: Cut::whole(),
+            board: Switchboard::default(),
             scene: Err("not built yet".to_owned()),
             generation: 0,
             strokes: canvas::Strokes::default(),
@@ -155,6 +156,7 @@ impl CompareSession {
         self.comparison =
             Comparison::between(&self.readings[&before].graph, &self.readings[&after].graph);
         self.weights = layout::concept_weights(self.comparison.union());
+        self.board = Switchboard::of(self.comparison.union());
         // The pair was named to see what changed between it, so the
         // boundaries hiding a change open by themselves. The reader closes
         // what they do not care for, and the Focus changes button reopens.
@@ -188,7 +190,10 @@ impl CompareSession {
     /// Where both pickers name one version the two sides are one: the
     /// picture shows that version against itself, so calling the reading a
     /// before or an after would invent a difference between it and itself.
-    fn partial_reads(&self) -> Vec<(String, &[AnalysisGap])> {
+    ///
+    /// Each side declares the gaps of the analyzers not wholly off in the
+    /// comparison's cut, as a picture declares its own.
+    fn partial_reads(&self) -> Vec<(String, Vec<DeclaredGap>)> {
         let sides = if self.before == self.after {
             vec![("Both sides", &self.before)]
         } else {
@@ -197,7 +202,7 @@ impl CompareSession {
         sides
             .into_iter()
             .filter_map(|(picker, id)| {
-                let gaps = self.readings.get(id)?.gaps.as_slice();
+                let gaps = crate::declared(&self.readings.get(id)?.gaps, &self.cut, &self.board);
                 (!gaps.is_empty()).then(|| (format!("{picker} ({})", short(id)), gaps))
             })
             .collect()
@@ -211,16 +216,15 @@ impl CompareSession {
         let comparison = &self.comparison;
         let weights = &self.weights;
         let renames = &self.renames;
-        let vocabulary = &self.cut.kinds;
         self.scene = boundary_view(comparison.union(), &self.cut)
             .map_err(|error| error.to_string())
             .map(|view| {
-                let layout = layout::compute(&view.graph, weights, vocabulary, renames);
+                let layout = layout::compute(&view.graph, weights, renames);
                 Scene {
                     generation,
                     containment: Containment::of(&view.graph),
                     edges: edge_visuals(&view, comparison),
-                    nodes: node_statuses(&view.graph, comparison),
+                    nodes: node_statuses(&view, comparison),
                     world: canvas::world_bounds(&layout),
                     view,
                     layout,
@@ -249,19 +253,17 @@ impl CompareSession {
     }
 
     /// Carries out what a key or a toolbar button asked of the picture.
-    fn obey(&mut self, request: vocabulary::Request) {
+    fn obey(&mut self, request: switches::Request) {
         match request {
-            vocabulary::Request::Toggle(kind) => self.toggle_kind(kind),
-            vocabulary::Request::OpenLayer => self.open_layer(),
-            vocabulary::Request::CloseLayer => self.close_layer(),
+            switches::Request::Flip(flip) => self.flip(&flip),
+            switches::Request::OpenLayer => self.open_layer(),
+            switches::Request::CloseLayer => self.close_layer(),
         }
     }
 
-    /// Adds one kind to the picture's vocabulary, or takes it out.
-    fn toggle_kind(&mut self, kind: ElementKind) {
-        if !self.cut.kinds.remove(&kind) {
-            self.cut.kinds.insert(kind);
-        }
+    /// Flips the switches one act names.
+    fn flip(&mut self, flip: &switches::Flip) {
+        switches::flip(&mut self.cut, &self.board, flip);
         self.repaint();
     }
 
@@ -297,9 +299,9 @@ impl CompareSession {
 
     /// Opens every boundary that hides a change, so each arrival and each
     /// departure shows at its own level rather than as amber on an
-    /// ancestor. The vocabulary stands: a change of a hidden kind still
-    /// reads on the nearest rendered boundary, because hiding the kind was
-    /// the reader's own decision.
+    /// ancestor. The switches stand: a change of a switched-off declaration
+    /// still reads on the nearest drawn boundary, because switching it off
+    /// was the reader's own decision.
     fn focus_changes(&mut self) {
         let hiding = boundaries_hiding_changes(&self.comparison);
         let already = self.cut.open.len();
@@ -349,32 +351,22 @@ impl CompareSession {
         self.camera.fly(camera::fit(world, self.viewport));
     }
 
-    /// Puts one element of the union in front of the reader: the
-    /// boundaries above it open, its kind joins the vocabulary where the
-    /// picture left it out, and the element becomes the selection the
-    /// camera moves to. Where even that leaves it hidden, the nearest
-    /// boundary above it answers instead.
-    fn locate(&mut self, target: &ElementId) {
-        if !self.shows(target) {
-            for boundary in palette::boundaries_revealing(self.comparison.union(), target) {
-                self.cut.open.insert(boundary);
-            }
-            // A kind joins the vocabulary only for an element no reading of
-            // which the picture renders: one it already speaks for needs no
-            // widening, and widening would change what everything else
-            // draws as.
-            if let Some(element) = self.comparison.union().element(target)
-                && element.speaks_as(&self.cut.kinds).is_none()
-            {
-                self.cut.kinds.insert(element.primary_kind());
-            }
+    /// Puts one hit of a search of the union in front of the reader: the cut
+    /// reveals it as the lens rules, and the box showing it becomes the
+    /// selection the camera moves to.
+    fn locate(&mut self, hit: &Hit) {
+        let before = self.cut.clone();
+        if let Err(error) = self.cut.reveal(self.comparison.union(), hit) {
+            self.status = Some(error.to_string());
+            return;
+        }
+        if self.cut != before {
             self.repaint();
         }
         let Ok(scene) = &self.scene else {
             return;
         };
-        let found = focus::boundary_in_view(&scene.view.graph, self.comparison.union(), target);
-        let Some(found) = found else {
+        let Some(found) = scene.view.box_showing(self.comparison.union(), hit.id()) else {
             return;
         };
         let selection = Selection::Node(found);
@@ -450,13 +442,14 @@ fn boundaries_hiding_changes(comparison: &Comparison) -> BTreeSet<ElementId> {
 
 /// How each box of the picture reads. A box neither version changed stays
 /// out of the answer, so the canvas paints it as the architecture has it.
-fn node_statuses(
-    view: &ArchitectureGraph,
-    comparison: &Comparison,
-) -> BTreeMap<ElementId, NodeStatus> {
-    let rendered: BTreeSet<ElementId> = view.elements().map(|element| element.id.clone()).collect();
+fn node_statuses(view: &BoundaryView, comparison: &Comparison) -> BTreeMap<ElementId, NodeStatus> {
+    let rendered: BTreeSet<ElementId> = view
+        .graph
+        .elements()
+        .map(|element| element.id.clone())
+        .collect();
     comparison
-        .readings_at(&rendered)
+        .readings_at(&rendered, &view.folded)
         .into_iter()
         .map(|(id, change)| (id, paint_of(change)))
         .collect()
@@ -542,13 +535,7 @@ pub(crate) fn tools(ui: &mut egui::Ui, history: &History, session: &mut CompareS
         session.retarget(history);
     }
     ui.separator();
-    ui.label("Show");
-    // Presence comes from the union, so a kind either version holds counts.
-    let present = vocabulary::present_kinds(session.comparison.union());
-    if let Some(kind) = vocabulary::chips(ui, &session.cut.kinds, &present) {
-        session.toggle_kind(kind);
-    }
-    if let Some(request) = vocabulary::layer_buttons(ui) {
+    if let Some(request) = switches::layer_buttons(ui) {
         session.obey(request);
     }
     if ui
@@ -571,7 +558,7 @@ pub(crate) fn tools(ui: &mut egui::Ui, history: &History, session: &mut CompareS
         .as_ref()
         .map(|scene| scene.view.open.len())
         .unwrap_or_default();
-    if let Some(standing) = vocabulary::standing(open) {
+    if let Some(standing) = switches::standing(open) {
         ui.label(egui::RichText::new(standing).weak().small());
     }
     ui.separator();
@@ -635,7 +622,7 @@ fn short(id: &VersionId) -> String {
 /// The panel beside the comparison: what changed, about the whole picture
 /// or about the one thing the reader selected. It only reads - a
 /// comparison states what happened, and nothing here can answer back.
-pub(crate) fn panel(ui: &mut egui::Ui, session: &CompareSession) {
+pub(crate) fn panel(ui: &mut egui::Ui, session: &mut CompareSession) {
     // A comparison reads every difference between the two sides as something
     // that happened, so a side read only in part invents history: what the
     // analyzers missed in the older version arrives out of nowhere, and what
@@ -661,10 +648,10 @@ pub(crate) fn panel(ui: &mut egui::Ui, session: &CompareSession) {
             short(&session.before),
             short(&session.after)
         ));
-        match &session.selection {
+        match session.selection.clone() {
             None => whole_story(ui, session),
-            Some(Selection::Node(id)) => boundary(ui, session, id),
-            Some(Selection::Edge(relation)) => connection(ui, session, relation),
+            Some(Selection::Node(id)) => boundary(ui, session, &id),
+            Some(Selection::Edge(relation)) => connection(ui, session, &relation),
         }
         for (side, gaps) in &partial {
             crate::partial_read_files(
@@ -701,18 +688,10 @@ fn boundary(ui: &mut egui::Ui, session: &CompareSession, id: &ElementId) {
     let Ok(scene) = &session.scene else {
         return;
     };
-    let labels = Labels::over(
-        &scene.view.graph,
-        &scene.containment,
-        &session.cut.kinds,
-        &session.renames,
-    );
+    let labels = Labels::over(&scene.view.graph, &scene.containment, &session.renames);
     ui.label(labels.qualified(id));
     if let Some(element) = scene.view.graph.element(id) {
-        // Every reading of the boundary, the one the picture speaks it
-        // under first. A boundary changes by either of them, so a panel
-        // that named one alone would leave half the story out.
-        ui.label(egui::RichText::new(label::readings(element, &labels.source_name(id))).weak());
+        inspector::marks(ui, element);
     }
     ui.separator();
     ui.label(told(scene.nodes.get(id).copied()));
@@ -724,27 +703,22 @@ fn told(status: Option<NodeStatus>) -> &'static str {
         Some(NodeStatus::Added) => "Arrives: only the newer version has it.",
         Some(NodeStatus::Removed) => "Leaves: only the older version has it.",
         Some(NodeStatus::Modified) => {
-            // A boundary reads as two things at once, so either reading
-            // changing is the boundary changing: a crate that moved keeps
-            // its name and stands somewhere else in the tree.
-            "Changes inside: it stands in both versions, and something beneath it moved - \
-             or the boundary itself changed: its name, its kind, where it lies in the \
-             tree, or its contents."
+            "Changes inside: it stands in both versions, and something beneath it arrived, \
+             left or changed - or the boundary itself changed: its kind or its contents."
         }
         None => "Unchanged.",
     }
 }
 
-fn connection(ui: &mut egui::Ui, session: &CompareSession, relation: &Relation) {
+/// What happened to one drawn connection: how many of the dependencies
+/// behind it arrive, leave and stay, and then each of them. A row leads to
+/// the boundary its dependency's source shows up as, as a row in Explore
+/// does.
+fn connection(ui: &mut egui::Ui, session: &mut CompareSession, relation: &Relation) {
     let Ok(scene) = &session.scene else {
         return;
     };
-    let labels = Labels::over(
-        &scene.view.graph,
-        &scene.containment,
-        &session.cut.kinds,
-        &session.renames,
-    );
+    let labels = Labels::over(&scene.view.graph, &scene.containment, &session.renames);
     ui.label(format!(
         "{} {} {}",
         labels.qualified(&relation.from),
@@ -770,6 +744,51 @@ fn connection(ui: &mut egui::Ui, session: &CompareSession, relation: &Relation) 
         counted(Presence::OnlyBefore),
         counted(Presence::InBoth),
     ));
+    let rows = dependency_rows(&session.comparison, &scene.view, &session.cut, relation);
+    if let Some(target) = inspector::concrete_dependencies(ui, &rows) {
+        session.selection = Some(target.clone());
+        session.reveal(&target);
+    }
+}
+
+/// The concrete dependencies behind one drawn connection, each saying
+/// whether it arrives, leaves or stays, in the paint the picture gives each,
+/// and which kind it was read as in either version.
+fn dependency_rows(
+    comparison: &Comparison,
+    view: &BoundaryView,
+    cut: &Cut,
+    relation: &Relation,
+) -> Vec<inspector::Row> {
+    let union = comparison.union();
+    inspector::provenance_rows(
+        view,
+        union,
+        &Labels::of(union),
+        relation,
+        cut,
+        |dependency| fate_of(comparison.presence_of_relation(dependency)),
+    )
+}
+
+/// What happened to one dependency between the two versions, as its row
+/// says it. A dependency that stays wears no paint, as on the canvas.
+fn fate_of(presence: Option<Presence>) -> inspector::Fate {
+    match presence {
+        Some(Presence::OnlyAfter) => inspector::Fate {
+            word: Some("arrives"),
+            ink: Some(canvas::DRAWN),
+        },
+        Some(Presence::OnlyBefore) => inspector::Fate {
+            word: Some("leaves"),
+            ink: Some(canvas::SEVERED),
+        },
+        Some(Presence::InBoth) => inspector::Fate {
+            word: Some("stays"),
+            ink: None,
+        },
+        None => inspector::Fate::default(),
+    }
 }
 
 /// The boundary canvas of a comparison, and what a click on it does.
@@ -797,7 +816,6 @@ pub(crate) fn picture(ui: &mut egui::Ui, session: &mut CompareSession) {
             world: scene.world,
             edges: &scene.edges,
             nodes: &scene.nodes,
-            vocabulary: &session.cut.kinds,
             renames: &session.renames,
             selected_edge,
             selected_node,
@@ -812,6 +830,13 @@ pub(crate) fn picture(ui: &mut egui::Ui, session: &mut CompareSession) {
     }
 }
 
+/// The switch panel of the comparison, over its own cut.
+pub(crate) fn switches(ui: &mut egui::Ui, session: &mut CompareSession) {
+    if let Some(flip) = switches::panel(ui, &session.cut, &session.board) {
+        session.flip(&flip);
+    }
+}
+
 /// The search and the keys that stand over the comparison. Escape is not
 /// among them: nothing here waits for a click, and nothing scopes the
 /// picture, so there is nothing to step out of.
@@ -820,20 +845,17 @@ pub(crate) fn overlay(ctx: &egui::Context, session: &mut CompareSession) {
         ctx,
         &mut session.palette,
         session.comparison.union(),
-        &session.cut.kinds,
         session.viewport,
     );
-    if let Some(target) = found {
-        session.locate(&target);
+    if let Some(hit) = found {
+        session.locate(&hit);
     }
     // The keys reach the picture only after the palette had every one of
     // this frame: an open palette answers to keys of its own.
     if session.palette.is_open() {
         return;
     }
-    if let Some(request) =
-        vocabulary::requested(ctx, &vocabulary::present_kinds(session.comparison.union()))
-    {
+    if let Some(request) = switches::requested(ctx, &session.board) {
         session.obey(request);
     }
     if camera::refit_requested(ctx) {
@@ -843,44 +865,12 @@ pub(crate) fn overlay(ctx: &egui::Context, session: &mut CompareSession) {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{Element, ElementName, SemanticKind};
+    use cutaway_architecture::{DependencyKind, DependencyOrigin};
     use cutaway_inspection::ports::source_analyzer::GapReason;
     use cutaway_inspection::ports::source_tree::SourcePath;
 
     use super::*;
-
-    fn wired(
-        ids: &[&str],
-        contains: &[(&str, &str)],
-        depends: &[(&str, &str)],
-    ) -> ArchitectureGraph {
-        let mut graph = ArchitectureGraph::new();
-        for id in ids {
-            graph
-                .add_element(Element::semantic(
-                    ElementId::new(*id).unwrap(),
-                    SemanticKind::Module,
-                    ElementName::new(*id).unwrap(),
-                ))
-                .unwrap();
-        }
-        let relation = |from: &str, to: &str, kind| Relation {
-            from: ElementId::new(from).unwrap(),
-            to: ElementId::new(to).unwrap(),
-            kind,
-        };
-        for (from, to) in contains {
-            graph
-                .add_relation(relation(from, to, RelationKind::Contains))
-                .unwrap();
-        }
-        for (from, to) in depends {
-            graph
-                .add_relation(relation(from, to, RelationKind::DependsOn))
-                .unwrap();
-        }
-        graph
-    }
+    use crate::fixture::{analyzer, graph_of as wired};
 
     fn opened(before: &ArchitectureGraph, after: &ArchitectureGraph) -> BTreeSet<ElementId> {
         boundaries_hiding_changes(&Comparison::between(before, after))
@@ -965,19 +955,25 @@ mod tests {
         assert_eq!(pair(&[]), None);
     }
 
-    /// A history whose every version holds one module, read in full except
-    /// for the versions named here, each of which lost one file to a gap.
+    /// A history whose every version holds one file declaring one type, read
+    /// in full except for the versions named here, each of which lost one
+    /// file to a gap of the analyzer that read the type.
     fn history(versions: &[&str], thin: &[&str]) -> History {
         let thin: Vec<String> = thin.iter().map(|id| (*id).to_owned()).collect();
         History::new(
             versions.iter().map(|id| version(id)).collect(),
             Box::new(move |id: &VersionId| {
-                let unreadable = AnalysisGap {
+                let unreadable = DeclaredGap {
+                    analyzer: analyzer(),
                     path: SourcePath::new("src/unreadable.rs").unwrap(),
                     reason: GapReason::NonUtf8Text,
                 };
                 Ok(Inspection {
-                    graph: wired(&["root"], &[], &[]),
+                    graph: wired(
+                        &["main.src", "main.src#type:Main"],
+                        &[("main.src", "main.src#type:Main")],
+                        &[],
+                    ),
                     gaps: thin
                         .iter()
                         .any(|named| named == id.as_str())
@@ -1012,6 +1008,17 @@ mod tests {
             ["After (newer)"]
         );
         assert!(declared(&history(&["newer", "older"], &[])).is_empty());
+    }
+
+    #[test]
+    fn a_side_declares_no_gap_of_an_analyzer_switched_wholly_off() {
+        let mut session = CompareSession::build(&history(&["newer", "older"], &["older"]))
+            .expect("the history lists a version");
+        session.flip(&switches::Flip::Analyzer(analyzer()));
+        assert!(
+            session.partial_reads().is_empty(),
+            "with nothing of the analyzer in the picture, nothing of it is missing"
+        );
     }
 
     #[test]
@@ -1074,6 +1081,119 @@ mod tests {
             EdgeStatus::Existing
         );
         assert_eq!(reading_of(&[]), EdgeStatus::Existing);
+    }
+
+    /// a ⊃ {a/one.rs, a/two.rs}, b ⊃ {b/one.rs, b/two.rs}, with the
+    /// dependencies listed, each witnessed as the kinds listed beside it.
+    fn witnessed(dependencies: &[(&str, &str, &[DependencyKind])]) -> ArchitectureGraph {
+        let mut graph = wired(
+            &["a", "b", "a/one.rs", "a/two.rs", "b/one.rs", "b/two.rs"],
+            &[
+                ("a", "a/one.rs"),
+                ("a", "a/two.rs"),
+                ("b", "b/one.rs"),
+                ("b", "b/two.rs"),
+            ],
+            &[],
+        );
+        for (from, to, kinds) in dependencies {
+            for kind in *kinds {
+                graph
+                    .record_dependency(
+                        crate::fixture::id(from),
+                        crate::fixture::id(to),
+                        DependencyOrigin {
+                            analyzer: analyzer(),
+                            kind: *kind,
+                        },
+                    )
+                    .unwrap();
+            }
+        }
+        graph
+    }
+
+    /// The rows of the connection from a to b, between a version in which
+    /// a/one.rs reaches b/one.rs as an import and a declared dependency and
+    /// a/two.rs imports b/one.rs, and a version in which a/one.rs still
+    /// reaches b/one.rs both ways and a/two.rs declares a dependency on
+    /// b/two.rs instead.
+    fn rows_from_a_to_b(cut: &Cut) -> Vec<(String, Option<egui::Color32>)> {
+        const BOTH: &[DependencyKind] = &[DependencyKind::Import, DependencyKind::Declared];
+        let before = witnessed(&[
+            ("a/one.rs", "b/one.rs", BOTH),
+            ("a/two.rs", "b/one.rs", &[DependencyKind::Import]),
+        ]);
+        let after = witnessed(&[
+            ("a/one.rs", "b/one.rs", BOTH),
+            ("a/two.rs", "b/two.rs", &[DependencyKind::Declared]),
+        ]);
+        let comparison = Comparison::between(&before, &after);
+        let view = boundary_view(comparison.union(), cut).unwrap();
+        let a_to_b = Relation {
+            from: crate::fixture::id("a"),
+            to: crate::fixture::id("b"),
+            kind: RelationKind::DependsOn,
+        };
+        dependency_rows(&comparison, &view, cut, &a_to_b)
+            .iter()
+            .map(|row| (row.reading(), row.ink))
+            .collect()
+    }
+
+    fn within(path: &[&str]) -> String {
+        path.join(glyph::CONTAINER_STEP)
+    }
+
+    #[test]
+    fn a_connection_lists_each_dependency_with_what_happened_to_it_and_its_kind() {
+        let arrow = glyph::OUTWARD;
+        let (a_one, a_two) = (within(&["a", "one.rs"]), within(&["a", "two.rs"]));
+        let (b_one, b_two) = (within(&["b", "one.rs"]), within(&["b", "two.rs"]));
+        assert_eq!(
+            rows_from_a_to_b(&Cut::whole()),
+            [
+                (
+                    format!("(stays) {a_one} {arrow} {b_one} (import, declared)"),
+                    None
+                ),
+                (
+                    format!("(leaves) {a_two} {arrow} {b_one} (import)"),
+                    Some(canvas::SEVERED)
+                ),
+                (
+                    format!("(arrives) {a_two} {arrow} {b_two} (declared)"),
+                    Some(canvas::DRAWN)
+                ),
+            ],
+            "each row wears the paint the canvas gives what happened to it"
+        );
+    }
+
+    #[test]
+    fn a_connection_lists_only_the_kinds_of_dependency_switched_on() {
+        let mut cut = Cut::whole();
+        cut.set(
+            cutaway_lenses::Switch {
+                analyzer: analyzer(),
+                kind: cutaway_lenses::ResultKind::Imports,
+            },
+            cutaway_lenses::Setting::Off,
+        );
+        let arrow = glyph::OUTWARD;
+        let (a_one, a_two) = (within(&["a", "one.rs"]), within(&["a", "two.rs"]));
+        let (b_one, b_two) = (within(&["b", "one.rs"]), within(&["b", "two.rs"]));
+        assert_eq!(
+            rows_from_a_to_b(&cut),
+            [
+                (format!("(stays) {a_one} {arrow} {b_one} (declared)"), None),
+                (
+                    format!("(arrives) {a_two} {arrow} {b_two} (declared)"),
+                    Some(canvas::DRAWN)
+                ),
+            ],
+            "the import that leaves is off, and the one that stays reads as declared alone"
+        );
     }
 
     #[test]

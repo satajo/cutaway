@@ -1,66 +1,72 @@
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
+use std::fmt;
 
 use cutaway_architecture::{
-    ArchitectureGraph, Element, ElementId, ElementName, GraphError, Relation, RelationKind,
-    SemanticKind,
+    AnalyzerName, ArchitectureGraph, DependencyOrigin, Element, ElementId, ElementKind, GraphError,
+    Mark, Relation, RelationKind,
 };
 
-use crate::ports::source_analyzer::{AnalysisGap, Interpretation, SourceAnalyzer};
-use crate::ports::source_tree::{ProjectName, SourceTree, SourceTreeError};
-use crate::substrate::{self, ExtentError};
+use crate::ports::source_analyzer::{
+    DeclarationRef, DependencyEnd, DependencyStart, GapReason, SourceAnalyzer, SourceStructure,
+    write_directory, write_gap,
+};
+use crate::ports::source_tree::{DirectoryPath, SourcePath, SourceTree, SourceTreeError};
+use crate::tree::Tree;
 
 /// Builds the architecture graph of one version of a source tree.
 ///
-/// The inspector contributes the project root element, collects what every
-/// analyzer read, and hands the whole to the assembler, which builds the file
-/// tree and fuses the interpretations onto it. Relations from all analyzers
-/// merge as a set: the same fact found twice is one relation.
+/// The directory tree is the graph's structure: the root, named after the
+/// source tree, every directory a file lies in, and every file with a
+/// fingerprint of its contents, each contained in the directory it lies in.
+/// What the analyzers read is added to that tree and changes none of it:
+/// marks on the directories they name, declarations inside their files or
+/// inside the declarations enclosing them, and dependencies between what
+/// the tree holds. Each addition carries the name of the analyzer that read
+/// it, and a dependency read twice - by two analyzers, or as an import and
+/// as a declared dependency - is one relation with two origins.
 ///
-/// Inspection is total: every file of the tree stands in the graph, as a node
-/// of its own or fused with what a language read there, and every one of them
-/// carries a fingerprint of its contents. What no language read stands as a
-/// plain file or directory, grouped by the same laws the whole tree follows.
-/// Where a language tried and could not read what stands there, the reading
-/// is thin rather than absent, and every such place comes out declared beside
-/// the graph.
+/// Inspection is total: every file and directory stands in the graph
+/// whatever the analyzers read. Where an analyzer could not read what
+/// stands there, its reading is thin rather than absent, and every such
+/// place comes out declared beside the graph.
+///
+/// Inspection fails when the sources cannot be read, when a result names a
+/// directory, file or declaration the tree does not hold, when a
+/// declaration lies inside itself, and when two declarations share one id.
 pub fn inspect(
     tree: &dyn SourceTree,
     analyzers: &[&dyn SourceAnalyzer],
 ) -> Result<Inspection, InspectionError> {
     let files = tree.files()?;
-    let project = project_element(&tree.name());
-    let project_id = project.id.clone();
+    let readings: Vec<Reading> = analyzers
+        .iter()
+        .map(|analyzer| Reading {
+            analyzer: analyzer.name(),
+            structure: analyzer.analyze(&files),
+        })
+        .collect();
 
-    let mut graph = ArchitectureGraph::new();
-    graph.add_element(project)?;
-
-    let mut interpretations: Vec<Interpretation> = Vec::new();
-    let mut relations = BTreeSet::new();
-    let mut gaps = Vec::new();
-    for analyzer in analyzers {
-        let structure = analyzer.analyze(&files);
-        interpretations.extend(structure.interpretations);
-        relations.extend(structure.relations);
-        gaps.extend(structure.gaps);
+    let mut skeleton = Tree::of(&files);
+    for reading in &readings {
+        reading.mark(&mut skeleton)?;
     }
-
-    for placed in substrate::assemble(&files, &interpretations)? {
-        let child = placed.element.id.clone();
-        graph.add_element(placed.element)?;
-        relations.insert(Relation {
-            from: placed.parent.unwrap_or_else(|| project_id.clone()),
-            to: child,
-            kind: RelationKind::Contains,
-        });
+    let mut graph = skeleton.into_graph(&tree.name())?;
+    for reading in &readings {
+        reading.declare(&mut graph)?;
     }
-    for relation in relations {
-        graph.add_relation(relation)?;
+    for reading in &readings {
+        reading.nest(&mut graph)?;
     }
+    reject_declarations_inside_themselves(&readings)?;
+    for reading in &readings {
+        reading.depend(&mut graph)?;
+    }
+    let gaps = readings.into_iter().flat_map(Reading::into_gaps).collect();
     Ok(Inspection { graph, gaps })
 }
 
 /// One reading of one version of a project: the architecture, and every place
-/// the sources held something no analyzer could read.
+/// the sources held something an analyzer could not read.
 ///
 /// The two travel together because they answer one question. A picture built
 /// on a partial read is still a picture worth showing, and it may only be
@@ -68,22 +74,39 @@ pub fn inspect(
 #[derive(Debug)]
 pub struct Inspection {
     pub graph: ArchitectureGraph,
-    pub gaps: Vec<AnalysisGap>,
+    pub gaps: Vec<DeclaredGap>,
 }
 
-fn project_element(name: &ProjectName) -> Element {
-    let name = ElementName::new(name.as_str()).expect("a project name is never empty");
-    Element::semantic(ElementId::project(&name), SemanticKind::Project, name)
+/// A gap as it leaves an inspection: the place, the reason, and the
+/// analyzer that declared it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredGap {
+    pub analyzer: AnalyzerName,
+    pub path: SourcePath,
+    pub reason: GapReason,
+}
+
+/// The place and the reason as one line, "path: reason", the same line the
+/// analyzer's own gap reads as.
+impl fmt::Display for DeclaredGap {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write_gap(f, &self.path, &self.reason)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum InspectionError {
     #[error(transparent)]
     Source(#[from] SourceTreeError),
-    #[error("an analyzer read something the sources do not hold")]
-    Extent {
-        #[from]
-        source: ExtentError,
+    #[error("the {analyzer} analyzer {missing}, which the sources do not hold")]
+    Missing {
+        analyzer: AnalyzerName,
+        missing: Missing,
+    },
+    #[error("the {analyzer} analyzer reads {declaration} as written inside itself")]
+    InsideItself {
+        analyzer: AnalyzerName,
+        declaration: DeclarationRef,
     },
     #[error("the inspected sources describe an inconsistent architecture")]
     Inconsistent {
@@ -92,13 +115,205 @@ pub enum InspectionError {
     },
 }
 
+/// What an analyzer result names that the tree does not hold, by the part
+/// of the result that names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Missing {
+    MarkedDirectory(DirectoryPath),
+    DeclaringFile(SourcePath),
+    EnclosingDeclaration(DeclarationRef),
+    DependencyStart(DependencyStart),
+    DependencyEnd(DependencyEnd),
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MarkedDirectory(directory) => {
+                f.write_str("marks ")?;
+                write_directory(f, directory)
+            }
+            Self::DeclaringFile(file) => write!(f, "declares something in the file {file}"),
+            Self::EnclosingDeclaration(declaration) => {
+                write!(f, "declares something inside {declaration}")
+            }
+            Self::DependencyStart(start) => write!(f, "reads a dependency from {start}"),
+            Self::DependencyEnd(end) => write!(f, "reads a dependency on {end}"),
+        }
+    }
+}
+
+/// What one analyzer read, under its name.
+struct Reading {
+    analyzer: AnalyzerName,
+    structure: SourceStructure,
+}
+
+impl Reading {
+    fn mark(&self, tree: &mut Tree<'_>) -> Result<(), InspectionError> {
+        for mark in &self.structure.marks {
+            tree.marks_of(&mark.directory)
+                .ok_or_else(|| self.missing(Missing::MarkedDirectory(mark.directory.clone())))?
+                .insert(Mark {
+                    analyzer: self.analyzer.clone(),
+                    label: mark.label.clone(),
+                    package: mark.package.clone(),
+                    colour: mark.colour,
+                });
+        }
+        Ok(())
+    }
+
+    fn declare(&self, graph: &mut ArchitectureGraph) -> Result<(), InspectionError> {
+        for declaration in &self.structure.declarations {
+            if !holds(graph, &declaration.file.element_id(), ElementKind::File) {
+                return Err(self.missing(Missing::DeclaringFile(declaration.file.clone())));
+            }
+            graph.add_element(Element::declaration(
+                declaration.reference().element_id(),
+                declaration.name.clone(),
+                declaration.kind,
+                Some(self.analyzer.clone()),
+            ))?;
+        }
+        Ok(())
+    }
+
+    /// Places every declaration in its file or inside its enclosing
+    /// declaration, once every analyzer's declarations stand in the graph.
+    fn nest(&self, graph: &mut ArchitectureGraph) -> Result<(), InspectionError> {
+        for declaration in &self.structure.declarations {
+            let holder = match declaration.enclosing_reference() {
+                None => declaration.file.element_id(),
+                Some(enclosing) => {
+                    let id = enclosing.element_id();
+                    if !holds(graph, &id, enclosing.kind.into()) {
+                        return Err(self.missing(Missing::EnclosingDeclaration(enclosing)));
+                    }
+                    id
+                }
+            };
+            graph.add_relation(Relation {
+                from: holder,
+                to: declaration.reference().element_id(),
+                kind: RelationKind::Contains,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn depend(&self, graph: &mut ArchitectureGraph) -> Result<(), InspectionError> {
+        for dependency in &self.structure.dependencies {
+            let start = dependency.start();
+            let from = start.element_id();
+            if !holds(graph, &from, start_kind(&start)) {
+                return Err(self.missing(Missing::DependencyStart(start)));
+            }
+            let end = dependency.end();
+            let to = end.element_id();
+            if !holds(graph, &to, end_kind(&end)) {
+                return Err(self.missing(Missing::DependencyEnd(end)));
+            }
+            graph.record_dependency(
+                from,
+                to,
+                DependencyOrigin {
+                    analyzer: self.analyzer.clone(),
+                    kind: dependency.kind(),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    fn into_gaps(self) -> impl Iterator<Item = DeclaredGap> {
+        let analyzer = self.analyzer;
+        self.structure.gaps.into_iter().map(move |gap| DeclaredGap {
+            analyzer: analyzer.clone(),
+            path: gap.path,
+            reason: gap.reason,
+        })
+    }
+
+    fn missing(&self, missing: Missing) -> InspectionError {
+        InspectionError::Missing {
+            analyzer: self.analyzer.clone(),
+            missing,
+        }
+    }
+}
+
+/// Fails on a chain of enclosing declarations that never reaches a file. A
+/// chain longer than the number of nested declarations has gone round, and
+/// the declaration it stands on then lies in the round.
+fn reject_declarations_inside_themselves(readings: &[Reading]) -> Result<(), InspectionError> {
+    let enclosing: BTreeMap<DeclarationRef, (DeclarationRef, &AnalyzerName)> = readings
+        .iter()
+        .flat_map(|reading| {
+            reading
+                .structure
+                .declarations
+                .iter()
+                .filter_map(|declaration| {
+                    Some((
+                        declaration.reference(),
+                        (declaration.enclosing_reference()?, &reading.analyzer),
+                    ))
+                })
+        })
+        .collect();
+    for start in enclosing.keys() {
+        let mut current = start;
+        for _ in 0..=enclosing.len() {
+            match enclosing.get(current) {
+                Some((holder, _)) => current = holder,
+                None => break,
+            }
+        }
+        if let Some((_, analyzer)) = enclosing.get(current) {
+            return Err(InspectionError::InsideItself {
+                analyzer: (*analyzer).clone(),
+                declaration: current.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn holds(graph: &ArchitectureGraph, id: &ElementId, kind: ElementKind) -> bool {
+    graph
+        .element(id)
+        .is_some_and(|element| element.kind() == kind)
+}
+
+fn start_kind(start: &DependencyStart) -> ElementKind {
+    match start {
+        DependencyStart::File(_) => ElementKind::File,
+        DependencyStart::Declaration(declaration) => declaration.kind.into(),
+    }
+}
+
+fn end_kind(end: &DependencyEnd) -> ElementKind {
+    match end {
+        DependencyEnd::Declaration(declaration) => declaration.kind.into(),
+        DependencyEnd::File(_) => ElementKind::File,
+        DependencyEnd::Directory(_) => ElementKind::Directory,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{ElementKind, SemanticKind};
+    use std::collections::BTreeSet;
+
+    use cutaway_architecture::{
+        Colour, DeclarationKind, DependencyKind, ElementName, Fingerprint, MarkLabel, PackageName,
+    };
 
     use super::*;
-    use crate::ports::source_analyzer::{Extent, GapReason, SourceStructure};
-    use crate::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
+    use crate::ports::source_analyzer::{
+        AnalysisGap, Declaration, Dependency, DirectoryMark, Enclosing,
+    };
+    use crate::ports::source_tree::{ProjectName, SourceFile};
 
     #[derive(Debug, Default)]
     struct FakeTree {
@@ -129,99 +344,638 @@ mod tests {
         }
     }
 
-    struct FakeAnalyzer(SourceStructure);
+    struct FakeAnalyzer {
+        name: &'static str,
+        structure: SourceStructure,
+    }
+
+    impl FakeAnalyzer {
+        fn named(name: &'static str) -> Self {
+            Self {
+                name,
+                structure: SourceStructure::default(),
+            }
+        }
+
+        fn marking(mut self, directory: &str, package: &str) -> Self {
+            self.structure.marks.push(DirectoryMark {
+                directory: DirectoryPath::new(directory).unwrap(),
+                label: MarkLabel::new(format!("{} package", self.name)).unwrap(),
+                package: PackageName::new(package).unwrap(),
+                colour: COLOUR,
+            });
+            self
+        }
+
+        fn declaring(mut self, declaration: Declaration) -> Self {
+            self.structure.declarations.push(declaration);
+            self
+        }
+
+        fn depending(mut self, dependency: Dependency) -> Self {
+            self.structure.dependencies.push(dependency);
+            self
+        }
+
+        fn missing_out(mut self, path: &str) -> Self {
+            self.structure.gaps.push(AnalysisGap {
+                path: SourcePath::new(path).unwrap(),
+                reason: GapReason::NonUtf8Text,
+            });
+            self
+        }
+    }
 
     impl SourceAnalyzer for FakeAnalyzer {
+        fn name(&self) -> AnalyzerName {
+            AnalyzerName::new(self.name).unwrap()
+        }
+
         fn analyze(&self, _files: &[SourceFile]) -> SourceStructure {
-            self.0.clone()
+            self.structure.clone()
         }
     }
 
-    fn package(id: &str, name: &str, extent: Extent) -> Interpretation {
-        Interpretation {
-            element: Element::semantic(
-                ElementId::new(id).unwrap(),
-                SemanticKind::Package,
-                ElementName::new(name).unwrap(),
-            ),
-            extent,
+    const COLOUR: Colour = Colour {
+        red: 1,
+        green: 2,
+        blue: 3,
+    };
+
+    fn id(text: &str) -> ElementId {
+        ElementId::new(text).unwrap()
+    }
+
+    fn path(text: &str) -> SourcePath {
+        SourcePath::new(text).unwrap()
+    }
+
+    fn directory(text: &str) -> DirectoryPath {
+        DirectoryPath::new(text).unwrap()
+    }
+
+    fn analyzer(name: &str) -> AnalyzerName {
+        AnalyzerName::new(name).unwrap()
+    }
+
+    fn function(file: &str, name: &str) -> Declaration {
+        Declaration {
+            file: path(file),
+            kind: DeclarationKind::Function,
+            name: ElementName::new(name).unwrap(),
+            enclosing: None,
         }
     }
 
-    fn directory(path: &str) -> Extent {
-        Extent::Directory(DirectoryPath::new(path).unwrap())
+    fn written_inside(declaration: Declaration, kind: DeclarationKind, name: &str) -> Declaration {
+        Declaration {
+            enclosing: Some(Enclosing {
+                kind,
+                name: ElementName::new(name).unwrap(),
+            }),
+            ..declaration
+        }
+    }
+
+    fn reference(file: &str, kind: DeclarationKind, name: &str) -> DeclarationRef {
+        DeclarationRef {
+            file: path(file),
+            kind,
+            name: ElementName::new(name).unwrap(),
+        }
+    }
+
+    fn import(from: DependencyStart, to: DependencyEnd) -> Dependency {
+        Dependency::Import { from, to }
+    }
+
+    fn inspected(tree: &FakeTree, analyzers: &[&dyn SourceAnalyzer]) -> ArchitectureGraph {
+        inspect(tree, analyzers).unwrap().graph
     }
 
     fn contains(graph: &ArchitectureGraph, from: &str, to: &str) -> bool {
         graph.relations().any(|relation| {
-            relation.from == ElementId::new(from).unwrap()
-                && relation.to == ElementId::new(to).unwrap()
-                && relation.kind == RelationKind::Contains
+            *relation
+                == Relation {
+                    from: id(from),
+                    to: id(to),
+                    kind: RelationKind::Contains,
+                }
         })
     }
 
-    #[test]
-    fn the_project_root_holds_what_lies_at_the_top_of_the_tree() {
-        let graph = inspect(&FakeTree::holding(&[("README.md", "hi")]), &[])
-            .unwrap()
-            .graph;
+    fn origins(graph: &ArchitectureGraph, from: &str, to: &str) -> BTreeSet<DependencyOrigin> {
+        graph
+            .origins(&Relation {
+                from: id(from),
+                to: id(to),
+                kind: RelationKind::DependsOn,
+            })
+            .clone()
+    }
 
-        assert!(contains(&graph, "project:fixture", "README.md"));
+    fn origin(name: &str, kind: DependencyKind) -> DependencyOrigin {
+        DependencyOrigin {
+            analyzer: analyzer(name),
+            kind,
+        }
+    }
+
+    fn mark(analyzer_name: &str, package: &str) -> Mark {
+        Mark {
+            analyzer: analyzer(analyzer_name),
+            label: MarkLabel::new(format!("{analyzer_name} package")).unwrap(),
+            package: PackageName::new(package).unwrap(),
+            colour: COLOUR,
+        }
+    }
+
+    fn missing(result: Result<Inspection, InspectionError>) -> (AnalyzerName, Missing) {
+        match result {
+            Err(InspectionError::Missing { analyzer, missing }) => (analyzer, missing),
+            other => panic!("expected the inspection to fail on a missing place: {other:?}"),
+        }
     }
 
     #[test]
-    fn the_file_tree_forms_the_containment_chain() {
-        let tree = FakeTree::holding(&[("crates/a/Cargo.toml", ""), ("crates/a/src/lib.rs", "")]);
-        let analyzer = FakeAnalyzer(SourceStructure {
-            interpretations: vec![package("package:a", "a", directory("crates/a"))],
-            ..SourceStructure::default()
-        });
-        let graph = inspect(&tree, &[&analyzer]).unwrap().graph;
+    fn the_root_is_a_directory_named_after_the_source_tree() {
+        let graph = inspected(&FakeTree::default(), &[]);
 
-        assert!(contains(&graph, "project:fixture", "package:a"));
-        assert!(contains(&graph, "package:a", "crates/a/src/lib.rs"));
+        let root = graph.element(&ElementId::root()).unwrap();
+        assert_eq!(root.kind(), ElementKind::Directory);
+        assert_eq!(root.name().as_str(), "fixture");
     }
 
     #[test]
-    fn the_same_relation_found_by_two_analyzers_is_one_relation() {
-        let tree = FakeTree::holding(&[("a/x", ""), ("b/x", "")]);
-        let depends = Relation {
-            from: ElementId::new("package:a").unwrap(),
-            to: ElementId::new("package:b").unwrap(),
-            kind: RelationKind::DependsOn,
-        };
-        let one = FakeAnalyzer(SourceStructure {
-            interpretations: vec![
-                package("package:a", "a", directory("a")),
-                package("package:b", "b", directory("b")),
-            ],
-            relations: vec![depends.clone()],
-            gaps: Vec::new(),
-        });
-        let two = FakeAnalyzer(SourceStructure {
-            relations: vec![depends.clone()],
-            ..SourceStructure::default()
-        });
-        let graph = inspect(&tree, &[&one, &two]).unwrap().graph;
+    fn an_empty_tree_is_just_its_root() {
+        let graph = inspected(&FakeTree::default(), &[]);
+
+        assert_eq!(graph.elements().count(), 1);
+        assert_eq!(graph.relations().count(), 0);
+    }
+
+    #[test]
+    fn a_file_at_the_top_of_the_tree_stands_in_the_root() {
+        let graph = inspected(&FakeTree::holding(&[("README.md", "hi")]), &[]);
+
+        assert!(contains(&graph, ".", "README.md"));
+    }
+
+    #[test]
+    fn every_directory_a_file_lies_in_stands_under_its_name_on_disk() {
+        let graph = inspected(
+            &FakeTree::holding(&[("crates/engine/src/lib.rs", ""), ("crates/app/main.rs", "")]),
+            &[],
+        );
+
+        for (directory, name) in [
+            ("crates", "crates"),
+            ("crates/engine", "engine"),
+            ("crates/engine/src", "src"),
+            ("crates/app", "app"),
+        ] {
+            let element = graph.element(&id(directory)).unwrap();
+            assert_eq!(element.kind(), ElementKind::Directory, "{directory}");
+            assert_eq!(element.name().as_str(), name);
+        }
+        assert!(contains(&graph, ".", "crates"));
+        assert!(contains(&graph, "crates", "crates/engine"));
+        assert!(contains(&graph, "crates", "crates/app"));
+        assert!(contains(&graph, "crates/engine", "crates/engine/src"));
+        assert!(contains(
+            &graph,
+            "crates/engine/src",
+            "crates/engine/src/lib.rs"
+        ));
+        assert!(contains(&graph, "crates/app", "crates/app/main.rs"));
+        assert_eq!(graph.elements().count(), 7);
+    }
+
+    #[test]
+    fn a_file_stands_under_its_name_with_the_fingerprint_of_its_contents() {
+        let graph = inspected(&FakeTree::holding(&[("docs/guide.md", "hello")]), &[]);
+
+        let file = graph.element(&id("docs/guide.md")).unwrap();
+        assert_eq!(file.kind(), ElementKind::File);
+        assert_eq!(file.name().as_str(), "guide.md");
+        assert_eq!(file.fingerprint(), Some(Fingerprint::of(b"hello")));
+    }
+
+    #[test]
+    fn a_directory_holding_one_directory_still_stands_as_itself() {
+        let graph = inspected(&FakeTree::holding(&[("a/b/c.txt", "")]), &[]);
+
+        assert!(contains(&graph, ".", "a"));
+        assert!(contains(&graph, "a", "a/b"));
+        assert!(contains(&graph, "a/b", "a/b/c.txt"));
+    }
+
+    #[test]
+    fn a_file_and_a_directory_of_one_stem_are_two_elements() {
+        let graph = inspected(
+            &FakeTree::holding(&[("src/physics.rs", ""), ("src/physics/body.rs", "")]),
+            &[],
+        );
 
         assert_eq!(
-            graph.relations().filter(|r| **r == depends).count(),
-            1,
-            "the duplicate must merge instead of failing"
+            graph.element(&id("src/physics.rs")).unwrap().kind(),
+            ElementKind::File
+        );
+        assert_eq!(
+            graph.element(&id("src/physics")).unwrap().kind(),
+            ElementKind::Directory
+        );
+        assert!(contains(&graph, "src", "src/physics.rs"));
+        assert!(contains(&graph, "src", "src/physics"));
+        assert!(contains(&graph, "src/physics", "src/physics/body.rs"));
+    }
+
+    #[test]
+    fn a_mark_marks_its_directory_and_changes_nothing_else_about_it() {
+        let tree = FakeTree::holding(&[("engine/Cargo.toml", ""), ("engine/lib.rs", "")]);
+        let rust = FakeAnalyzer::named("Rust").marking("engine", "acme-engine");
+        let unmarked = inspected(&tree, &[]);
+        let graph = inspected(&tree, &[&rust]);
+
+        let engine = graph.element(&id("engine")).unwrap();
+        assert_eq!(
+            engine.marks(),
+            &BTreeSet::from([mark("Rust", "acme-engine")])
+        );
+        assert_eq!(engine.name().as_str(), "engine");
+        assert_eq!(
+            graph.relations().collect::<Vec<_>>(),
+            unmarked.relations().collect::<Vec<_>>()
+        );
+        assert_eq!(graph.elements().count(), unmarked.elements().count());
+    }
+
+    #[test]
+    fn a_mark_on_the_root_marks_the_root() {
+        let tree = FakeTree::holding(&[("go.mod", "")]);
+        let go = FakeAnalyzer::named("Go").marking("", "example.com/acme");
+        let graph = inspected(&tree, &[&go]);
+
+        assert_eq!(
+            graph.element(&ElementId::root()).unwrap().marks(),
+            &BTreeSet::from([mark("Go", "example.com/acme")])
         );
     }
 
     #[test]
-    fn two_analyzers_declaring_the_same_element_fail_the_inspection() {
-        let tree = FakeTree::holding(&[("a/x", ""), ("b/x", "")]);
-        let one = FakeAnalyzer(SourceStructure {
-            interpretations: vec![package("package:a", "a", directory("a"))],
-            ..SourceStructure::default()
+    fn two_marks_on_one_directory_both_stand() {
+        let tree = FakeTree::holding(&[("web/package.json", ""), ("web/Cargo.toml", "")]);
+        let rust = FakeAnalyzer::named("Rust")
+            .marking("web", "acme-web")
+            .marking("web", "acme-web-macros");
+        let typescript = FakeAnalyzer::named("TypeScript").marking("web", "@acme/web");
+        let graph = inspected(&tree, &[&rust, &typescript]);
+
+        assert_eq!(
+            graph.element(&id("web")).unwrap().marks(),
+            &BTreeSet::from([
+                mark("Rust", "acme-web"),
+                mark("Rust", "acme-web-macros"),
+                mark("TypeScript", "@acme/web"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_declaration_stands_in_its_file() {
+        let tree = FakeTree::holding(&[("src/lib.rs", "")]);
+        let rust = FakeAnalyzer::named("Rust").declaring(function("src/lib.rs", "run"));
+        let graph = inspected(&tree, &[&rust]);
+
+        let run = graph.element(&id("src/lib.rs#function:run")).unwrap();
+        assert_eq!(run.kind(), ElementKind::Function);
+        assert_eq!(run.name().as_str(), "run");
+        assert!(contains(&graph, "src/lib.rs", "src/lib.rs#function:run"));
+    }
+
+    #[test]
+    fn a_nested_declaration_stands_inside_the_declaration_it_is_written_in() {
+        let tree = FakeTree::holding(&[("src/config.rs", "")]);
+        let rust = FakeAnalyzer::named("Rust")
+            .declaring(written_inside(
+                function("src/config.rs", "Config::new"),
+                DeclarationKind::Type,
+                "Config",
+            ))
+            .declaring(Declaration {
+                kind: DeclarationKind::Type,
+                ..function("src/config.rs", "Config")
+            });
+        let graph = inspected(&tree, &[&rust]);
+
+        assert!(contains(
+            &graph,
+            "src/config.rs#type:Config",
+            "src/config.rs#function:Config::new"
+        ));
+        assert!(!contains(
+            &graph,
+            "src/config.rs",
+            "src/config.rs#function:Config::new"
+        ));
+        assert_eq!(
+            graph
+                .element(&id("src/config.rs#function:Config::new"))
+                .unwrap()
+                .name()
+                .as_str(),
+            "Config::new"
+        );
+    }
+
+    #[test]
+    fn an_import_is_recorded_between_the_places_it_names() {
+        let tree = FakeTree::holding(&[("app/main.go", ""), ("lib/util.go", "")]);
+        let go = FakeAnalyzer::named("Go")
+            .declaring(function("app/main.go", "main"))
+            .depending(import(
+                DependencyStart::Declaration(reference(
+                    "app/main.go",
+                    DeclarationKind::Function,
+                    "main",
+                )),
+                DependencyEnd::Directory(directory("lib")),
+            ));
+        let graph = inspected(&tree, &[&go]);
+
+        assert_eq!(
+            origins(&graph, "app/main.go#function:main", "lib"),
+            BTreeSet::from([origin("Go", DependencyKind::Import)])
+        );
+    }
+
+    #[test]
+    fn a_declared_dependency_runs_from_the_manifest_to_the_marked_directory() {
+        let tree = FakeTree::holding(&[("app/Cargo.toml", ""), ("engine/Cargo.toml", "")]);
+        let rust = FakeAnalyzer::named("Rust")
+            .marking("engine", "acme-engine")
+            .depending(Dependency::Declared {
+                manifest: path("app/Cargo.toml"),
+                package: directory("engine"),
+            });
+        let graph = inspected(&tree, &[&rust]);
+
+        assert_eq!(
+            origins(&graph, "app/Cargo.toml", "engine"),
+            BTreeSet::from([origin("Rust", DependencyKind::Declared)])
+        );
+    }
+
+    #[test]
+    fn a_dependency_witnessed_twice_is_one_relation_with_two_origins() {
+        let tree = FakeTree::holding(&[("web/index.ts", ""), ("lib/util.ts", "")]);
+        let file_on_file = || {
+            import(
+                DependencyStart::File(path("web/index.ts")),
+                DependencyEnd::File(path("lib/util.ts")),
+            )
+        };
+        let typescript = FakeAnalyzer::named("TypeScript").depending(file_on_file());
+        let javascript = FakeAnalyzer::named("JavaScript")
+            .depending(file_on_file())
+            .depending(file_on_file());
+        let graph = inspected(&tree, &[&typescript, &javascript]);
+
+        let depends_on = |relation: &&Relation| relation.kind == RelationKind::DependsOn;
+        assert_eq!(graph.relations().filter(depends_on).count(), 1);
+        assert_eq!(
+            origins(&graph, "web/index.ts", "lib/util.ts"),
+            BTreeSet::from([
+                origin("TypeScript", DependencyKind::Import),
+                origin("JavaScript", DependencyKind::Import),
+            ])
+        );
+    }
+
+    #[test]
+    fn an_import_and_a_declared_dependency_between_one_pair_are_one_relation() {
+        let tree = FakeTree::holding(&[("go.mod", ""), ("lib/go.mod", "")]);
+        let go = FakeAnalyzer::named("Go")
+            .marking("lib", "example.com/lib")
+            .depending(Dependency::Declared {
+                manifest: path("go.mod"),
+                package: directory("lib"),
+            })
+            .depending(import(
+                DependencyStart::File(path("go.mod")),
+                DependencyEnd::Directory(directory("lib")),
+            ));
+        let graph = inspected(&tree, &[&go]);
+
+        assert_eq!(
+            origins(&graph, "go.mod", "lib"),
+            BTreeSet::from([
+                origin("Go", DependencyKind::Import),
+                origin("Go", DependencyKind::Declared),
+            ])
+        );
+    }
+
+    #[test]
+    fn every_result_carries_the_name_of_its_analyzer() {
+        let tree = FakeTree::holding(&[("engine/Cargo.toml", ""), ("engine/lib.rs", "")]);
+        let rust = FakeAnalyzer::named("Rust")
+            .marking("engine", "acme-engine")
+            .declaring(function("engine/lib.rs", "run"))
+            .depending(import(
+                DependencyStart::File(path("engine/lib.rs")),
+                DependencyEnd::File(path("engine/Cargo.toml")),
+            ))
+            .missing_out("engine/lib.rs");
+        let inspection = inspect(&tree, &[&rust]).unwrap();
+        let graph = &inspection.graph;
+
+        let rust = analyzer("Rust");
+        assert!(
+            graph
+                .element(&id("engine"))
+                .unwrap()
+                .marks()
+                .iter()
+                .all(|mark| mark.analyzer == rust)
+        );
+        assert_eq!(
+            graph
+                .element(&id("engine/lib.rs#function:run"))
+                .unwrap()
+                .analyzer(),
+            Some(&rust)
+        );
+        assert!(
+            origins(graph, "engine/lib.rs", "engine/Cargo.toml")
+                .iter()
+                .all(|origin| origin.analyzer == rust)
+        );
+        assert_eq!(inspection.gaps.len(), 1);
+        assert_eq!(inspection.gaps[0].analyzer, rust);
+    }
+
+    #[test]
+    fn what_an_analyzer_could_not_read_comes_out_beside_the_graph_and_still_stands_in_it() {
+        let tree = FakeTree::holding(&[("a/x", "")]);
+        let one = FakeAnalyzer::named("One").missing_out("a/x");
+        let two = FakeAnalyzer::named("Two");
+        let inspection = inspect(&tree, &[&one, &two]).unwrap();
+
+        assert_eq!(
+            inspection.gaps,
+            vec![DeclaredGap {
+                analyzer: analyzer("One"),
+                path: path("a/x"),
+                reason: GapReason::NonUtf8Text,
+            }]
+        );
+        assert_eq!(
+            inspection.gaps[0].to_string(),
+            format!("a/x: {}", GapReason::NonUtf8Text)
+        );
+        assert!(
+            inspection.graph.element(&id("a/x")).is_some(),
+            "a file an analyzer could not read still stands in the picture"
+        );
+    }
+
+    #[test]
+    fn a_mark_on_a_directory_the_tree_does_not_hold_fails_the_inspection() {
+        let rust = FakeAnalyzer::named("Rust").marking("crates/gone", "gone");
+
+        assert_eq!(
+            missing(inspect(&FakeTree::holding(&[("crates/a/x", "")]), &[&rust])),
+            (
+                analyzer("Rust"),
+                Missing::MarkedDirectory(directory("crates/gone"))
+            )
+        );
+    }
+
+    #[test]
+    fn a_mark_on_a_file_fails_the_inspection() {
+        let rust = FakeAnalyzer::named("Rust").marking("Cargo.toml", "acme");
+
+        assert_eq!(
+            missing(inspect(&FakeTree::holding(&[("Cargo.toml", "")]), &[&rust])),
+            (
+                analyzer("Rust"),
+                Missing::MarkedDirectory(directory("Cargo.toml"))
+            )
+        );
+    }
+
+    #[test]
+    fn a_declaration_in_a_file_the_tree_does_not_hold_fails_the_inspection() {
+        let rust = FakeAnalyzer::named("Rust").declaring(function("src/gone.rs", "run"));
+
+        assert_eq!(
+            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            (
+                analyzer("Rust"),
+                Missing::DeclaringFile(path("src/gone.rs"))
+            )
+        );
+    }
+
+    #[test]
+    fn a_declaration_inside_a_declaration_nobody_read_fails_the_inspection() {
+        let rust = FakeAnalyzer::named("Rust").declaring(written_inside(
+            function("src/lib.rs", "Config::new"),
+            DeclarationKind::Type,
+            "Config",
+        ));
+
+        assert_eq!(
+            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            (
+                analyzer("Rust"),
+                Missing::EnclosingDeclaration(reference(
+                    "src/lib.rs",
+                    DeclarationKind::Type,
+                    "Config"
+                ))
+            )
+        );
+    }
+
+    #[test]
+    fn a_declaration_written_inside_itself_fails_the_inspection() {
+        let rust = FakeAnalyzer::named("Rust")
+            .declaring(written_inside(
+                function("src/lib.rs", "a"),
+                DeclarationKind::Function,
+                "b",
+            ))
+            .declaring(written_inside(
+                function("src/lib.rs", "b"),
+                DeclarationKind::Function,
+                "a",
+            ));
+
+        assert!(matches!(
+            inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust]),
+            Err(InspectionError::InsideItself { analyzer, .. }) if analyzer.as_str() == "Rust"
+        ));
+    }
+
+    #[test]
+    fn a_dependency_from_something_the_tree_does_not_hold_fails_the_inspection() {
+        let start = DependencyStart::Declaration(reference(
+            "src/lib.rs",
+            DeclarationKind::Function,
+            "unread",
+        ));
+        let rust = FakeAnalyzer::named("Rust").depending(import(
+            start.clone(),
+            DependencyEnd::File(path("src/lib.rs")),
+        ));
+
+        assert_eq!(
+            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            (analyzer("Rust"), Missing::DependencyStart(start))
+        );
+    }
+
+    #[test]
+    fn a_dependency_on_something_the_tree_does_not_hold_fails_the_inspection() {
+        let rust = FakeAnalyzer::named("Rust").depending(Dependency::Declared {
+            manifest: path("Cargo.toml"),
+            package: directory("crates/gone"),
         });
-        let two = FakeAnalyzer(SourceStructure {
-            interpretations: vec![package("package:a", "a", directory("b"))],
-            ..SourceStructure::default()
-        });
+
+        assert_eq!(
+            missing(inspect(&FakeTree::holding(&[("Cargo.toml", "")]), &[&rust])),
+            (
+                analyzer("Rust"),
+                Missing::DependencyEnd(DependencyEnd::Directory(directory("crates/gone")))
+            )
+        );
+    }
+
+    #[test]
+    fn a_dependency_on_a_directory_named_as_a_file_fails_the_inspection() {
+        let rust = FakeAnalyzer::named("Rust").depending(import(
+            DependencyStart::File(path("src/lib.rs")),
+            DependencyEnd::File(path("src")),
+        ));
+
+        assert_eq!(
+            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            (
+                analyzer("Rust"),
+                Missing::DependencyEnd(DependencyEnd::File(path("src")))
+            )
+        );
+    }
+
+    #[test]
+    fn two_declarations_of_one_file_kind_and_name_fail_the_inspection() {
+        let tree = FakeTree::holding(&[("src/lib.rs", "")]);
+        let one = FakeAnalyzer::named("One").declaring(function("src/lib.rs", "run"));
+        let two = FakeAnalyzer::named("Two").declaring(function("src/lib.rs", "run"));
+
         assert!(matches!(
             inspect(&tree, &[&one, &two]),
             Err(InspectionError::Inconsistent { .. })
@@ -229,79 +983,15 @@ mod tests {
     }
 
     #[test]
-    fn a_relation_to_an_undeclared_element_fails_the_inspection() {
-        let tree = FakeTree::holding(&[("a/x", "")]);
-        let analyzer = FakeAnalyzer(SourceStructure {
-            interpretations: vec![package("package:a", "a", directory("a"))],
-            relations: vec![Relation {
-                from: ElementId::new("package:a").unwrap(),
-                to: ElementId::new("package:missing").unwrap(),
-                kind: RelationKind::DependsOn,
-            }],
-            gaps: Vec::new(),
-        });
-        assert!(matches!(
-            inspect(&tree, &[&analyzer]),
-            Err(InspectionError::Inconsistent { .. })
-        ));
-    }
-
-    #[test]
-    fn an_element_read_out_of_nothing_the_sources_hold_fails_the_inspection() {
-        let analyzer = FakeAnalyzer(SourceStructure {
-            interpretations: vec![package("package:a", "a", directory("crates/a"))],
-            ..SourceStructure::default()
-        });
-        assert!(matches!(
-            inspect(&FakeTree::default(), &[&analyzer]),
-            Err(InspectionError::Extent { .. })
-        ));
-    }
-
-    #[test]
-    fn what_no_analyzer_could_read_comes_out_beside_the_graph() {
-        let tree = FakeTree::holding(&[("a/x", "")]);
-        let gap = AnalysisGap {
-            path: SourcePath::new("a/x").unwrap(),
-            reason: GapReason::NonUtf8Text,
+    fn a_failure_on_a_missing_place_says_which_analyzer_named_what() {
+        let error = InspectionError::Missing {
+            analyzer: analyzer("Rust"),
+            missing: Missing::MarkedDirectory(directory("crates/gone")),
         };
-        let one = FakeAnalyzer(SourceStructure {
-            gaps: vec![gap.clone()],
-            ..SourceStructure::default()
-        });
-        let two = FakeAnalyzer(SourceStructure::default());
-        let inspection = inspect(&tree, &[&one, &two]).unwrap();
 
-        assert_eq!(inspection.gaps, vec![gap]);
-        assert!(
-            inspection
-                .graph
-                .element(&ElementId::new("a/x").unwrap())
-                .is_some(),
-            "a file no analyzer could read still stands in the picture"
-        );
-    }
-
-    #[test]
-    fn an_empty_project_is_just_its_root() {
-        let graph = inspect(&FakeTree::default(), &[]).unwrap().graph;
-        assert_eq!(graph.elements().count(), 1);
         assert_eq!(
-            graph.elements().next().unwrap().primary_kind(),
-            ElementKind::Project
+            error.to_string(),
+            "the Rust analyzer marks the directory crates/gone, which the sources do not hold"
         );
-    }
-
-    #[test]
-    fn a_file_no_language_reads_stands_in_the_graph_as_itself() {
-        let graph = inspect(&FakeTree::holding(&[("README.md", "hello")]), &[])
-            .unwrap()
-            .graph;
-
-        let readme = graph
-            .element(&ElementId::new("README.md").unwrap())
-            .expect("the file stands in the graph");
-        assert_eq!(readme.primary_kind(), ElementKind::File);
-        assert!(readme.fingerprint.is_some());
     }
 }

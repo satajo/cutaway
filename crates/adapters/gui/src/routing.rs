@@ -14,6 +14,22 @@
 //! between its ends, so a line that enters a box is a line that means that
 //! box.
 //!
+//! An edge between a frame and a box it holds - a manifest depending on the
+//! package of a directory it sits in, a file importing the package around
+//! it - stays inside the frame and ends at the frame's nearest wall. It
+//! leaves the side of the inner box that faces that wall and meets the wall
+//! square from inside: the border itself for the left, right and bottom
+//! walls, and for the top wall the lower edge of the header strip, so the
+//! arrowhead stops under the frame's name instead of running across it.
+//! The nearest wall is the shortest way out, so the run crosses the least
+//! of the frame's contents; on a tie the left wall wins, then the right, the
+//! top and the bottom. The run never detours: on its way it crosses the
+//! borders of the frames between the box and the wall, and its bends stay
+//! in the strip between the box's facing side and the wall, so it never
+//! enters the box it starts from. The wall shares its anchors with every
+//! edge that reaches the same side of the frame from outside, so an arrow
+//! from inside and an arrow from outside never meet in one point.
+//!
 //! The routing also answers how far an edge reaches: an edge between two
 //! leaves of one top-level boundary is that boundary's internal wiring,
 //! while an edge between two top-level boundaries is the architecture the
@@ -34,7 +50,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cutaway_architecture::{ArchitectureGraph, ElementId, Relation, RelationKind};
 use eframe::egui::{Pos2, Rect, Vec2, pos2};
 
-use crate::layout::Layout;
+use crate::layout::{HEADER, Layout};
 
 /// How much of the picture one edge crosses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,7 +128,8 @@ const PROBES: u16 = 16;
 
 /// The route of every edge, in the order the edges arrive. An edge whose
 /// endpoints the layout does not place has no route, and neither has one
-/// whose ends attach to the same box.
+/// whose ends attach to the same box, nor one between a frame and a box it
+/// holds that reaches past every wall of the frame.
 ///
 /// `stands_for` names, for every element the picture does not paint, the box
 /// that stands for it: an edge into such an element lands on that box
@@ -159,6 +176,27 @@ struct Sides {
     to_key: f32,
 }
 
+impl End {
+    fn other(self) -> Self {
+        match self {
+            Self::From => Self::To,
+            Self::To => Self::From,
+        }
+    }
+}
+
+/// Which face of a side an anchor sits on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Face {
+    /// The outline of the box: where an edge from outside meets it, and
+    /// where every edge leaves it.
+    Outline,
+    /// The inside of a frame's wall, where an edge from the frame's own
+    /// contents arrives. The top wall's inside is the lower edge of the
+    /// header strip; every other wall's inside is its border.
+    Inside,
+}
+
 /// How one edge reaches its dependency once the boxes are known.
 enum Plan<'a> {
     /// Boxes clear of each other: the anchors come from the shared sides,
@@ -170,10 +208,67 @@ enum Plan<'a> {
         tail: &'a ElementId,
         head: &'a ElementId,
     },
-    /// Overlapping boxes, e.g. an edge into a surrounding container: a
-    /// straight border-to-border line, which no side can spread and nothing
-    /// can be in the way of, the two boxes already sharing their ground.
+    /// One box holds the other: the run stays inside the frame, between the
+    /// inner box and the frame's wall nearest to it.
+    Enclosed {
+        inner: &'a ElementId,
+        frame: &'a ElementId,
+        /// The frame's wall the run meets, which is also the side of the
+        /// inner box the run leaves or enters.
+        wall: Side,
+        /// Which end of the edge the frame is.
+        frame_end: End,
+        /// Where the frame's center sits along the inner box's side.
+        inner_key: f32,
+        /// Where the inner box's center sits along the frame's wall.
+        frame_key: f32,
+    },
+    /// Overlapping boxes neither of which holds the other: a straight
+    /// border-to-border line, which no side can spread and nothing can be
+    /// in the way of, the two boxes already sharing their ground.
     Straight([Pos2; 4]),
+}
+
+impl<'a> Plan<'a> {
+    /// The two anchors the plan claims, one per end, each on one side of
+    /// one box. A straight run claims none.
+    fn claims(&self, edge: usize) -> Option<[(&'a ElementId, Side, Slot); 2]> {
+        match *self {
+            Plan::Sided { sides, tail, head } => Some([
+                (
+                    tail,
+                    sides.from,
+                    Slot::outline(sides.from_key, edge, End::From),
+                ),
+                (head, sides.to, Slot::outline(sides.to_key, edge, End::To)),
+            ]),
+            Plan::Enclosed {
+                inner,
+                frame,
+                wall,
+                frame_end,
+                inner_key,
+                frame_key,
+            } => Some([
+                (
+                    inner,
+                    wall,
+                    Slot::outline(inner_key, edge, frame_end.other()),
+                ),
+                (
+                    frame,
+                    wall,
+                    Slot {
+                        key: frame_key,
+                        edge,
+                        end: frame_end,
+                        face: Face::Inside,
+                    },
+                ),
+            ]),
+            Plan::Straight(_) => None,
+        }
+    }
 }
 
 /// One edge's claim on one side of one box.
@@ -181,6 +276,18 @@ struct Slot {
     key: f32,
     edge: usize,
     end: End,
+    face: Face,
+}
+
+impl Slot {
+    fn outline(key: f32, edge: usize, end: End) -> Self {
+        Self {
+            key,
+            edge,
+            end,
+            face: Face::Outline,
+        }
+    }
 }
 
 /// Where one end of one edge meets its box, and how many ends meet that
@@ -199,37 +306,16 @@ fn paths<'a>(
     roots: &Roots<'_>,
     obstacles: &Obstacles<'_>,
 ) -> Vec<Option<Route>> {
-    let mut plans: Vec<Option<Plan<'a>>> = Vec::with_capacity(edges.len());
+    let plans: Vec<Option<Plan<'a>>> = edges
+        .iter()
+        .map(|edge| plan(layout, stands_for, roots, edge))
+        .collect();
     let mut claims: BTreeMap<(&'a ElementId, Side), Vec<Slot>> = BTreeMap::new();
-    for (index, edge) in edges.iter().enumerate() {
-        let (Some((tail, from)), Some((head, to))) = (
-            attachment(layout, stands_for, &edge.from),
-            attachment(layout, stands_for, &edge.to),
-        ) else {
-            plans.push(None);
-            continue;
-        };
-        // One box carrying both ends already stands for the whole
-        // dependency, and a line from a box to itself says nothing.
-        if tail == head {
-            plans.push(None);
-            continue;
+    for (index, plan) in plans.iter().enumerate() {
+        let claimed = plan.as_ref().and_then(|plan| plan.claims(index));
+        for (id, side, slot) in claimed.into_iter().flatten() {
+            claims.entry((id, side)).or_default().push(slot);
         }
-        let Some(sides) = facing_sides(from, to) else {
-            plans.push(Some(Plan::Straight(straight(from, to))));
-            continue;
-        };
-        claims.entry((tail, sides.from)).or_default().push(Slot {
-            key: sides.from_key,
-            edge: index,
-            end: End::From,
-        });
-        claims.entry((head, sides.to)).or_default().push(Slot {
-            key: sides.to_key,
-            edge: index,
-            end: End::To,
-        });
-        plans.push(Some(Plan::Sided { sides, tail, head }));
     }
 
     let anchors = spread(layout, claims);
@@ -267,9 +353,105 @@ fn paths<'a>(
                         crowd: start.crowd.max(end.crowd),
                     })
                 }
+                Plan::Enclosed {
+                    wall, frame_end, ..
+                } => {
+                    let start = *anchors.get(&(index, End::From))?;
+                    let end = *anchors.get(&(index, End::To))?;
+                    let heading = match frame_end {
+                        End::To => travel(wall),
+                        End::From => -travel(wall),
+                    };
+                    Some(Route {
+                        path: Path::single(across_strip(start.at, end.at, heading)),
+                        scope,
+                        crowd: start.crowd.max(end.crowd),
+                    })
+                }
             }
         })
         .collect()
+}
+
+/// How one edge runs, decided from its two boxes alone; None while it has
+/// no line to draw.
+fn plan<'a>(
+    layout: &Layout,
+    stands_for: &'a BTreeMap<ElementId, ElementId>,
+    roots: &Roots<'_>,
+    edge: &'a Relation,
+) -> Option<Plan<'a>> {
+    let (tail, from) = attachment(layout, stands_for, &edge.from)?;
+    let (head, to) = attachment(layout, stands_for, &edge.to)?;
+    // One box carrying both ends already stands for the whole dependency,
+    // and a line from a box to itself says nothing.
+    if tail == head {
+        return None;
+    }
+    if roots.encloses(head, tail) {
+        return enclosed(tail, from, head, to, End::To);
+    }
+    if roots.encloses(tail, head) {
+        return enclosed(head, to, tail, from, End::From);
+    }
+    Some(match facing_sides(from, to) {
+        Some(sides) => Plan::Sided { sides, tail, head },
+        None => Plan::Straight(straight(from, to)),
+    })
+}
+
+/// The plan of an edge between a frame and a box it holds, by the wall of
+/// the frame nearest that box.
+fn enclosed<'a>(
+    inner: &'a ElementId,
+    inner_box: Rect,
+    frame: &'a ElementId,
+    frame_box: Rect,
+    frame_end: End,
+) -> Option<Plan<'a>> {
+    let wall = nearest_wall(inner_box, frame_box)?;
+    Some(Plan::Enclosed {
+        inner,
+        frame,
+        wall,
+        frame_end,
+        inner_key: position_along(wall, frame_box.center()),
+        frame_key: position_along(wall, inner_box.center()),
+    })
+}
+
+/// The wall of a frame nearest a box it holds, measured from the box's
+/// facing side to the inside of the wall; on a tie the first of left,
+/// right, top and bottom. None while the box reaches past every wall.
+fn nearest_wall(inner: Rect, frame: Rect) -> Option<Side> {
+    [
+        (Side::Left, inner.min.x - frame.min.x),
+        (Side::Right, frame.max.x - inner.max.x),
+        (Side::Top, inner.min.y - (frame.min.y + HEADER)),
+        (Side::Bottom, frame.max.y - inner.max.y),
+    ]
+    .into_iter()
+    .filter(|(_, clearance)| *clearance >= 0.0)
+    .min_by(|a, b| a.1.total_cmp(&b.1))
+    .map(|(wall, _)| wall)
+}
+
+/// Where a point sits along a side: its height for a left or right side,
+/// its horizontal place for a top or bottom one.
+fn position_along(side: Side, point: Pos2) -> f32 {
+    match side {
+        Side::Left | Side::Right => point.y,
+        Side::Top | Side::Bottom => point.x,
+    }
+}
+
+/// The cubic between a box and the wall of the frame that holds it. It
+/// leaves and enters along `heading`, square to both, and both of its bends
+/// lie halfway across the strip between the two anchors, so the curve stays
+/// inside that strip and never enters the box on either side of it.
+fn across_strip(start: Pos2, end: Pos2, heading: Vec2) -> [Pos2; 4] {
+    let half = (end - start).dot(heading) / 2.0;
+    [start, start + heading * half, end - heading * half, end]
 }
 
 /// The box one end of an edge attaches to, and where that box sits: the
@@ -311,7 +493,7 @@ fn spread(
             anchors.insert(
                 (slot.edge, slot.end),
                 Anchor {
-                    at: attach(*rect, side, low + (high - low) * share),
+                    at: attach(*rect, side, low + (high - low) * share, slot.face),
                     crowd: slots.len(),
                 },
             );
@@ -359,12 +541,13 @@ fn usable(rect: Rect, side: Side) -> (f32, f32) {
     (low + CORNER_MARGIN, high - CORNER_MARGIN)
 }
 
-fn attach(rect: Rect, side: Side, along: f32) -> Pos2 {
-    match side {
-        Side::Left => pos2(rect.min.x, along),
-        Side::Right => pos2(rect.max.x, along),
-        Side::Top => pos2(along, rect.min.y),
-        Side::Bottom => pos2(along, rect.max.y),
+fn attach(rect: Rect, side: Side, along: f32, face: Face) -> Pos2 {
+    match (side, face) {
+        (Side::Left, _) => pos2(rect.min.x, along),
+        (Side::Right, _) => pos2(rect.max.x, along),
+        (Side::Top, Face::Outline) => pos2(along, rect.min.y),
+        (Side::Top, Face::Inside) => pos2(along, rect.min.y + HEADER),
+        (Side::Bottom, _) => pos2(along, rect.max.y),
     }
 }
 
@@ -646,7 +829,8 @@ fn at(c: [Pos2; 4], t: f32) -> Pos2 {
         .to_pos2()
 }
 
-/// The top-level boundary every element belongs to.
+/// The frame around every element: which boundary holds which, and the
+/// top-level boundary each belongs to.
 struct Roots<'a> {
     frame_of: BTreeMap<&'a ElementId, &'a ElementId>,
 }
@@ -677,6 +861,23 @@ impl<'a> Roots<'a> {
             current = frame;
         }
         current
+    }
+
+    /// Whether `outer` holds `inner`, directly or at any depth. The seen
+    /// set bounds the climb as it bounds [`Roots::root_of`].
+    fn encloses(&self, outer: &ElementId, inner: &ElementId) -> bool {
+        let mut current = inner;
+        let mut seen = BTreeSet::new();
+        while let Some(frame) = self.frame_of.get(current) {
+            if *frame == outer {
+                return true;
+            }
+            if !seen.insert(*frame) {
+                return false;
+            }
+            current = frame;
+        }
+        false
     }
 }
 
@@ -750,8 +951,6 @@ impl Path {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{Element, ElementName, SemanticKind};
-
     use super::*;
 
     fn id(text: &str) -> ElementId {
@@ -854,12 +1053,7 @@ mod tests {
     fn an_edge_ending_at_a_frame_with_painted_children_lands_on_its_border() {
         let mut view = ArchitectureGraph::new();
         for element in ["neighbor", "frame", "inside", "beside"] {
-            view.add_element(Element::semantic(
-                id(element),
-                SemanticKind::Module,
-                ElementName::new(element).unwrap(),
-            ))
-            .unwrap();
+            view.add_element(crate::fixture::element(element)).unwrap();
         }
         for inner in ["inside", "beside"] {
             view.add_relation(Relation {
@@ -1115,20 +1309,10 @@ mod tests {
     /// to.
     fn two_frames() -> (ArchitectureGraph, Layout) {
         let mut view = ArchitectureGraph::new();
-        for (element, kind) in [
-            ("package:a", SemanticKind::Package),
-            ("package:b", SemanticKind::Package),
-            ("a/one", SemanticKind::Module),
-            ("b/one", SemanticKind::Module),
-        ] {
-            view.add_element(Element::semantic(
-                id(element),
-                kind,
-                ElementName::new(element).unwrap(),
-            ))
-            .unwrap();
+        for element in ["a", "b", "a/one", "b/one"] {
+            view.add_element(crate::fixture::element(element)).unwrap();
         }
-        for (frame, inner) in [("package:a", "a/one"), ("package:b", "b/one")] {
+        for (frame, inner) in [("a", "a/one"), ("b", "b/one")] {
             view.add_relation(Relation {
                 from: id(frame),
                 to: id(inner),
@@ -1137,16 +1321,13 @@ mod tests {
             .unwrap();
         }
         let layout = boxes(&[
-            (
-                "package:a",
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 200.0)),
-            ),
+            ("a", Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 200.0))),
             (
                 "a/one",
                 Rect::from_min_max(pos2(20.0, 40.0), pos2(120.0, 80.0)),
             ),
             (
-                "package:b",
+                "b",
                 Rect::from_min_max(pos2(400.0, 0.0), pos2(600.0, 200.0)),
             ),
             (
@@ -1178,27 +1359,19 @@ mod tests {
         // internal edge asks nothing about the boxes around it keeps this
         // run straight.
         let mut view = ArchitectureGraph::new();
-        for element in ["package:a", "a/one", "a/two", "package:z"] {
-            view.add_element(Element::semantic(
-                id(element),
-                SemanticKind::Module,
-                ElementName::new(element).unwrap(),
-            ))
-            .unwrap();
+        for element in ["a", "a/one", "a/two", "z"] {
+            view.add_element(crate::fixture::element(element)).unwrap();
         }
         for inner in ["a/one", "a/two"] {
             view.add_relation(Relation {
-                from: id("package:a"),
+                from: id("a"),
                 to: id(inner),
                 kind: RelationKind::Contains,
             })
             .unwrap();
         }
         let layout = boxes(&[
-            (
-                "package:a",
-                Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 100.0)),
-            ),
+            ("a", Rect::from_min_max(pos2(0.0, 0.0), pos2(500.0, 100.0))),
             (
                 "a/one",
                 Rect::from_min_max(pos2(0.0, 0.0), pos2(100.0, 100.0)),
@@ -1208,7 +1381,7 @@ mod tests {
                 Rect::from_min_max(pos2(400.0, 0.0), pos2(500.0, 100.0)),
             ),
             (
-                "package:z",
+                "z",
                 Rect::from_min_max(pos2(200.0, 20.0), pos2(300.0, 80.0)),
             ),
         ]);
@@ -1251,25 +1424,10 @@ mod tests {
     #[test]
     fn an_edge_between_boundaries_reaches_further_than_one_inside_a_boundary() {
         let mut view = ArchitectureGraph::new();
-        for (element, kind) in [
-            ("package:a", SemanticKind::Package),
-            ("package:b", SemanticKind::Package),
-            ("a/one", SemanticKind::Module),
-            ("a/two", SemanticKind::Module),
-            ("b/one", SemanticKind::Module),
-        ] {
-            view.add_element(Element::semantic(
-                id(element),
-                kind,
-                ElementName::new(element).unwrap(),
-            ))
-            .unwrap();
+        for element in ["a", "b", "a/one", "a/two", "b/one"] {
+            view.add_element(crate::fixture::element(element)).unwrap();
         }
-        for (frame, inner) in [
-            ("package:a", "a/one"),
-            ("package:a", "a/two"),
-            ("package:b", "b/one"),
-        ] {
+        for (frame, inner) in [("a", "a/one"), ("a", "a/two"), ("b", "b/one")] {
             view.add_relation(Relation {
                 from: id(frame),
                 to: id(inner),
@@ -1283,6 +1441,252 @@ mod tests {
         assert_eq!(
             scopes(&Roots::of(&view), &borrowed),
             vec![Scope::Intra, Scope::Cross]
+        );
+    }
+
+    /// A frame laid out as the layout places one: 400 wide and 300 tall, its
+    /// header strip on top, its contents at least a padding of fourteen
+    /// below the strip and inside every wall.
+    ///
+    ///   +- a -----------------------------------------+
+    ///   |    [a/one]       [a/two]                    |
+    ///   |                    +- a/m ---------------+  |
+    ///   | [a/side]           |    [a/m/deep]       |  |
+    ///   |                    +---------------------+  |
+    ///   +---------------------------------------------+
+    ///
+    /// `a/one` and `a/two` stand nearest the header, `a/side` nearest the
+    /// left wall, `a/m` nearest the right wall, and `a/m/deep` - two frames
+    /// deep - nearest the right wall of `a`. `above` stands outside `a`,
+    /// straight over `a/one`.
+    fn holder() -> (ArchitectureGraph, Layout) {
+        let mut view = ArchitectureGraph::new();
+        for element in ["a", "a/one", "a/two", "a/side", "a/m", "a/m/deep", "above"] {
+            view.add_element(crate::fixture::element(element)).unwrap();
+        }
+        for (frame, inner) in [
+            ("a", "a/one"),
+            ("a", "a/two"),
+            ("a", "a/side"),
+            ("a", "a/m"),
+            ("a/m", "a/m/deep"),
+        ] {
+            view.add_relation(Relation {
+                from: id(frame),
+                to: id(inner),
+                kind: RelationKind::Contains,
+            })
+            .unwrap();
+        }
+        let layout = boxes(&[
+            ("a", Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 300.0))),
+            (
+                "a/one",
+                Rect::from_min_max(pos2(40.0, 40.0), pos2(140.0, 70.0)),
+            ),
+            (
+                "a/two",
+                Rect::from_min_max(pos2(180.0, 40.0), pos2(280.0, 70.0)),
+            ),
+            (
+                "a/side",
+                Rect::from_min_max(pos2(14.0, 150.0), pos2(114.0, 180.0)),
+            ),
+            (
+                "a/m",
+                Rect::from_min_max(pos2(200.0, 120.0), pos2(386.0, 286.0)),
+            ),
+            (
+                "a/m/deep",
+                Rect::from_min_max(pos2(214.0, 160.0), pos2(314.0, 190.0)),
+            ),
+            (
+                "above",
+                Rect::from_min_max(pos2(40.0, -200.0), pos2(140.0, -150.0)),
+            ),
+        ]);
+        (view, layout)
+    }
+
+    fn held(view: &ArchitectureGraph, layout: &Layout, edges: &[Relation]) -> Vec<Path> {
+        routed(view, layout, edges)
+            .into_iter()
+            .map(|route| route.expect("a frame and the box it holds are placed").path)
+            .collect()
+    }
+
+    /// Whether a point lies strictly inside a box, its outline excluded.
+    fn within(rect: Rect, point: Pos2) -> bool {
+        rect.shrink(0.5).contains(point)
+    }
+
+    #[test]
+    fn an_arrow_to_the_frame_around_its_box_ends_under_the_frames_name() {
+        let (view, layout) = holder();
+        let inner = layout.rects[&id("a/one")];
+
+        let run = &held(&view, &layout, &[depends("a/one", "a")])[0];
+        let arrival = run.end();
+        assert!(
+            (arrival.y - HEADER).abs() < 0.1,
+            "the arrowhead meets the lower edge of the frame's header strip: {arrival:?}"
+        );
+        assert!(
+            (0.0..=400.0).contains(&arrival.x),
+            "the arrival lies along the frame's header: {arrival:?}"
+        );
+        assert!(
+            !inner.contains(arrival),
+            "the arrowhead stays clear of the box it leaves: {arrival:?}"
+        );
+        assert!(
+            (run.start().y - inner.min.y).abs() < 0.1,
+            "the run leaves the top of the box, the side that faces the header: {:?}",
+            run.start()
+        );
+    }
+
+    #[test]
+    fn an_arrow_to_the_frame_around_its_box_meets_the_nearest_wall_from_inside() {
+        let (view, layout) = holder();
+
+        let run = &held(&view, &layout, &[depends("a/side", "a")])[0];
+        let arrival = run.end();
+        assert!(
+            arrival.x.abs() < 0.1,
+            "a box beside the left wall points at that wall: {arrival:?}"
+        );
+        assert!(
+            (0.0..=300.0).contains(&arrival.y),
+            "the arrival lies along the wall: {arrival:?}"
+        );
+        assert!(
+            run.points(24)
+                .iter()
+                .all(|point| point.x >= -0.1 && point.x <= 14.1),
+            "the run stays between the box and the wall it meets"
+        );
+    }
+
+    #[test]
+    fn an_arrow_to_the_frame_around_its_box_never_runs_through_that_box() {
+        let (view, layout) = holder();
+        for inner in ["a/one", "a/two", "a/side", "a/m", "a/m/deep"] {
+            let run = &held(&view, &layout, &[depends(inner, "a")])[0];
+            for point in run.points(24) {
+                assert!(
+                    !within(layout.rects[&id(inner)], point),
+                    "the run from {inner} stays out of its own box: {point:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn arrows_from_inside_and_outside_one_side_of_a_frame_end_apart() {
+        let (view, layout) = holder();
+
+        let runs = held(
+            &view,
+            &layout,
+            &[
+                depends("a/one", "a"),
+                depends("a/two", "a"),
+                depends("above", "a"),
+            ],
+        );
+        let arrivals: Vec<Pos2> = runs.iter().map(Path::end).collect();
+        for (index, arrival) in arrivals.iter().enumerate() {
+            for other in &arrivals[index + 1..] {
+                assert!(
+                    (arrival.x - other.x).abs() > 10.0,
+                    "no two arrowheads share a place along the top: {arrivals:?}"
+                );
+            }
+        }
+        assert!(
+            arrivals[0].x < arrivals[1].x,
+            "the arrows from inside keep the order of the boxes they leave: {arrivals:?}"
+        );
+        assert!(
+            (arrivals[2].y - 0.0).abs() < 0.1,
+            "the arrow from outside still meets the frame's outline: {arrivals:?}"
+        );
+    }
+
+    #[test]
+    fn an_arrow_from_two_frames_deep_crosses_the_inner_frame_to_the_outer_one() {
+        let (view, layout) = holder();
+        let middle = layout.rects[&id("a/m")];
+
+        let run = &held(&view, &layout, &[depends("a/m/deep", "a")])[0];
+        let arrival = run.end();
+        assert!(
+            (arrival.x - 400.0).abs() < 0.1,
+            "the arrowhead meets the outer frame's right wall: {arrival:?}"
+        );
+        assert!(
+            (0.0..=300.0).contains(&arrival.y),
+            "the arrival lies along that wall: {arrival:?}"
+        );
+        assert!(
+            run.points(24).iter().any(|point| !middle.contains(*point)),
+            "the run leaves the frame between the box and the wall"
+        );
+    }
+
+    #[test]
+    fn an_arrow_from_a_frame_to_a_box_it_holds_runs_from_the_wall_to_the_box() {
+        let (view, layout) = holder();
+        let inner = layout.rects[&id("a/one")];
+
+        let run = &held(&view, &layout, &[depends("a", "a/one")])[0];
+        assert!(
+            (run.start().y - HEADER).abs() < 0.1,
+            "the run leaves from under the frame's name: {:?}",
+            run.start()
+        );
+        assert!(
+            (run.end().y - inner.min.y).abs() < 0.1,
+            "the arrowhead meets the box's top: {:?}",
+            run.end()
+        );
+        for point in run.points(24) {
+            assert!(!within(inner, point), "the run stays out of the box");
+        }
+    }
+
+    #[test]
+    fn an_arrow_from_inside_a_summarized_block_to_the_frame_around_it_leaves_the_block() {
+        let (view, layout) = holder();
+        let block = layout.rects[&id("a/m")];
+        let hidden = BTreeMap::from([(id("a/m/deep"), id("a/m"))]);
+        let edges = [depends("a/m/deep", "a")];
+
+        let route = routes(&view, &layout, &hidden, edges.iter())[0]
+            .clone()
+            .expect("the block and the frame around it are placed");
+        assert!(
+            (route.path.start().x - block.max.x).abs() < 0.1,
+            "the run leaves the block's side that faces the nearest wall: {:?}",
+            route.path.start()
+        );
+        assert!(
+            (route.path.end().x - 400.0).abs() < 0.1,
+            "and ends on that wall: {:?}",
+            route.path.end()
+        );
+    }
+
+    #[test]
+    fn an_arrow_from_inside_a_summarized_frame_to_that_frame_is_not_drawn() {
+        let (view, layout) = holder();
+        let hidden = BTreeMap::from([(id("a/one"), id("a"))]);
+        let edges = [depends("a/one", "a")];
+
+        assert!(
+            routes(&view, &layout, &hidden, edges.iter())[0].is_none(),
+            "the block already stands for both ends"
         );
     }
 }

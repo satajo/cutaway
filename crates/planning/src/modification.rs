@@ -112,7 +112,9 @@ impl Plan {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{ArchitectureGraph, Element, Relation, RelationKind, SemanticKind};
+    use std::collections::BTreeSet;
+
+    use cutaway_architecture::{ArchitectureGraph, Element, Relation, RelationKind};
 
     use super::*;
 
@@ -124,22 +126,19 @@ mod tests {
         ElementName::new(text).unwrap()
     }
 
-    /// package:a depends on package:b, and nothing else.
+    /// a/lib.rs depends on the directory b, and nothing else.
     fn base() -> ArchitectureGraph {
         let mut graph = ArchitectureGraph::new();
-        for element in ["package:a", "package:b"] {
-            graph
-                .add_element(Element::semantic(
-                    id(element),
-                    SemanticKind::Package,
-                    name(element),
-                ))
-                .unwrap();
-        }
+        graph
+            .add_element(Element::file(id("a/lib.rs"), name("lib.rs"), None))
+            .unwrap();
+        graph
+            .add_element(Element::directory(id("b"), name("b"), BTreeSet::new()))
+            .unwrap();
         graph
             .add_relation(Relation {
-                from: id("package:a"),
-                to: id("package:b"),
+                from: id("a/lib.rs"),
+                to: id("b"),
                 kind: RelationKind::DependsOn,
             })
             .unwrap();
@@ -171,13 +170,13 @@ mod tests {
     fn planning_a_second_modification_of_one_element_replaces_the_first() {
         let mut plan = Plan::new();
         plan.plan_modification(modification(
-            "package:a",
+            "a/lib.rs",
             ModificationKind::Rename { to: name("engine") },
         ));
-        plan.plan_modification(modification("package:a", ModificationKind::Rework));
+        plan.plan_modification(modification("a/lib.rs", ModificationKind::Rework));
 
         assert_eq!(
-            plan.modification_of(&id("package:a")).map(|it| &it.kind),
+            plan.modification_of(&id("a/lib.rs")).map(|it| &it.kind),
             Some(&ModificationKind::Rework)
         );
         assert_eq!(plan.modifications().count(), 1);
@@ -186,10 +185,10 @@ mod tests {
     #[test]
     fn discarding_a_modification_leaves_the_element_unmarked() {
         let mut plan = Plan::new();
-        plan.plan_modification(modification("package:a", ModificationKind::Rework));
-        plan.discard_modification(&id("package:a"));
+        plan.plan_modification(modification("a/lib.rs", ModificationKind::Rework));
+        plan.discard_modification(&id("a/lib.rs"));
 
-        assert_eq!(plan.modification_of(&id("package:a")), None);
+        assert_eq!(plan.modification_of(&id("a/lib.rs")), None);
         assert!(plan.is_empty());
     }
 
@@ -198,7 +197,7 @@ mod tests {
         let base = base();
         let mut plan = Plan::new();
         plan.plan_modification(modification(
-            "package:a",
+            "a/lib.rs",
             ModificationKind::Split {
                 into: SplitParts::new(vec![name("engine"), name("transport")]).unwrap(),
             },
@@ -213,17 +212,13 @@ mod tests {
         let base = base();
         let mut plan = Plan::new();
         plan.plan_modification(modification(
-            "package:a",
-            ModificationKind::Merge {
-                with: id("package:b"),
-            },
+            "a/lib.rs",
+            ModificationKind::Merge { with: id("b") },
         ));
 
         assert_eq!(
-            plan.modification_of(&id("package:a")).map(|it| &it.kind),
-            Some(&ModificationKind::Merge {
-                with: id("package:b")
-            })
+            plan.modification_of(&id("a/lib.rs")).map(|it| &it.kind),
+            Some(&ModificationKind::Merge { with: id("b") })
         );
         assert_eq!(
             plan.viewed_architecture(&base),

@@ -20,6 +20,8 @@ pub mod ports;
 
 pub use annotation::{Annotation, InvalidNote, Note, Subject};
 pub use change_set::{ChangeSet, ChangeSetError, ProposedChange};
-pub use element::{ProvisionalIdError, addition_of_element, provisional_id};
+pub use element::{
+    AdditionError, InvalidPlannedName, PlannedElement, PlannedKind, addition_of_element,
+};
 pub use modification::{InvalidSplit, Modification, ModificationKind, SplitParts};
 pub use plan::{GroupStanding, Plan, PlanError, PlannedChange};

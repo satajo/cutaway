@@ -1,4 +1,4 @@
-//! Import extraction: which directories a file imports, under which
+//! Import extraction: which packages a file imports, under which
 //! qualifier each import binds, and every name the rest of the file writes.
 //!
 //! Go forces the two apart. An import states the coupling between two
@@ -11,7 +11,9 @@
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-/// One directory a file imports.
+use cutaway_inspection::ports::source_tree::DirectoryPath;
+
+/// One package a file imports.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Import {
     /// The import path as written, without its quotes.
@@ -21,7 +23,7 @@ pub struct Import {
 
 /// The name an import binds in the importing file. Every use of imported
 /// code goes through it, so it is what turns `server.Handler` back into a
-/// directory.
+/// package.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Binding {
     /// No alias: the import binds the `package` clause name of the target
@@ -44,17 +46,17 @@ pub enum Binding {
 /// `package foo`) name a namespace nothing can import, so they do not speak
 /// for the directory.
 #[derive(Debug, Default)]
-pub struct PackageNames(BTreeMap<String, String>);
+pub struct PackageNames(BTreeMap<DirectoryPath, String>);
 
 impl PackageNames {
-    pub fn add(&mut self, directory: &str, name: &str) {
+    pub fn add(&mut self, package: &DirectoryPath, name: &str) {
         self.0
-            .entry(directory.to_owned())
+            .entry(package.clone())
             .or_insert_with(|| name.to_owned());
     }
 
-    pub fn of(&self, directory: &str) -> Option<&str> {
-        self.0.get(directory).map(String::as_str)
+    pub fn of(&self, package: &DirectoryPath) -> Option<&str> {
+        self.0.get(package).map(String::as_str)
     }
 }
 

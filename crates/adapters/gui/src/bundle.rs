@@ -6,7 +6,10 @@
 //! picture answers a question about two boundaries with a pile of parallel
 //! straws. One stroke per pair of boxes says the same thing and says how
 //! much of it there is: the stroke carries the weight of everything it
-//! draws, so its width already reads as the traffic.
+//! draws, so its width already reads as the traffic. The edges from inside a
+//! block to a frame around it gather the same way, into one stroke from the
+//! block to that frame; edges the substitution leaves with one box at both
+//! ends still gather, and that stroke draws no line.
 //!
 //! Only what the architecture carries and the plan leaves untouched
 //! bundles. A severed, partly severed, or drawn edge is the plan speaking:
@@ -149,10 +152,10 @@ mod tests {
     /// Two blocks, each standing for two of the boxes the edges name.
     fn blocked() -> BTreeMap<ElementId, ElementId> {
         BTreeMap::from([
-            (id("a/one"), id("package:a")),
-            (id("a/two"), id("package:a")),
-            (id("b/one"), id("package:b")),
-            (id("b/two"), id("package:b")),
+            (id("a/one"), id("a")),
+            (id("a/two"), id("a")),
+            (id("b/one"), id("b")),
+            (id("b/two"), id("b")),
         ])
     }
 
@@ -174,8 +177,8 @@ mod tests {
 
         let bundles = bundles(&edges, &blocked());
         assert_eq!(bundles.len(), 1, "one stroke joins the two blocks");
-        assert_eq!(bundles[0].from, id("package:a"));
-        assert_eq!(bundles[0].to, id("package:b"));
+        assert_eq!(bundles[0].from, id("a"));
+        assert_eq!(bundles[0].to, id("b"));
         assert_eq!(bundles[0].members, vec![0, 1, 2]);
         assert_eq!(
             bundles[0].weight, 9,
@@ -250,12 +253,24 @@ mod tests {
     #[test]
     fn edges_reaching_different_blocks_keep_their_own_strokes() {
         let mut stands_for = blocked();
-        stands_for.insert(id("c/one"), id("package:c"));
+        stands_for.insert(id("c/one"), id("c"));
         let edges = [existing("a/one", "b/one", 3), existing("a/two", "c/one", 1)];
 
         let bundles = bundles(&edges, &stands_for);
         assert_eq!(bundles.len(), 2);
-        assert_eq!(bundles[1].to, id("package:c"));
+        assert_eq!(bundles[1].to, id("c"));
+    }
+
+    #[test]
+    fn edges_from_inside_a_block_to_the_frame_around_it_merge_into_one() {
+        let stands_for = BTreeMap::from([(id("x/a/one"), id("x/a")), (id("x/a/two"), id("x/a"))]);
+        let edges = [existing("x/a/one", "x", 2), existing("x/a/two", "x", 1)];
+
+        let bundles = bundles(&edges, &stands_for);
+        assert_eq!(bundles.len(), 1, "one stroke joins the block and the frame");
+        assert_eq!(bundles[0].from, id("x/a"));
+        assert_eq!(bundles[0].to, id("x"));
+        assert_eq!(bundles[0].weight, 3);
     }
 
     #[test]

@@ -240,7 +240,7 @@ fn collect_referenced(node: tree_sitter::Node<'_>, text: &str, out: &mut Vec<Ref
     };
     match node.kind() {
         // Import statements carry binding and re-export semantics; `declared`
-        // reads them, and they speak for the module rather than for any
+        // reads them, and they speak for the file rather than for any
         // declaration.
         "import_statement" => return,
         "member_expression" => {

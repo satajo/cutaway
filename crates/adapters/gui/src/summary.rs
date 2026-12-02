@@ -136,9 +136,7 @@ fn blurs(frame: &ElementId, containment: &Containment, layout: &Layout, zoom: f3
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{
-        ArchitectureGraph, Element, ElementName, Relation, RelationKind, SemanticKind,
-    };
+    use cutaway_architecture::{ArchitectureGraph, Relation, RelationKind};
     use eframe::egui::{Rect, Vec2, pos2, vec2};
 
     use super::*;
@@ -149,13 +147,7 @@ mod tests {
     }
 
     fn add(graph: &mut ArchitectureGraph, id_text: &str) {
-        graph
-            .add_element(Element::semantic(
-                id(id_text),
-                SemanticKind::Module,
-                ElementName::new(id_text).unwrap(),
-            ))
-            .unwrap();
+        graph.add_element(crate::fixture::element(id_text)).unwrap();
     }
 
     fn contain(graph: &mut ArchitectureGraph, frame: &str, inner: &str) {
@@ -182,19 +174,19 @@ mod tests {
     /// One frame around two leaves, every leaf box `child` world units tall.
     fn frame_of_leaves(child: f32) -> (ArchitectureGraph, Layout) {
         let mut graph = ArchitectureGraph::new();
-        for element in ["package:a", "a/one", "a/two"] {
+        for element in ["a", "a/one", "a/two"] {
             add(&mut graph, element);
         }
-        contain(&mut graph, "package:a", "a/one");
-        contain(&mut graph, "package:a", "a/two");
+        contain(&mut graph, "a", "a/one");
+        contain(&mut graph, "a", "a/two");
         let layout = Layout {
             rects: placed(&[
-                ("package:a", vec2(100.0, 300.0)),
+                ("a", vec2(100.0, 300.0)),
                 ("a/one", vec2(100.0, child)),
                 ("a/two", vec2(100.0, child)),
             ]),
             containers: vec![Frame {
-                id: id("package:a"),
+                id: id("a"),
                 depth: 0,
             }],
             leaves: vec![id("a/one"), id("a/two")],
@@ -206,22 +198,22 @@ mod tests {
     /// is a hundred units tall, the inner frame's children ten.
     fn nested() -> (ArchitectureGraph, Layout) {
         let mut graph = ArchitectureGraph::new();
-        for element in ["package:a", "a/inner", "a/inner/one", "a/inner/two"] {
+        for element in ["a", "a/inner", "a/inner/one", "a/inner/two"] {
             add(&mut graph, element);
         }
-        contain(&mut graph, "package:a", "a/inner");
+        contain(&mut graph, "a", "a/inner");
         contain(&mut graph, "a/inner", "a/inner/one");
         contain(&mut graph, "a/inner", "a/inner/two");
         let layout = Layout {
             rects: placed(&[
-                ("package:a", vec2(200.0, 200.0)),
+                ("a", vec2(200.0, 200.0)),
                 ("a/inner", vec2(100.0, 100.0)),
                 ("a/inner/one", vec2(100.0, 10.0)),
                 ("a/inner/two", vec2(100.0, 10.0)),
             ]),
             containers: vec![
                 Frame {
-                    id: id("package:a"),
+                    id: id("a"),
                     depth: 0,
                 },
                 Frame {
@@ -239,16 +231,16 @@ mod tests {
         let (view, layout) = frame_of_leaves(NODE_HEIGHT);
         let summary = summarize(&Containment::of(&view), &layout, 0.2);
 
-        assert!(summary.block(&id("package:a")).is_some());
+        assert!(summary.block(&id("a")).is_some());
         assert!(summary.hides(&id("a/one")));
         assert!(summary.hides(&id("a/two")));
         assert_eq!(
             summary.stands_for().get(&id("a/one")),
-            Some(&id("package:a")),
+            Some(&id("a")),
             "the block stands for what it hides"
         );
         assert_eq!(
-            summary.block(&id("package:a")).unwrap().inside,
+            summary.block(&id("a")).unwrap().inside,
             2,
             "the block counts every boundary it hides"
         );
@@ -259,26 +251,26 @@ mod tests {
         let (view, layout) = frame_of_leaves(NODE_HEIGHT);
         let summary = summarize(&Containment::of(&view), &layout, 1.0);
 
-        assert!(summary.block(&id("package:a")).is_none());
+        assert!(summary.block(&id("a")).is_none());
         assert!(!summary.hides(&id("a/one")));
     }
 
     #[test]
     fn a_sliver_too_narrow_to_name_blurs_however_tall_it_stands() {
         let mut graph = ArchitectureGraph::new();
-        for element in ["package:a", "a/one", "a/two"] {
+        for element in ["a", "a/one", "a/two"] {
             add(&mut graph, element);
         }
-        contain(&mut graph, "package:a", "a/one");
-        contain(&mut graph, "package:a", "a/two");
+        contain(&mut graph, "a", "a/one");
+        contain(&mut graph, "a", "a/two");
         let layout = Layout {
             rects: placed(&[
-                ("package:a", vec2(30.0, 700.0)),
+                ("a", vec2(30.0, 700.0)),
                 ("a/one", vec2(8.0, 300.0)),
                 ("a/two", vec2(8.0, 300.0)),
             ]),
             containers: vec![Frame {
-                id: id("package:a"),
+                id: id("a"),
                 depth: 0,
             }],
             leaves: vec![id("a/one"), id("a/two")],
@@ -286,25 +278,25 @@ mod tests {
         let summary = summarize(&Containment::of(&graph), &layout, 1.0);
 
         assert!(
-            summary.block(&id("package:a")).is_some(),
+            summary.block(&id("a")).is_some(),
             "a name is a line of text, so a box squeezed narrow says nothing"
         );
     }
 
-    /// A frame shaped like a real package: one huge sub-frame beside a few
+    /// A frame shaped like a real directory: one huge sub-frame beside a few
     /// small leaves. The sub-frame's height dwarfs the leaves'.
     fn lopsided() -> (ArchitectureGraph, Layout) {
         let mut graph = ArchitectureGraph::new();
-        for element in ["package:a", "a/src", "a/src/one", "a/src/two", "a/config"] {
+        for element in ["a", "a/src", "a/src/one", "a/src/two", "a/config"] {
             add(&mut graph, element);
         }
-        contain(&mut graph, "package:a", "a/src");
-        contain(&mut graph, "package:a", "a/config");
+        contain(&mut graph, "a", "a/src");
+        contain(&mut graph, "a", "a/config");
         contain(&mut graph, "a/src", "a/src/one");
         contain(&mut graph, "a/src", "a/src/two");
         let layout = Layout {
             rects: placed(&[
-                ("package:a", vec2(9000.0, 9000.0)),
+                ("a", vec2(9000.0, 9000.0)),
                 ("a/src", vec2(8000.0, 8000.0)),
                 ("a/src/one", vec2(100.0, NODE_HEIGHT)),
                 ("a/src/two", vec2(100.0, NODE_HEIGHT)),
@@ -312,7 +304,7 @@ mod tests {
             ]),
             containers: vec![
                 Frame {
-                    id: id("package:a"),
+                    id: id("a"),
                     depth: 0,
                 },
                 Frame {
@@ -333,7 +325,7 @@ mod tests {
         let summary = summarize(&Containment::of(&view), &layout, 0.05);
 
         assert!(
-            summary.block(&id("package:a")).is_none(),
+            summary.block(&id("a")).is_none(),
             "a frame with a readable part shows its parts"
         );
         assert!(
@@ -348,7 +340,7 @@ mod tests {
         let (view, layout) = nested();
         let summary = summarize(&Containment::of(&view), &layout, 0.05);
 
-        assert!(summary.block(&id("package:a")).is_some());
+        assert!(summary.block(&id("a")).is_some());
         assert!(
             summary.block(&id("a/inner")).is_none(),
             "a frame a block already stands for summarizes nothing of its own"
@@ -356,7 +348,7 @@ mod tests {
         for hidden in ["a/inner", "a/inner/one", "a/inner/two"] {
             assert_eq!(
                 summary.stands_for().get(&id(hidden)),
-                Some(&id("package:a")),
+                Some(&id("a")),
                 "{hidden} answers as the outermost block"
             );
         }
@@ -368,7 +360,7 @@ mod tests {
         let summary = summarize(&Containment::of(&view), &layout, 0.5);
 
         assert!(
-            summary.block(&id("package:a")).is_none(),
+            summary.block(&id("a")).is_none(),
             "a frame whose one child still reads keeps showing it"
         );
         assert!(summary.block(&id("a/inner")).is_some());
@@ -379,7 +371,7 @@ mod tests {
     fn a_summarized_frame_carries_the_strength_of_what_it_hides() {
         let (view, layout) = frame_of_leaves(NODE_HEIGHT);
         let summary = summarize(&Containment::of(&view), &layout, 0.2);
-        let block = summary.block(&id("package:a")).unwrap();
+        let block = summary.block(&id("a")).unwrap();
 
         let focused_leaf = |element: &ElementId| {
             if *element == id("a/two") {

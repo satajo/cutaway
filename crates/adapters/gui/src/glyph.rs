@@ -20,23 +20,18 @@ macro_rules! glyphs {
 }
 
 glyphs! {
-    /// A whole repository.
-    PROJECT = "◎";
-    /// One package of a repository.
-    PACKAGE = "▣";
-    /// One directory of the source tree, under the tree's own reading of it.
-    /// Shaded rather than solid, so it sits between the package and the
-    /// module the way the hierarchy does.
+    /// One directory of the source tree. Shaded rather than solid, so it
+    /// reads apart from the inline module at the size a box gives them.
     DIRECTORY = "▓";
-    /// One module of a package. Denser than the package and the directory
-    /// around it, so the three read apart at the size a box gives them.
+    /// One module written inline in a file. Denser than the directory, so
+    /// the two read apart at the size a box gives them.
     MODULE = "■";
-    /// One source file, under the tree's own reading of it. The pilcrow says
-    /// plain text rather than code, and the mark is letterlike rather than
-    /// square because the square family says the box groups: a file that
-    /// holds declarations draws as a frame, and a frame paints no glyph. The
-    /// fonts cover none of the page-like squares (U+25A2..U+25AF), so the
-    /// square family stays with the containers.
+    /// One file of the source tree. The pilcrow says plain text rather than
+    /// code, and the mark is letterlike rather than square because the
+    /// square family says the box groups: a file that holds declarations
+    /// draws as a frame, and a frame paints no glyph. The fonts cover none of
+    /// the page-like squares (U+25A2..U+25AF), so the square family stays
+    /// with the containers.
     FILE = "¶";
     /// One function.
     FUNCTION = "ƒ";
@@ -62,9 +57,6 @@ glyphs! {
 
     /// One step down the containment above a search result.
     CONTAINER_STEP = " › ";
-    /// What stands between the two readings of one boundary: what a
-    /// language read there, and what the tree holds there.
-    READING_STEP = " · ";
     /// What stands between two parts of one hint.
     HINT_STEP = "·";
     /// Text the interface cuts short, and a command that asks for more

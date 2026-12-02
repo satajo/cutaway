@@ -7,20 +7,21 @@
 //! which pixelates text; the camera instead picks the font size each frame,
 //! so labels stay sharp at every magnification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, ElementKind, Relation};
+use cutaway_architecture::{ArchitectureGraph, ElementId, Relation};
 use eframe::egui::emath::TSTransform;
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Sense, Shape, Stroke,
-    StrokeKind, Ui, Vec2, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Pos2, Rect, Sense, Shape,
+    Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
 };
 
 use crate::bundle::{self, Bundle};
 use crate::camera::{self, Camera};
 use crate::focus::{Containment, Direction, Focus, Selected, Strength, focus_of};
 use crate::glyph;
-use crate::label::{Label, Labels, Renames};
+use crate::label::{Label, Labels, MarkTag, Renames};
 use crate::layout::{HEADER, Layout};
 use crate::minimap::Minimap;
 use crate::routing::{self, Path, Route, Scope};
@@ -93,9 +94,6 @@ pub struct Content<'a> {
     pub edges: &'a [EdgeVisual],
     /// The boxes the plan has touched. Everything else stands as it is.
     pub nodes: &'a BTreeMap<ElementId, NodeStatus>,
-    /// The kinds the picture renders, which decides the reading every box
-    /// speaks under: the module `element` or the file `element.rs`.
-    pub vocabulary: &'a BTreeSet<ElementKind>,
     /// The new names the plan gives boxes, so a renamed one says what it
     /// becomes.
     pub renames: &'a Renames,
@@ -127,6 +125,20 @@ pub(crate) const LABEL_SIZE: f32 = 13.0;
 /// The smallest font that still reads: below this a label paints texture
 /// instead of a name, so it paints nothing at all.
 pub(crate) const LEGIBLE_FONT: f32 = 4.0;
+/// Where a box's name starts, measured from the box's top left corner while
+/// the camera stands at 1:1. A row of mark labels keeps the same distance
+/// from the box's right edge.
+pub(crate) const NAME_INSET: Vec2 = Vec2::new(10.0, 6.0);
+/// The size a mark label paints at while the camera stands at 1:1: far
+/// under the name beside it, so the label reads as a remark about the box
+/// and never as its name, and it stops reading before the name does as the
+/// camera pulls back.
+pub(crate) const MARK_SIZE: f32 = 8.0;
+/// The space between two mark labels of one row, at [`MARK_SIZE`].
+pub(crate) const MARK_SPACING: f32 = 6.0;
+/// The space a box keeps free between its name and the row of its mark
+/// labels, while the camera stands at 1:1.
+pub(crate) const MARK_CLEARANCE: f32 = 12.0;
 /// The thinnest a stroke ever draws, however far the camera pulls back.
 pub(crate) const HAIRLINE: f32 = 0.75;
 /// Screen-pixel distance within which a pointer catches an edge.
@@ -167,7 +179,7 @@ const SELECTED_WIDTH: f32 = 1.5;
 const INTRA_WIDTH: f32 = 0.75;
 const INTRA: f32 = 0.6;
 /// How many edges must share one side before their ink is at its calmest. A
-/// popular module receives fifteen to twenty arrows; past that the picture
+/// popular file receives fifteen to twenty arrows; past that the picture
 /// says "many", and the count itself is the panel's answer, not the paint's.
 const CROWD_FULL: f32 = 16.0;
 /// The ink a stroke keeps in a full crowd: enough to follow one stroke with
@@ -267,12 +279,7 @@ pub fn show(
     };
     // One reading of the labels answers the whole frame: the tooltip over a
     // stroke and every box of the picture name the same boundaries.
-    let labels = Labels::over(
-        content.view,
-        content.containment,
-        content.vocabulary,
-        content.renames,
-    );
+    let labels = Labels::over(content.view, content.containment, content.renames);
     if let Some(index) = hovered_edge {
         ui.ctx()
             .output_mut(|output| output.cursor_icon = CursorIcon::PointingHand);
@@ -674,8 +681,12 @@ struct Paint<'a> {
 impl Paint<'_> {
     /// The label font at the current zoom; None when too small to read.
     fn font(&self) -> Option<FontId> {
-        let size = LABEL_SIZE * self.camera.scaling;
-        (size >= LEGIBLE_FONT).then(|| FontId::proportional(size))
+        legible(LABEL_SIZE * self.camera.scaling)
+    }
+
+    /// The mark label font at the current zoom; None when too small to read.
+    fn mark_font(&self) -> Option<FontId> {
+        legible(MARK_SIZE * self.camera.scaling)
     }
 
     fn stroke_width(&self, width: f32) -> f32 {
@@ -706,6 +717,11 @@ impl Paint<'_> {
     fn wash(&self, depth: usize) -> Color32 {
         self.washes[depth % 2]
     }
+}
+
+/// A font of this screen size; None where the size is too small to read.
+fn legible(size: f32) -> Option<FontId> {
+    (size >= LEGIBLE_FONT).then(|| FontId::proportional(size))
 }
 
 /// The tints that separate one nesting level from the next: consecutive
@@ -860,7 +876,10 @@ fn lifted(strengths: &[Strength], hovered: Option<usize>, selected: bool) -> Vec
 
 /// What the pointer holds this frame: at most one box, or at most one
 /// stroke. A box under the pointer takes it, so the two never answer at
-/// once.
+/// once. A stroke from a box to the frame around it obeys the same rule:
+/// where it passes under a leaf or a header strip the box answers, and the
+/// frame's interior, which no box claims, carries its arrowhead, so the
+/// pointer always finds the stroke there.
 struct Pointed<'a> {
     node: Option<&'a ElementId>,
     edge: Option<usize>,
@@ -955,23 +974,26 @@ fn paint_containers(
             Some(block) => paint_block_text(paint, rect, id, block, strength, ink),
             None => {
                 if let Some(font) = paint.font() {
-                    paint.painter.text(
-                        rect.min + vec2(10.0, 6.0) * paint.camera.scaling,
+                    let label = paint.labels.label(id);
+                    let name = paint.painter.text(
+                        rect.min + NAME_INSET * paint.camera.scaling,
                         Align2::LEFT_TOP,
-                        paint.labels.label(id).text(),
+                        label.text(),
                         font,
                         shade(paint.background, ink, strength),
                     );
+                    paint_marks_beside(paint, rect, name, &label.marks, strength);
                 }
             }
         }
     }
 }
 
-/// What a summary block says: the frame's name across the middle, and under
-/// it how many boundaries the block hides. Each line paints only while the
-/// block has room for it, so a block too small even for its name reads as a
-/// solid mass - which still tells the reader that something sits there.
+/// What a summary block says: the frame's name across the middle, under it
+/// how many boundaries the block hides, and the frame's mark labels in its
+/// top right corner. Each part paints only while the block has room for it,
+/// so a block too small even for its name reads as a solid mass - which
+/// still tells the reader that something sits there.
 ///
 /// The text is laid out in screen space, not in the world the camera scales.
 /// A block appears exactly when the camera has pulled far enough back to
@@ -995,18 +1017,20 @@ fn paint_block_text(
     ink: Color32,
 ) {
     let named = shade(paint.background, ink, strength);
-    let text = paint.labels.label(id).text();
+    let label = paint.labels.label(id);
     let comfortable = FontId::proportional(LABEL_SIZE);
     let measured = paint
         .painter
-        .layout_no_wrap(text.clone(), comfortable, named)
+        .layout_no_wrap(label.text(), comfortable, named)
         .size();
     let room = rect.size() - Vec2::splat(2.0 * BLOCK_MARGIN);
     let Some(size) = fitted_size(room, measured, LABEL_SIZE, LEGIBLE_FONT) else {
         return;
     };
     let font = FontId::proportional(size);
-    let name = paint.painter.layout_no_wrap(text, font.clone(), named);
+    let name = paint
+        .painter
+        .layout_no_wrap(label.text(), font.clone(), named);
     let center = rect.center();
     let counted = toward(paint.background, ink, GLYPH * share_of(strength));
     let count = (block.inside > 0).then(|| {
@@ -1018,19 +1042,140 @@ fn paint_block_text(
     });
     let (name_size, count_size) = (name.size(), count.as_ref().map_or(Vec2::ZERO, |c| c.size()));
     let both = vec2(name_size.x.max(count_size.x), name_size.y + count_size.y);
-    let Some(count) = count.filter(|_| fits(both, rect)) else {
-        paint.painter.galley(center - name_size / 2.0, name, named);
+    let count = count.filter(|_| fits(both, rect));
+    let top = match count {
+        Some(_) => center.y - both.y / 2.0,
+        None => center.y - name_size.y / 2.0,
+    };
+    let name_at = pos2(center.x - name_size.x / 2.0, top);
+    paint.painter.galley(name_at, name, named);
+    if let Some(count) = count {
+        paint.painter.galley(
+            pos2(center.x - count_size.x / 2.0, top + name_size.y),
+            count,
+            counted,
+        );
+    }
+    // The marks keep the share of the name's size they have on a box the
+    // camera scales, so they stop reading before the name does here too.
+    let Some(font) = legible(size * MARK_SIZE / LABEL_SIZE) else {
         return;
     };
-    let top = center.y - both.y / 2.0;
-    paint
-        .painter
-        .galley(pos2(center.x - name_size.x / 2.0, top), name, named);
-    paint.painter.galley(
-        pos2(center.x - count_size.x / 2.0, top + name_size.y),
-        count,
-        counted,
-    );
+    let Some(row) = MarkRow::lay_out(&paint.painter, &label.marks, &font, |mark| {
+        shade(paint.background, mark, strength)
+    }) else {
+        return;
+    };
+    let name = Rect::from_min_size(name_at, name_size);
+    if let Some(place) = above_name(name, rect.shrink(BLOCK_MARGIN), row.size) {
+        row.paint(&paint.painter, place);
+    }
+}
+
+/// Writes a box's mark labels in its top right corner, on the line of the
+/// name it already wrote there. Nothing paints while the labels are too
+/// small to read or would come nearer the name than they stand to each
+/// other.
+fn paint_marks_beside(
+    paint: &Paint<'_>,
+    rect: Rect,
+    name: Rect,
+    marks: &[MarkTag],
+    strength: Strength,
+) {
+    let Some(font) = paint.mark_font() else {
+        return;
+    };
+    let Some(row) = MarkRow::lay_out(&paint.painter, marks, &font, |mark| {
+        shade(paint.background, mark, strength)
+    }) else {
+        return;
+    };
+    let right = rect.max.x - NAME_INSET.x * paint.camera.scaling;
+    if let Some(place) = beside_name(name, right, row.size, row.spacing) {
+        row.paint(&paint.painter, place);
+    }
+}
+
+/// The mark labels of one box laid out at one size, in the order the row
+/// reads. Each label is plain text in the mark's own colour: no fill, no
+/// border and no glyph, because those are how the picture marks a change.
+struct MarkRow {
+    labels: Vec<(Arc<Galley>, Color32)>,
+    /// The space between two labels at this size.
+    spacing: f32,
+    size: Vec2,
+}
+
+impl MarkRow {
+    /// The row of these marks at this font, each in the colour `ink` makes
+    /// of the mark's own. None for a box without marks.
+    fn lay_out(
+        painter: &egui::Painter,
+        marks: &[MarkTag],
+        font: &FontId,
+        ink: impl Fn(Color32) -> Color32,
+    ) -> Option<Self> {
+        if marks.is_empty() {
+            return None;
+        }
+        let labels: Vec<(Arc<Galley>, Color32)> = marks
+            .iter()
+            .map(|mark| {
+                let color = ink(mark.ink);
+                (
+                    painter.layout_no_wrap(mark.text.clone(), font.clone(), color),
+                    color,
+                )
+            })
+            .collect();
+        let spacing = MARK_SPACING * font.size / MARK_SIZE;
+        let size = row_size(labels.iter().map(|(galley, _)| galley.size()), spacing);
+        Some(Self {
+            labels,
+            spacing,
+            size,
+        })
+    }
+
+    /// Writes the labels left to right across `place`, each centred on the
+    /// row's line.
+    fn paint(self, painter: &egui::Painter, place: Rect) {
+        let middle = place.center().y;
+        let mut left = place.min.x;
+        for (galley, color) in self.labels {
+            let size = galley.size();
+            painter.galley(pos2(left, middle - size.y / 2.0), galley, color);
+            left += size.x + self.spacing;
+        }
+    }
+}
+
+/// The extent of a row of labels of these sizes standing `spacing` apart.
+fn row_size(labels: impl Iterator<Item = Vec2>, spacing: f32) -> Vec2 {
+    let mut size = Vec2::ZERO;
+    for (index, label) in labels.enumerate() {
+        size.x += label.x + if index > 0 { spacing } else { 0.0 };
+        size.y = size.y.max(label.y);
+    }
+    size
+}
+
+/// Where a row of mark labels stands on the line of a name: flush against
+/// `right` and centred on the name's line. None where the row would come
+/// nearer the name than `clearance`, so a label never covers a name.
+fn beside_name(name: Rect, right: f32, row: Vec2, clearance: f32) -> Option<Rect> {
+    let place = Rect::from_min_size(pos2(right - row.x, name.center().y - row.y / 2.0), row);
+    (place.min.x >= name.max.x + clearance).then_some(place)
+}
+
+/// Where a row of mark labels stands in a summary block: in the top right
+/// corner of the block's inner `room`, above the name across the block's
+/// middle. None where the block is too narrow for the row or too flat to
+/// hold it above the name.
+fn above_name(name: Rect, room: Rect, row: Vec2) -> Option<Rect> {
+    let place = Rect::from_min_size(pos2(room.max.x - row.x, room.min.y), row);
+    (place.min.x >= room.min.x && place.max.y <= name.min.y).then_some(place)
 }
 
 /// Whether a run of text fits inside a summary block, its margin included.
@@ -1255,47 +1400,68 @@ fn paint_leaves(
         );
         if let Some(font) = paint.font() {
             let named = share_of(strength);
-            paint_leaf_label(
+            let label = paint.labels.label(id);
+            // A closed box without marks names itself across its middle; one
+            // with marks names itself in its top left corner, as a frame
+            // does, so the row of labels has the line beside the name.
+            let scaling = paint.camera.scaling;
+            let name = paint_leaf_label(
                 &paint.painter,
-                rect.center(),
-                &paint.labels.label(id),
+                |line| {
+                    if label.marks.is_empty() {
+                        rect.center() - line / 2.0
+                    } else {
+                        rect.min + NAME_INSET * scaling
+                    }
+                },
+                &label,
                 &font,
                 toward(paint.background, ink, named),
                 toward(paint.background, ink, named * GLYPH),
             );
+            paint_marks_beside(paint, rect, name, &label.marks, strength);
         }
     }
 }
 
-/// Writes a leaf's label centered in its box. The kind glyph paints dimmer
-/// than the name beside it: the name is the subject, the glyph only says
-/// what kind of thing carries it. Both colors arrive ready, each blended
-/// from the backdrop in one step, so neither is a shade of the other.
-/// Layout measures glyph and name together, so the pair always fits.
+/// Writes a leaf's glyph and name as one line, its top left corner where
+/// `place` puts a line of that extent, and answers with the rectangle the
+/// line covers. The kind glyph paints dimmer than the name beside it: the
+/// name is the subject, the glyph only says what kind of thing carries it.
+/// Both colors arrive ready, each blended from the backdrop in one step, so
+/// neither is a shade of the other. Layout measures glyph and name
+/// together, so the pair always fits.
 fn paint_leaf_label(
     painter: &egui::Painter,
-    center: Pos2,
+    place: impl FnOnce(Vec2) -> Pos2,
     label: &Label,
     font: &FontId,
     named: Color32,
     glyphed: Color32,
-) {
+) -> Rect {
     let name = painter.layout_no_wrap(label.name.clone(), font.clone(), named);
-    let Some(glyph) = label.glyph else {
-        let size = name.size();
-        painter.galley(center - size / 2.0, name, named);
-        return;
-    };
-    let glyph = painter.layout_no_wrap((*glyph).to_owned(), font.clone(), glyphed);
-    let (glyph_size, name_size) = (glyph.size(), name.size());
+    let glyph = label
+        .glyph
+        .map(|glyph| painter.layout_no_wrap(glyph.to_owned(), font.clone(), glyphed));
     let gap = font.size * GLYPH_GAP;
-    let left = center.x - (glyph_size.x + gap + name_size.x) / 2.0;
-    painter.galley(pos2(left, center.y - glyph_size.y / 2.0), glyph, glyphed);
-    painter.galley(
-        pos2(left + glyph_size.x + gap, center.y - name_size.y / 2.0),
-        name,
-        named,
+    let glyph_extent = glyph
+        .as_ref()
+        .map_or(Vec2::ZERO, |glyph| glyph.size() + vec2(gap, 0.0));
+    let line = vec2(
+        glyph_extent.x + name.size().x,
+        glyph_extent.y.max(name.size().y),
     );
+    let corner = place(line);
+    let middle = corner.y + line.y / 2.0;
+    let mut left = corner.x;
+    if let Some(glyph) = glyph {
+        let size = glyph.size();
+        painter.galley(pos2(left, middle - size.y / 2.0), glyph, glyphed);
+        left += size.x + gap;
+    }
+    let size = name.size();
+    painter.galley(pos2(left, middle - size.y / 2.0), name, named);
+    Rect::from_min_size(corner, line)
 }
 
 fn arrow_head(painter: &egui::Painter, points: &[Pos2], color: Color32, zoom: f32) {
@@ -1366,9 +1532,10 @@ pub(crate) fn world_bounds(layout: &Layout) -> Rect {
 mod tests {
     use std::collections::BTreeMap;
 
-    use cutaway_architecture::{Element, ElementName, RelationKind, SemanticKind};
+    use cutaway_architecture::RelationKind;
 
     use super::*;
+    use crate::fixture::add;
     use crate::layout::Frame;
 
     fn id(text: &str) -> ElementId {
@@ -1379,19 +1546,13 @@ mod tests {
     /// them.
     fn frame_of_leaves() -> (ArchitectureGraph, Layout) {
         let mut graph = ArchitectureGraph::new();
-        for element in ["package:a", "a/one", "a/two"] {
-            graph
-                .add_element(Element::semantic(
-                    id(element),
-                    SemanticKind::Module,
-                    ElementName::new(element).unwrap(),
-                ))
-                .unwrap();
+        for element in ["a", "a/one.rs", "a/two.rs"] {
+            add(&mut graph, element);
         }
-        for inner in ["a/one", "a/two"] {
+        for inner in ["a/one.rs", "a/two.rs"] {
             graph
                 .add_relation(Relation {
-                    from: id("package:a"),
+                    from: id("a"),
                     to: id(inner),
                     kind: RelationKind::Contains,
                 })
@@ -1400,23 +1561,23 @@ mod tests {
         let layout = Layout {
             rects: BTreeMap::from([
                 (
-                    id("package:a"),
+                    id("a"),
                     Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 160.0)),
                 ),
                 (
-                    id("a/one"),
+                    id("a/one.rs"),
                     Rect::from_min_size(pos2(20.0, 40.0), vec2(100.0, 30.0)),
                 ),
                 (
-                    id("a/two"),
+                    id("a/two.rs"),
                     Rect::from_min_size(pos2(20.0, 100.0), vec2(100.0, 30.0)),
                 ),
             ]),
             containers: vec![Frame {
-                id: id("package:a"),
+                id: id("a"),
                 depth: 0,
             }],
-            leaves: vec![id("a/one"), id("a/two")],
+            leaves: vec![id("a/one.rs"), id("a/two.rs")],
         };
         (graph, layout)
     }
@@ -1429,12 +1590,12 @@ mod tests {
         let targets = targets(&layout, &summary);
         assert_eq!(
             targets.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![&id("package:a")],
+            vec![&id("a")],
             "the block alone answers the pointer"
         );
         assert_eq!(
             targets[0].1,
-            layout.rects[&id("package:a")],
+            layout.rects[&id("a")],
             "a block answers over its whole box, as a leaf does"
         );
     }
@@ -1446,10 +1607,10 @@ mod tests {
 
         let targets = targets(&layout, &summary);
         assert_eq!(targets.len(), 3);
-        assert_eq!(targets[0].0, &id("package:a"));
+        assert_eq!(targets[0].0, &id("a"));
         assert_eq!(
             targets[0].1,
-            header_of(layout.rects[&id("package:a")]),
+            header_of(layout.rects[&id("a")]),
             "a frame around its parts answers on its header strip alone"
         );
     }
@@ -1502,6 +1663,75 @@ mod tests {
             far_out, close_in,
             "the block's screen box decides the size, and nothing else does"
         );
+    }
+
+    #[test]
+    fn a_mark_label_never_outlives_the_name_beside_it() {
+        let mut shrinking_past_the_label_alone = false;
+        for step in 1..=400_u16 {
+            let zoom = f32::from(step) / 200.0;
+            let name = legible(LABEL_SIZE * zoom);
+            let mark = legible(MARK_SIZE * zoom);
+            assert!(
+                mark.is_none() || name.is_some(),
+                "at {zoom} the label reads beside a name that does not"
+            );
+            shrinking_past_the_label_alone |= mark.is_none() && name.is_some();
+        }
+        assert!(
+            shrinking_past_the_label_alone,
+            "the label is the smaller text and stops reading first"
+        );
+    }
+
+    /// A name line from x 10 to 110, 15 high.
+    const NAME_LINE: Rect = Rect {
+        min: Pos2::new(10.0, 6.0),
+        max: Pos2::new(110.0, 21.0),
+    };
+
+    #[test]
+    fn a_row_of_mark_labels_stands_flush_right_on_the_line_of_the_name() {
+        let place = beside_name(NAME_LINE, 200.0, vec2(50.0, 9.0), 6.0).unwrap();
+        assert!((place.max.x - 200.0).abs() < 0.01);
+        assert!((place.center().y - NAME_LINE.center().y).abs() < 0.01);
+        assert!(!place.intersects(NAME_LINE));
+    }
+
+    #[test]
+    fn a_row_of_mark_labels_that_would_reach_the_name_is_not_written() {
+        assert_eq!(
+            beside_name(NAME_LINE, 160.0, vec2(50.0, 9.0), 6.0),
+            None,
+            "the row would start 6 short of the spacing it keeps from the name"
+        );
+        assert!(beside_name(NAME_LINE, 166.0, vec2(50.0, 9.0), 6.0).is_some());
+    }
+
+    #[test]
+    fn a_blocks_row_of_mark_labels_stands_in_its_corner_above_its_name() {
+        let room = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 100.0));
+        let name = Rect::from_center_size(room.center(), vec2(80.0, 15.0));
+        let place = above_name(name, room, vec2(50.0, 9.0)).unwrap();
+        assert_eq!(place.right_top(), room.right_top());
+        assert!(!place.intersects(name));
+    }
+
+    #[test]
+    fn a_block_too_flat_or_too_narrow_for_its_row_of_mark_labels_writes_none() {
+        let flat = Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 20.0));
+        let name = Rect::from_center_size(flat.center(), vec2(80.0, 15.0));
+        assert_eq!(above_name(name, flat, vec2(50.0, 9.0)), None);
+        let narrow = Rect::from_min_max(pos2(0.0, 0.0), pos2(40.0, 100.0));
+        let name = Rect::from_center_size(narrow.center(), vec2(30.0, 15.0));
+        assert_eq!(above_name(name, narrow, vec2(50.0, 9.0)), None);
+    }
+
+    #[test]
+    fn a_row_of_mark_labels_spans_its_labels_and_the_spacing_between_them() {
+        let row = row_size([vec2(30.0, 9.0), vec2(20.0, 10.0)].into_iter(), 6.0);
+        assert_eq!(row, vec2(56.0, 10.0));
+        assert_eq!(row_size(std::iter::empty(), 6.0), Vec2::ZERO);
     }
 
     /// A dark canvas and its text: the pair every mark blends between.
@@ -1598,22 +1828,16 @@ mod tests {
         }
     }
 
-    /// package:a ⊃ {a/one, a/two} beside the leaf package:b. a/one reaches
-    /// package:b, package:b reaches a/two, and a/one reaches a/two within
+    /// a ⊃ {a/one.rs, a/two.rs} beside the leaf b. a/one.rs reaches
+    /// b, b reaches a/two.rs, and a/one.rs reaches a/two.rs within
     /// the frame.
     fn wired() -> (ArchitectureGraph, Vec<Relation>) {
         let (mut graph, _) = frame_of_leaves();
-        graph
-            .add_element(Element::semantic(
-                id("package:b"),
-                SemanticKind::Package,
-                ElementName::new("package:b").unwrap(),
-            ))
-            .unwrap();
+        add(&mut graph, "b");
         let edges = vec![
-            depends("a/one", "package:b"),
-            depends("package:b", "a/two"),
-            depends("a/one", "a/two"),
+            depends("a/one.rs", "b"),
+            depends("b", "a/two.rs"),
+            depends("a/one.rs", "a/two.rs"),
         ];
         (graph, edges)
     }
@@ -1633,7 +1857,7 @@ mod tests {
             edge_ink(
                 INK,
                 EdgeStatus::Existing,
-                direction_of("a/one", "package:b", "package:a")
+                direction_of("a/one.rs", "b", "a")
             ),
             DEPENDENCY,
             "the selection depends on what its connection reaches"
@@ -1646,7 +1870,7 @@ mod tests {
             edge_ink(
                 INK,
                 EdgeStatus::Existing,
-                direction_of("package:b", "a/two", "package:a")
+                direction_of("b", "a/two.rs", "a")
             ),
             DEPENDENT
         );
@@ -1658,7 +1882,7 @@ mod tests {
             edge_ink(
                 INK,
                 EdgeStatus::Existing,
-                direction_of("a/one", "a/two", "package:a")
+                direction_of("a/one.rs", "a/two.rs", "a")
             ),
             INK,
             "internal wiring answers neither question the selection asks"
@@ -1672,7 +1896,7 @@ mod tests {
 
     #[test]
     fn a_planned_connection_keeps_its_plan_color_under_a_selection() {
-        let leaving = direction_of("a/one", "package:b", "package:a");
+        let leaving = direction_of("a/one.rs", "b", "a");
         assert_eq!(leaving, Some(Direction::Outgoing));
         assert_eq!(edge_ink(INK, EdgeStatus::Severed, leaving), SEVERED);
         assert_eq!(edge_ink(INK, EdgeStatus::Drawn, leaving), DRAWN);
@@ -1807,7 +2031,6 @@ mod tests {
         containment: Containment,
         edges: Vec<EdgeVisual>,
         nodes: BTreeMap<ElementId, NodeStatus>,
-        vocabulary: BTreeSet<ElementKind>,
         renames: Renames,
     }
 
@@ -1821,10 +2044,70 @@ mod tests {
             let (graph, _) = wired();
             let (_, mut layout) = frame_of_leaves();
             layout.rects.insert(
-                id("package:b"),
+                id("b"),
                 Rect::from_min_size(pos2(400.0, 0.0), vec2(120.0, 60.0)),
             );
-            layout.leaves.push(id("package:b"));
+            layout.leaves.push(id("b"));
+            Self::of(graph, layout, edges)
+        }
+
+        /// A frame around a frame around two thin leaves. At [`INNER_BLURS`]
+        /// the inner frame's leaves have blurred into a block of its own
+        /// while the outer frame still shows the inner one; at [`ALL_BLURS`]
+        /// the outer frame is one block.
+        fn nested(edges: Vec<Relation>) -> Self {
+            let mut graph = ArchitectureGraph::new();
+            for element in ["a", "a/inner", "a/inner/one.rs", "a/inner/two.rs"] {
+                add(&mut graph, element);
+            }
+            for (frame, inner) in [
+                ("a", "a/inner"),
+                ("a/inner", "a/inner/one.rs"),
+                ("a/inner", "a/inner/two.rs"),
+            ] {
+                graph
+                    .add_relation(Relation {
+                        from: id(frame),
+                        to: id(inner),
+                        kind: RelationKind::Contains,
+                    })
+                    .unwrap();
+            }
+            let layout = Layout {
+                rects: BTreeMap::from([
+                    (
+                        id("a"),
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(200.0, 200.0)),
+                    ),
+                    (
+                        id("a/inner"),
+                        Rect::from_min_max(pos2(14.0, 40.0), pos2(186.0, 186.0)),
+                    ),
+                    (
+                        id("a/inner/one.rs"),
+                        Rect::from_min_max(pos2(28.0, 80.0), pos2(128.0, 90.0)),
+                    ),
+                    (
+                        id("a/inner/two.rs"),
+                        Rect::from_min_max(pos2(28.0, 100.0), pos2(128.0, 110.0)),
+                    ),
+                ]),
+                containers: vec![
+                    Frame {
+                        id: id("a"),
+                        depth: 0,
+                    },
+                    Frame {
+                        id: id("a/inner"),
+                        depth: 1,
+                    },
+                ],
+                leaves: vec![id("a/inner/one.rs"), id("a/inner/two.rs")],
+            };
+            Self::of(graph, layout, edges)
+        }
+
+        fn of(graph: ArchitectureGraph, layout: Layout, edges: Vec<Relation>) -> Self {
             Self {
                 containment: Containment::of(&graph),
                 graph,
@@ -1839,7 +2122,6 @@ mod tests {
                     })
                     .collect(),
                 nodes: BTreeMap::new(),
-                vocabulary: cutaway_lenses::Cut::whole().kinds,
                 renames: Renames::default(),
             }
         }
@@ -1855,7 +2137,6 @@ mod tests {
                 world: world_bounds(&self.layout),
                 edges: &self.edges,
                 nodes: &self.nodes,
-                vocabulary: &self.vocabulary,
                 renames: &self.renames,
                 selected_edge: None,
                 selected_node: selected,
@@ -1871,6 +2152,91 @@ mod tests {
 
     fn vantage(scene: u64, zoom: f32) -> Vantage {
         Vantage { scene, zoom }
+    }
+
+    #[test]
+    fn an_edge_from_a_box_to_the_frame_around_it_paints_without_failing() {
+        let picture = Picture::drawing(vec![depends("a/one.rs", "a")]);
+        let mut strokes = Strokes::default();
+        strokes.refresh(&picture.at(1, None), vantage(1, READS));
+        strokes.refresh(&picture.at(1, None), vantage(1, BLURS));
+    }
+
+    #[test]
+    fn the_pointer_over_an_arrow_to_the_frame_around_its_box_catches_the_arrow() {
+        let picture = Picture::drawing(vec![depends("a/one.rs", "a")]);
+        let mut strokes = Strokes::default();
+        strokes.refresh(&picture.at(1, None), vantage(1, READS));
+        strokes.project(TSTransform::IDENTITY);
+
+        let line = &strokes.drawn[0].screen;
+        let near_the_head = line[line.len() - 3];
+        assert!(
+            targets(&picture.layout, &strokes.summary)
+                .iter()
+                .all(|(_, rect)| !rect.contains(near_the_head)),
+            "no box answers the pointer where the arrow ends: {near_the_head:?}"
+        );
+        assert_eq!(
+            nearest_curve(&strokes.drawn, near_the_head, TSTransform::IDENTITY),
+            Some(0),
+            "the arrow answers the pointer there"
+        );
+    }
+
+    /// Magnifications of [`Picture::nested`]: one that blurs the inner
+    /// frame's leaves alone, and one that blurs the outer frame whole.
+    const INNER_BLURS: f32 = 0.5;
+    const ALL_BLURS: f32 = 0.05;
+
+    #[test]
+    fn an_arrow_from_inside_a_summarized_block_to_the_frame_around_it_runs_from_the_block() {
+        let picture = Picture::nested(vec![depends("a/inner/one.rs", "a")]);
+        let mut strokes = Strokes::default();
+        strokes.refresh(&picture.at(1, None), vantage(1, INNER_BLURS));
+
+        assert!(strokes.summary.hides(&id("a/inner/one.rs")));
+        let stroke = &strokes.drawn[0];
+        assert_eq!(
+            stroke.bundle.from,
+            id("a/inner"),
+            "the block stands for the box the arrow leaves"
+        );
+        let route = stroke
+            .route
+            .as_ref()
+            .expect("the block and the frame around it are placed");
+        let points = route.path.points(CURVE_SEGMENTS);
+        let block = picture.layout.rects[&id("a/inner")];
+        let arrival = points[points.len() - 1];
+        assert!(
+            arrival.x.abs() < 0.1,
+            "the arrowhead meets the wall of the frame around the block: {arrival:?}"
+        );
+        assert!(
+            points
+                .iter()
+                .all(|point| !block.shrink(0.5).contains(*point)),
+            "the arrow never runs across the block"
+        );
+    }
+
+    #[test]
+    fn an_arrow_from_inside_a_summarized_frame_to_that_frame_draws_nothing() {
+        let picture = Picture::nested(vec![depends("a/inner/one.rs", "a")]);
+        let mut strokes = Strokes::default();
+        strokes.refresh(&picture.at(1, None), vantage(1, ALL_BLURS));
+
+        assert!(strokes.summary.block(&id("a")).is_some());
+        assert!(
+            strokes.drawn[0].route.is_none(),
+            "the block stands for both ends, so no line points anywhere"
+        );
+        strokes.project(TSTransform::IDENTITY);
+        assert_eq!(
+            nearest_curve(&strokes.drawn, pos2(10.0, 10.0), TSTransform::IDENTITY),
+            None
+        );
     }
 
     #[test]
@@ -1915,14 +2281,14 @@ mod tests {
         let picture = Picture::wired();
         let mut strokes = Strokes::default();
         strokes.refresh(&picture.at(1, None), vantage(1, READS));
-        assert_eq!(strokes.drawn[0].bundle.from, id("a/one"));
+        assert_eq!(strokes.drawn[0].bundle.from, id("a/one.rs"));
 
         strokes.refresh(&picture.at(1, None), vantage(1, BLURS));
 
-        assert!(strokes.summary.hides(&id("a/one")));
+        assert!(strokes.summary.hides(&id("a/one.rs")));
         assert_eq!(
             strokes.drawn[0].bundle.from,
-            id("package:a"),
+            id("a"),
             "an edge out of something hidden leaves the block that stands for it"
         );
     }
@@ -1934,7 +2300,7 @@ mod tests {
         strokes.refresh(&picture.at(1, None), vantage(1, READS));
         let routed = strokes.drawn.as_ptr();
 
-        strokes.refresh(&picture.at(1, Some(&id("package:a"))), vantage(1, READS));
+        strokes.refresh(&picture.at(1, Some(&id("a"))), vantage(1, READS));
 
         assert_eq!(
             strokes.drawn.as_ptr(),
@@ -1946,7 +2312,7 @@ mod tests {
     #[test]
     fn a_rebuilt_scene_routes_its_strokes_anew() {
         let before = Picture::wired();
-        let after = Picture::drawing(vec![depends("a/one", "package:b")]);
+        let after = Picture::drawing(vec![depends("a/one.rs", "b")]);
         let mut strokes = Strokes::default();
         strokes.refresh(&before.at(1, None), vantage(1, READS));
         assert_eq!(strokes.drawn.len(), 3);
@@ -1999,8 +2365,8 @@ mod tests {
     fn stroke_along(points: Vec<Pos2>) -> DrawnEdge {
         DrawnEdge {
             bundle: Bundle {
-                from: id("a/one"),
-                to: id("package:b"),
+                from: id("a/one.rs"),
+                to: id("b"),
                 members: vec![0],
                 lead: 0,
                 weight: 1,

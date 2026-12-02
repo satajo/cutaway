@@ -1,33 +1,81 @@
 //! Lenses: views of an architecture cut along a frontier of open boundaries.
 //!
-//! The boundary lens draws the containment hierarchy as nested boxes, and a
-//! [`Cut`] holds the two independent decisions that shape the picture:
+//! The boundary lens draws the directory tree as nested boxes - every
+//! directory and every file, the root included, with the declarations
+//! analyzers read inside the files - and a [`Cut`] holds the two independent
+//! decisions that shape the picture:
 //!
 //! - The frontier - `open` - is the set of boundaries whose direct contents
 //!   show. A boundary outside it stands as a single closed box, and opening
 //!   a boundary reveals exactly one layer: its children arrive closed, and
 //!   opening each of them is a step of its own.
-//! - The vocabulary - `kinds` - is the set of element kinds the picture
-//!   renders at all. An element draws while the vocabulary holds any of the
-//!   kinds it answers to, and speaks as that reading; an element the
-//!   vocabulary reaches by no kind is transparent, so what it contains
-//!   hoists to the nearest rendered ancestor, and hiding every kind between
-//!   a package and its declarations pools them directly in the package. An
-//!   element of two readings needs both of them hidden to go transparent.
-//!   The project root is transparent in the default vocabulary: the picture
-//!   starts at what the project holds, with no box around the whole.
+//! - The switches - `off` - say which results of which analyzer the picture
+//!   leaves out. A [`Switch`] pairs one analyzer with one kind of its
+//!   results: its marks, its declared dependencies, its imports, its types,
+//!   its functions, its inline modules. The cut holds the switches that are
+//!   off, so everything is on in a fresh cut, and a result a later
+//!   inspection brings starts on.
 //!
-//! Every dependency between elements rolls up to a dependency between the
-//! boxes the picture draws. A rolled-up edge remembers the concrete
-//! relations it stands for: severing the edge means severing exactly those.
+//! # What draws
 //!
-//! A dependency edge attaches each endpoint to the nearest rendered boundary
+//! - Every directory and every file draws, subject to the frontier and the
+//!   scope: the tree is the structure of the picture, and closing a
+//!   directory is the way to see less of it. No switch hides one.
+//! - A declaration draws while its switch is on. A switched-off declaration
+//!   is transparent: it draws no box, what it holds stands in the nearest
+//!   drawn box above it, and its dependencies climb there. With types off
+//!   and functions on, a type's methods stand directly in its file.
+//! - A declaration no analyzer read - one a plan added - stands under no
+//!   switch and draws whatever is off.
+//! - A dependency takes part in the picture while any of its origins is
+//!   switched on - an import under its analyzer's imports, a declared
+//!   dependency under its analyzer's declared dependencies - and always when
+//!   it has no origin, because a plan drew it. A dependency that takes no
+//!   part is as if the graph did not hold it.
+//! - A directory shows the marks whose switch is on.
+//!
+//! Every dependency taking part rolls up to a dependency between the boxes
+//! the picture draws. A rolled-up edge remembers the concrete relations it
+//! stands for: severing the edge means severing exactly those.
+//!
+//! A dependency edge attaches each endpoint to the nearest drawn boundary
 //! above it, leaf or frame alike. An edge that ends at a frame speaks about
 //! the frame's own code or the frame as a whole; the edges into its parts
-//! end at the parts. What passes between a boundary and its own contents
-//! stays inside it: a relation whose two resolved boundaries stand in
-//! containment - one holding the other - is the outer boundary's internal
-//! wiring, not architecture, and it is dropped from the picture.
+//! end at the parts.
+//!
+//! What passes between a boundary and its own contents stays inside it: a
+//! relation whose two resolved boundaries stand in containment - the same
+//! boundary, or one holding the other - is the outer boundary's internal
+//! wiring, not architecture, and it is dropped from the picture. One such
+//! relation draws: a dependency whose own target is a directory holding its
+//! start, such as a manifest depending on a package at the repository root
+//! or a file importing the package it sits in. While that directory draws as
+//! a frame around the start's box, the edge runs from the inner box to the
+//! frame. A dependency that merely resolves to the frame around its start -
+//! its target lies deeper inside the frame, or is a file or a declaration
+//! holding the start - stays inside, and so does everything a frame depends
+//! on inside itself.
+//!
+//! # Folding
+//!
+//! A directory whose whole content is exactly one directory folds into it,
+//! and a chain of such directories folds into one box:
+//!
+//! - The box carries the id of the deepest directory of the chain and the
+//!   names of all of them joined by `/`, top down (`crates/app`). Acting on
+//!   the box addresses the deepest directory, and only that directory's open
+//!   flag opens the box; a flag on a folded-away directory means nothing.
+//! - The root never folds into its only child, and a directory never folds
+//!   into a file: a directory holding a single file is a box holding that
+//!   file.
+//! - The box stands for every directory of its chain: a dependency naming
+//!   any of them attaches to the box, a scope or a partner naming any of
+//!   them is the box, and the box shows the marks of all of them that are
+//!   switched on.
+//! - Folding reads the graph the lens is given, never what draws: neither a
+//!   switch nor the frontier renames a box, and a sibling the graph holds -
+//!   one a plan adds, or one only one version of a comparison holds -
+//!   unfolds the chain.
 //!
 //! # The frontier
 //!
@@ -43,8 +91,8 @@
 //!   stale id would leave the reader with no picture at all.
 //!
 //! The latency rule is what keeps a picture well formed: nothing below a
-//! closed or hidden boundary reaches the picture, so no box ever floats
-//! free of the frame the sources put it in.
+//! closed boundary reaches the picture, so no box ever floats free of the
+//! frame the sources put it in.
 //!
 //! # A cut scoped to one boundary
 //!
@@ -53,22 +101,22 @@
 //! the picture is about. The rules, in order:
 //!
 //! - The scoped boundary is the root frame of the picture and always
-//!   drawn, whatever the vocabulary says. The frames that contain it are
+//!   drawn, whatever the switches say. The frames that contain it are
 //!   not: nothing is drawn around the root of a picture, and what holds the
 //!   scope is said in words beside it. Only the root's own flag governs its
 //!   contents - the frontier above the root speaks about a picture the
 //!   reader has left.
 //! - What the scope contains shows exactly as the unscoped cut - frontier
-//!   and vocabulary alike - would show it.
-//! - A partner is an element outside the scope that a concrete dependency
-//!   connects with one inside it, either way round, the dependencies naming
-//!   a frame of the scope as a whole included. Each partner shows as the
-//!   topmost boundary above it that does not contain the scope: the largest
-//!   box disjoint from the scope, which is a sibling package for a partner
-//!   in another package and a sibling boundary for one in the scope's own.
-//!   Several partners behind one such box share it. A partner draws
-//!   whatever the vocabulary says: the border of a scoped picture states
-//!   who the scope talks to, and that answer must not vanish with a kind.
+//!   and switches alike - would show it.
+//! - A partner is an element outside the scope that a dependency taking
+//!   part in the picture connects with one inside it, either way round, the
+//!   dependencies naming a frame of the scope as a whole included. Each
+//!   partner shows as the topmost boundary above it that does not contain
+//!   the scope: the largest box disjoint from the scope, which is the entry
+//!   holding the partner in the nearest directory or file that holds both.
+//!   Several partners behind one such box share it. A partner draws whatever the switches say: the border of a
+//!   scoped picture states who the scope talks to, and that answer must not
+//!   vanish with a switch.
 //! - Only the dependencies that reach into the scope enter the picture.
 //!   What passes between two partners is about neither of them and leaves.
 //! - A stub stands whole: every opening refuses it and its open flags are
@@ -77,25 +125,159 @@
 //! A scope naming an element the graph does not hold is ignored, exactly as
 //! a stale open flag is, and for the same reason.
 
+mod search;
+
 use std::collections::{BTreeMap, BTreeSet};
 
+pub use search::{AnsweredBy, Hit, find};
+
 use cutaway_architecture::{
-    ArchitectureGraph, ElementId, ElementKind, GraphError, Relation, RelationKind,
+    AnalyzerName, ArchitectureGraph, DeclarationKind, DependencyKind, DependencyOrigin, Element,
+    ElementId, ElementKind, ElementName, GraphError, Mark, Relation, RelationKind,
 };
 
-/// Where the picture cuts the containment hierarchy: the frontier of open
-/// boundaries, the vocabulary of kinds it renders, and the boundary the
-/// picture is about.
+/// One kind of result an analyzer adds to the tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ResultKind {
+    /// The marks it states on directories.
+    Marks,
+    /// The dependencies its manifests declare.
+    DeclaredDependencies,
+    /// The dependencies its code imports.
+    Imports,
+    /// The types it reads in files.
+    Types,
+    /// The functions it reads in files.
+    Functions,
+    /// The modules it reads written inline in files.
+    Modules,
+}
+
+impl From<DeclarationKind> for ResultKind {
+    fn from(kind: DeclarationKind) -> Self {
+        match kind {
+            DeclarationKind::Module => Self::Modules,
+            DeclarationKind::Type => Self::Types,
+            DeclarationKind::Function => Self::Functions,
+        }
+    }
+}
+
+impl From<DependencyKind> for ResultKind {
+    fn from(kind: DependencyKind) -> Self {
+        match kind {
+            DependencyKind::Import => Self::Imports,
+            DependencyKind::Declared => Self::DeclaredDependencies,
+        }
+    }
+}
+
+/// One kind of result of one analyzer, which the picture shows or leaves
+/// out as one.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Switch {
+    pub analyzer: AnalyzerName,
+    pub kind: ResultKind,
+}
+
+impl Switch {
+    /// The switch a mark stands under.
+    #[must_use]
+    pub fn of_mark(mark: &Mark) -> Self {
+        Self {
+            analyzer: mark.analyzer.clone(),
+            kind: ResultKind::Marks,
+        }
+    }
+
+    /// The switch a dependency origin stands under.
+    #[must_use]
+    pub fn of_origin(origin: &DependencyOrigin) -> Self {
+        Self {
+            analyzer: origin.analyzer.clone(),
+            kind: origin.kind.into(),
+        }
+    }
+
+    /// The switch an element stands under: an analyzer's declarations of the
+    /// element's kind. None for a directory and a file, which no switch
+    /// hides, and for a declaration no analyzer read.
+    #[must_use]
+    pub fn of_element(element: &Element) -> Option<Self> {
+        let kind = match element.kind() {
+            ElementKind::Directory | ElementKind::File => return None,
+            ElementKind::Module => DeclarationKind::Module,
+            ElementKind::Type => DeclarationKind::Type,
+            ElementKind::Function => DeclarationKind::Function,
+        };
+        Some(Self {
+            analyzer: element.analyzer()?.clone(),
+            kind: kind.into(),
+        })
+    }
+}
+
+/// The switches one graph offers: every pair of an analyzer and a kind of
+/// result the graph holds at least one result of. A pair the graph holds
+/// nothing of is not offered.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Switchboard(BTreeSet<Switch>);
+
+impl Switchboard {
+    #[must_use]
+    pub fn of(graph: &ArchitectureGraph) -> Self {
+        let marks = graph
+            .elements()
+            .flat_map(Element::marks)
+            .map(Switch::of_mark);
+        let declarations = graph.elements().filter_map(Switch::of_element);
+        let dependencies = graph
+            .relations()
+            .flat_map(|relation| graph.origins(relation))
+            .map(Switch::of_origin);
+        Self(marks.chain(declarations).chain(dependencies).collect())
+    }
+
+    #[must_use]
+    pub fn switches(&self) -> &BTreeSet<Switch> {
+        &self.0
+    }
+
+    /// The analyzers that offer at least one switch.
+    #[must_use]
+    pub fn analyzers(&self) -> BTreeSet<&AnalyzerName> {
+        self.0.iter().map(|switch| &switch.analyzer).collect()
+    }
+
+    /// The switches one analyzer offers.
+    pub fn switches_of<'b>(
+        &'b self,
+        analyzer: &'b AnalyzerName,
+    ) -> impl Iterator<Item = &'b Switch> + 'b {
+        self.0
+            .iter()
+            .filter(move |switch| switch.analyzer == *analyzer)
+    }
+}
+
+/// The position a switch is set to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Setting {
+    On,
+    Off,
+}
+
+/// Where the picture cuts the tree: the frontier of open boundaries, the
+/// switches that are off, and the boundary the picture is about.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Cut {
     /// The frontier: boundaries whose direct contents show. Everything else
     /// stands as a single closed box. A flag under a closed boundary stays
     /// latent, and a flag naming no element is ignored.
     pub open: BTreeSet<ElementId>,
-    /// The vocabulary: the element kinds the picture renders. An element
-    /// none of whose kinds stands here is transparent - it never draws, and
-    /// its contents hoist to the nearest rendered ancestor.
-    pub kinds: BTreeSet<ElementKind>,
+    /// The switches that are off. Every switch not held here is on,
+    /// including the switches of results no inspection has brought yet.
+    pub off: BTreeSet<Switch>,
     /// The boundary the picture is about, and None for the whole project.
     /// A scope says where the reader stands rather than what the sources
     /// hold, so nothing outlives the reading that set it.
@@ -109,28 +291,63 @@ impl Default for Cut {
 }
 
 impl Cut {
-    /// The whole project as closed boxes: nothing open, and every kind but
-    /// the project root in the vocabulary. The project is the whole
-    /// picture, so it stays transparent rather than boxing everything in
-    /// one frame.
+    /// The picture as it first stands: the root box open over the first
+    /// layer of the tree, every switch on, and no scope.
     #[must_use]
     pub fn whole() -> Self {
         Self {
-            open: BTreeSet::new(),
-            kinds: BTreeSet::from([
-                ElementKind::Package,
-                ElementKind::Directory,
-                ElementKind::Module,
-                ElementKind::File,
-                ElementKind::Function,
-                ElementKind::Type,
-            ]),
+            open: BTreeSet::from([ElementId::root()]),
+            off: BTreeSet::new(),
             scope: None,
         }
     }
 
+    /// Whether the picture shows what stands under one switch.
+    #[must_use]
+    pub fn is_on(&self, switch: &Switch) -> bool {
+        !self.off.contains(switch)
+    }
+
+    /// Sets one switch.
+    pub fn set(&mut self, switch: Switch, setting: Setting) {
+        match setting {
+            Setting::On => {
+                self.off.remove(&switch);
+            }
+            Setting::Off => {
+                self.off.insert(switch);
+            }
+        }
+    }
+
+    /// Sets every switch one analyzer offers in one act.
+    pub fn set_analyzer(&mut self, board: &Switchboard, analyzer: &AnalyzerName, setting: Setting) {
+        for switch in board.switches_of(analyzer) {
+            self.set(switch.clone(), setting);
+        }
+    }
+
+    /// Sets one kind of result across every analyzer offering it, in one
+    /// act.
+    pub fn set_kind(&mut self, board: &Switchboard, kind: ResultKind, setting: Setting) {
+        for switch in board.switches().iter().filter(|switch| switch.kind == kind) {
+            self.set(switch.clone(), setting);
+        }
+    }
+
+    /// Whether one analyzer is wholly off: it offers at least one switch and
+    /// every one of them is off. With an analyzer wholly off the picture is
+    /// as if it had not run. An analyzer that offers nothing is never off.
+    #[must_use]
+    pub fn analyzer_is_off(&self, board: &Switchboard, analyzer: &AnalyzerName) -> bool {
+        board.switches_of(analyzer).next().is_some()
+            && board
+                .switches_of(analyzer)
+                .all(|switch| !self.is_on(switch))
+    }
+
     /// Scopes the picture to one boundary, or - with None - back to the
-    /// whole project. The frontier and the vocabulary stand either way: a
+    /// whole project. The frontier and the switches stand either way: a
     /// reader who scopes the picture keeps the cut they were reading it at.
     pub fn focus(&mut self, scope: Option<ElementId>) {
         self.scope = scope;
@@ -138,7 +355,7 @@ impl Cut {
 
     /// Opens one boundary, revealing exactly one layer: its direct
     /// contents, closed. Answers whether the cut changed: a boundary
-    /// already open, a stub, and one holding nothing the vocabulary shows
+    /// already open, a stub, and one holding nothing the switches let draw
     /// stay as they are.
     pub fn expand(&mut self, view: &BoundaryView, boundary: &ElementId) -> bool {
         if !view.openable.contains(boundary) {
@@ -231,28 +448,82 @@ impl Cut {
         }
         true
     }
+
+    /// Whether an element draws a box of its own wherever the frontier lets
+    /// it: always for a directory, a file, and a declaration no analyzer
+    /// read, and for any other declaration while its switch is on.
+    fn lets_draw(&self, element: &Element) -> bool {
+        Switch::of_element(element).is_none_or(|switch| self.is_on(&switch))
+    }
+
+    /// The dependencies of a graph taking part in the picture: those with
+    /// an origin switched on, and those with no origin at all.
+    fn dependencies_taking_part<'g>(&self, graph: &'g ArchitectureGraph) -> Vec<&'g Relation> {
+        graph
+            .relations()
+            .filter(|relation| relation.kind == RelationKind::DependsOn)
+            .filter(|relation| {
+                let origins = graph.origins(relation);
+                origins.is_empty()
+                    || origins
+                        .iter()
+                        .any(|origin| self.is_on(&Switch::of_origin(origin)))
+            })
+            .collect()
+    }
+
+    /// An element as its box draws: a directory carrying only the marks
+    /// switched on, anything else as the sources hold it.
+    fn as_drawn(&self, element: &Element) -> Element {
+        match element.kind() {
+            ElementKind::Directory => Element::directory(
+                element.id.clone(),
+                element.name().clone(),
+                element
+                    .marks()
+                    .iter()
+                    .filter(|mark| self.is_on(&Switch::of_mark(mark)))
+                    .cloned()
+                    .collect(),
+            ),
+            ElementKind::File | ElementKind::Module | ElementKind::Type | ElementKind::Function => {
+                element.clone()
+            }
+        }
+    }
 }
 
 /// An architecture viewed at boundary level.
 ///
-/// `graph` holds the boundary elements, the `Contains` nesting between them,
-/// and the rolled-up `DependsOn` edges. It is a plain [`ArchitectureGraph`],
-/// so planning and comparison apply to it unchanged.
+/// `graph` holds the boxes as they draw - a directory with the marks
+/// switched on - the `Contains` nesting between them, and the rolled-up
+/// `DependsOn` edges. It is a plain [`ArchitectureGraph`], so planning and
+/// comparison apply to it unchanged.
+///
+/// The name of every element of `graph` is the name its box draws with: for
+/// a folded box the names of its chain joined by `/`, top down, and for
+/// every other box its own name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundaryView {
     pub graph: ArchitectureGraph,
+    /// Every folded-away directory of the graph the view was cut from ->
+    /// the box that stands for it, which carries the id of the deepest
+    /// directory of its chain. It holds every chain of that graph, whether
+    /// its box draws in this view or not.
+    pub folded: BTreeMap<ElementId, ElementId>,
     /// Rolled-up `DependsOn` edge -> the concrete relations it aggregates.
     /// An edge that ends at a frame speaks about the frame's own code or the
     /// frame as a whole; the edges into its parts end at the parts.
     pub provenance: BTreeMap<Relation, BTreeSet<Relation>>,
-    /// Concrete `DependsOn` relations with an endpoint outside every
-    /// rendered boundary; they appear in no rolled-up edge.
+    /// Concrete `DependsOn` relations taking part in the picture with an
+    /// endpoint outside every drawn boundary; they appear in no rolled-up
+    /// edge.
     pub unscoped: BTreeSet<Relation>,
     /// The boundaries standing open: drawn, on the cut's frontier, and not
     /// a stub, so the picture shows their direct contents.
     pub open: BTreeSet<ElementId>,
     /// The boundaries the reader can open: drawn, closed, not a stub, and
-    /// holding something the vocabulary would show.
+    /// holding something the switches let draw.
     pub openable: BTreeSet<ElementId>,
     /// The partners standing at the border of a scoped picture, each whole
     /// and closed. They open to nothing: a reader looks inside one by
@@ -274,18 +545,24 @@ impl BoundaryView {
 
 /// Cuts `graph` where the cut asks for.
 pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryView, LensError> {
-    let parents = containment_parents(graph)?;
-    let scoped = Scoped::of(graph, &parents, cut.scope.as_ref());
+    let children = contained_children(graph);
+    let folding = Folding::of(graph, &containment_parents(graph)?, &children);
+    let parents = &folding.parents;
+    let dependencies = cut.dependencies_taking_part(graph);
+    let scoped = Scoped::of(graph, &folding, cut.scope.as_ref(), &dependencies);
     let root = scoped.as_ref().map(|scoped| scoped.root.clone());
 
     let mut contents_memo = BTreeMap::new();
     let mut visible = BTreeSet::new();
     for element in graph.elements() {
-        let shown = element.speaks_as(&cut.kinds).is_some()
+        if folding.folded.contains_key(&element.id) {
+            continue;
+        }
+        let shown = cut.lets_draw(element)
             && parents.get(&element.id).is_none_or(|parent| {
                 shows_contents(
                     graph,
-                    &parents,
+                    parents,
                     cut,
                     root.as_ref(),
                     &mut contents_memo,
@@ -301,31 +578,20 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
         }
     }
 
-    let children = contained_children(graph);
     let stubs = scoped
         .as_ref()
         .map(|scoped| scoped.stubs.clone())
         .unwrap_or_default();
-    let mut open = BTreeSet::new();
-    let mut openable = BTreeSet::new();
-    for id in &visible {
-        if stubs.contains(id) {
-            continue;
-        }
-        if cut.open.contains(id) {
-            open.insert(id.clone());
-        } else if reveals(graph, &children, &cut.kinds, id) {
-            openable.insert(id.clone());
-        }
-    }
+    let (open, openable) = frontier_of(graph, &children, cut, &visible, &stubs);
 
     let boundary_of = |id: &ElementId| -> Option<ElementId> {
+        let id = folding.box_of(id);
         // Outside the scope only the stubs stand, and every element behind
         // one attaches to the stub that stands for it.
         if let Some(scoped) = &scoped
             && !scoped.holds(id)
         {
-            return scoped.stub_of(&parents, id);
+            return scoped.stub_of(parents, id);
         }
         // The scoped boundary is always drawn, so a climb that starts
         // inside the scope never leaves it.
@@ -342,7 +608,8 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
     let mut view = ArchitectureGraph::new();
     for element in graph.elements() {
         if visible.contains(&element.id) {
-            view.add_element(element.clone())
+            let boxed = folding.boxes.get(&element.id).unwrap_or(element);
+            view.add_element(cut.as_drawn(boxed))
                 .expect("source elements are unique");
         }
     }
@@ -362,7 +629,7 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
     }
     // A scoped picture is about the scope, so the dependencies that reach
     // neither into nor out of it never enter the roll-up at all.
-    let concrete = graph.relations().filter(|relation| {
+    let concrete = dependencies.into_iter().filter(|relation| {
         scoped
             .as_ref()
             .is_none_or(|scoped| scoped.touches(relation))
@@ -370,7 +637,7 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
     let RolledUp {
         provenance,
         unscoped,
-    } = roll_up(concrete, &parents, boundary_of);
+    } = roll_up(concrete, graph, &folding, boundary_of);
 
     for relation in nesting.into_iter().chain(provenance.keys().cloned()) {
         view.add_relation(relation)?;
@@ -378,6 +645,7 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
 
     Ok(BoundaryView {
         graph: view,
+        folded: folding.folded,
         provenance,
         unscoped,
         open,
@@ -386,12 +654,33 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
     })
 }
 
+/// The boundaries of one picture standing open, and those the reader can
+/// open, out of the boxes it draws. A stub is neither.
+fn frontier_of(
+    graph: &ArchitectureGraph,
+    children: &BTreeMap<&ElementId, Vec<&ElementId>>,
+    cut: &Cut,
+    visible: &BTreeSet<ElementId>,
+    stubs: &BTreeSet<ElementId>,
+) -> (BTreeSet<ElementId>, BTreeSet<ElementId>) {
+    let mut open = BTreeSet::new();
+    let mut openable = BTreeSet::new();
+    for id in visible.difference(stubs) {
+        if cut.open.contains(id) {
+            open.insert(id.clone());
+        } else if reveals(graph, children, cut, id) {
+            openable.insert(id.clone());
+        }
+    }
+    (open, openable)
+}
+
 /// Whether a boundary's direct contents show: the boundary sits on the
 /// cut's frontier and its own place is exposed. A transparent boundary -
-/// one whose kind the vocabulary leaves out - passes the question up: it
-/// draws no box, so its contents stand wherever it stands. The scoped root
-/// bottoms the walk: it is the root frame of the picture, so only its own
-/// flag speaks and the frontier above it stays out of the answer.
+/// a declaration switched off - passes the question up: it draws no box, so
+/// its contents stand wherever it stands. The scoped root bottoms the walk:
+/// it is the root frame of the picture, so only its own flag speaks and the
+/// frontier above it stays out of the answer.
 fn shows_contents(
     graph: &ArchitectureGraph,
     parents: &BTreeMap<ElementId, ElementId>,
@@ -411,7 +700,7 @@ fn shows_contents(
             .is_none_or(|parent| shows_contents(graph, parents, cut, root, memo, parent));
         let rendered = graph
             .element(id)
-            .is_some_and(|element| element.speaks_as(&cut.kinds).is_some());
+            .is_some_and(|element| cut.lets_draw(element));
         if rendered {
             above && cut.open.contains(id)
         } else {
@@ -423,20 +712,20 @@ fn shows_contents(
 }
 
 /// Whether opening a boundary would put anything new in the picture: it
-/// holds an element of a rendered kind, directly or behind transparent
-/// intermediates alone. What sits behind a rendered child stays out of the
+/// holds an element the switches let draw, directly or behind transparent
+/// intermediates alone. What sits behind a drawn child stays out of the
 /// answer - that child arrives closed, and opening it is a step of its own.
 fn reveals(
     graph: &ArchitectureGraph,
     children: &BTreeMap<&ElementId, Vec<&ElementId>>,
-    kinds: &BTreeSet<ElementKind>,
+    cut: &Cut,
     id: &ElementId,
 ) -> bool {
     children.get(id).into_iter().flatten().any(|child| {
         let rendered = graph
             .element(child)
-            .is_some_and(|element| element.speaks_as(kinds).is_some());
-        rendered || reveals(graph, children, kinds, child)
+            .is_some_and(|element| cut.lets_draw(element));
+        rendered || reveals(graph, children, cut, child)
     })
 }
 
@@ -464,12 +753,125 @@ fn rendered_parents(graph: &ArchitectureGraph) -> BTreeMap<ElementId, ElementId>
         .collect()
 }
 
+/// How the directory chains of one graph fold, and the tree they leave: the
+/// containment tree with every folded-away directory taken out and its one
+/// child standing where it stood.
+struct Folding {
+    /// Every folded-away directory -> the deepest directory of its chain,
+    /// whose id the chain's box carries.
+    folded: BTreeMap<ElementId, ElementId>,
+    /// The box of every chain as the sources hold it, keyed by its id: a
+    /// directory named by the names of the whole chain joined by `/`, top
+    /// down, and carrying the marks of all of them.
+    boxes: BTreeMap<ElementId, Element>,
+    /// The containment parent of every element of the folded tree.
+    parents: BTreeMap<ElementId, ElementId>,
+}
+
+impl Folding {
+    /// `parents` is the containment of `graph`, known to be a tree, and
+    /// `children` its inverse.
+    fn of(
+        graph: &ArchitectureGraph,
+        parents: &BTreeMap<ElementId, ElementId>,
+        children: &BTreeMap<&ElementId, Vec<&ElementId>>,
+    ) -> Self {
+        let is_directory = |id: &ElementId| {
+            graph
+                .element(id)
+                .is_some_and(|element| element.kind() == ElementKind::Directory)
+        };
+        let root = ElementId::root();
+        // One step of folding: a directory, never the root, whose whole
+        // content is one directory.
+        let into: BTreeMap<&ElementId, &ElementId> = children
+            .iter()
+            .filter(|(upper, _)| ***upper != root && is_directory(upper))
+            .filter_map(|(upper, contents)| match contents.as_slice() {
+                [only] if is_directory(only) => Some((*upper, *only)),
+                _ => None,
+            })
+            .collect();
+
+        let mut folded = BTreeMap::new();
+        for upper in into.keys() {
+            let mut deepest = *upper;
+            while let Some(next) = into.get(deepest) {
+                deepest = *next;
+            }
+            folded.insert((*upper).clone(), deepest.clone());
+        }
+
+        let mut boxes = BTreeMap::new();
+        for deepest in folded.values().collect::<BTreeSet<_>>() {
+            let mut chain = vec![deepest];
+            let mut lowest = deepest;
+            while let Some(upper) = parents
+                .get(lowest)
+                .filter(|upper| folded.contains_key(*upper))
+            {
+                chain.push(upper);
+                lowest = upper;
+            }
+            let elements: Vec<&Element> = chain
+                .iter()
+                .rev()
+                .filter_map(|id| graph.element(id))
+                .collect();
+            let name = elements
+                .iter()
+                .map(|element| element.name().as_str())
+                .collect::<Vec<_>>()
+                .join("/");
+            let marks = elements
+                .iter()
+                .flat_map(|element| element.marks())
+                .cloned()
+                .collect();
+            boxes.insert(
+                deepest.clone(),
+                Element::directory(
+                    deepest.clone(),
+                    ElementName::new(name).expect("a chain of named directories has a name"),
+                    marks,
+                ),
+            );
+        }
+
+        let parents = parents
+            .iter()
+            .filter(|(child, _)| !folded.contains_key(*child))
+            .filter_map(|(child, parent)| {
+                let mut above = parent;
+                while folded.contains_key(above) {
+                    above = parents.get(above)?;
+                }
+                Some((child.clone(), above.clone()))
+            })
+            .collect();
+
+        Self {
+            folded,
+            boxes,
+            parents,
+        }
+    }
+
+    /// The element of the folded tree that stands for one element of the
+    /// graph: the box of its chain for a folded-away directory, and the
+    /// element itself for everything else.
+    fn box_of<'i>(&'i self, id: &'i ElementId) -> &'i ElementId {
+        self.folded.get(id).unwrap_or(id)
+    }
+}
+
 /// The picture one scope narrows to: the scoped boundary with everything
 /// inside it, and one closed stub per partner at its border.
 struct Scoped {
     /// The scoped boundary, which is the root frame of the picture.
     root: ElementId,
-    /// The root and everything containment-wise inside it.
+    /// The root and everything containment-wise inside it, together with
+    /// the folded-away directories of the root's own chain.
     inside: BTreeSet<ElementId>,
     /// The boundaries that contain the root. The picture draws none of them:
     /// they hold the root, so no box disjoint from it can stand for them.
@@ -479,19 +881,30 @@ struct Scoped {
 
 impl Scoped {
     /// What a cut scopes the picture to, and None while it scopes to nothing
-    /// or names an element this graph does not hold.
+    /// or names an element this graph does not hold. A scope naming a
+    /// folded-away directory is a scope on the box of its chain.
+    /// `dependencies` are the dependencies taking part in the picture; only
+    /// they make partners.
     fn of(
         graph: &ArchitectureGraph,
-        parents: &BTreeMap<ElementId, ElementId>,
+        folding: &Folding,
         scope: Option<&ElementId>,
+        dependencies: &[&Relation],
     ) -> Option<Self> {
-        let root = scope?.clone();
-        graph.element(&root)?;
+        let scope = scope?;
+        graph.element(scope)?;
+        let root = folding.box_of(scope).clone();
+        let parents = &folding.parents;
         let above = ancestors(parents, &root);
+        // A folded-away directory stands inside the scope wherever its box
+        // does.
         let inside = graph
             .elements()
             .map(|element| &element.id)
-            .filter(|id| **id == root || ancestors(parents, id).contains(&root))
+            .filter(|id| {
+                let at = folding.box_of(id);
+                *at == root || ancestors(parents, at).contains(&root)
+            })
             .cloned()
             .collect();
         let mut scoped = Self {
@@ -500,11 +913,10 @@ impl Scoped {
             above,
             stubs: BTreeSet::new(),
         };
-        scoped.stubs = graph
-            .relations()
-            .filter(|relation| relation.kind == RelationKind::DependsOn)
+        scoped.stubs = dependencies
+            .iter()
             .filter_map(|relation| scoped.partner(relation))
-            .filter_map(|partner| scoped.stub_of(parents, partner))
+            .filter_map(|partner| scoped.stub_of(parents, folding.box_of(partner)))
             .collect();
         Some(scoped)
     }
@@ -525,11 +937,11 @@ impl Scoped {
         }
     }
 
-    /// The stub one element outside the scope stands as: the topmost
-    /// boundary above it - itself, where nothing is above it - that does not
-    /// contain the scope. That is the largest box disjoint from the scope.
-    /// A boundary that contains the scope answers None: every box that would
-    /// stand for it would hold the picture's own root.
+    /// The stub one element of the folded tree outside the scope stands as:
+    /// the topmost boundary above it - itself, where nothing is above it -
+    /// that does not contain the scope. That is the largest box disjoint
+    /// from the scope. A boundary that contains the scope answers None:
+    /// every box that would stand for it would hold the picture's own root.
     fn stub_of(
         &self,
         parents: &BTreeMap<ElementId, ElementId>,
@@ -581,37 +993,43 @@ struct RolledUp {
     unscoped: BTreeSet<Relation>,
 }
 
-/// Rolls every concrete dependency up to the boundaries that carry it. The
-/// relations are what the picture is drawn from: a scoped picture hands over
-/// the ones that reach into its scope, and every other picture all of them.
+/// Rolls concrete dependencies up to the boundaries that carry them. The
+/// dependencies are what the picture is drawn from: the ones taking part in
+/// it, and in a scoped picture only those that reach into its scope.
 ///
-/// Each endpoint resolves to the nearest rendered boundary above it, leaf or
+/// Each endpoint resolves to the nearest drawn boundary above it, leaf or
 /// frame alike. A relation whose two resolved boundaries stand in
 /// containment - the same boundary, or one holding the other - is the outer
 /// boundary's internal wiring: a frame talking to its own part is
-/// implementation, not architecture, so the relation is dropped.
+/// implementation, not architecture, so the relation is dropped. The one
+/// relation kept is a dependency on the directory that draws as the frame
+/// around its start: it names the frame itself, not something inside it.
 fn roll_up<'r>(
-    relations: impl Iterator<Item = &'r Relation>,
-    parents: &BTreeMap<ElementId, ElementId>,
+    dependencies: impl Iterator<Item = &'r Relation>,
+    graph: &ArchitectureGraph,
+    folding: &Folding,
     boundary_of: impl Fn(&ElementId) -> Option<ElementId>,
 ) -> RolledUp {
+    let parents = &folding.parents;
     let mut rolled = RolledUp {
         provenance: BTreeMap::new(),
         unscoped: BTreeSet::new(),
     };
-    for relation in relations {
-        if relation.kind != RelationKind::DependsOn {
-            continue;
-        }
+    for relation in dependencies {
         let (Some(from), Some(to)) = (boundary_of(&relation.from), boundary_of(&relation.to))
         else {
             rolled.unscoped.insert(relation.clone());
             continue;
         };
-        if from == to
-            || ancestors(parents, &from).contains(&to)
-            || ancestors(parents, &to).contains(&from)
-        {
+        let frame_around_start = ancestors(parents, &from).contains(&to);
+        let names_its_frame = frame_around_start
+            && *folding.box_of(&relation.to) == to
+            && graph
+                .element(&relation.to)
+                .is_some_and(|element| element.kind() == ElementKind::Directory);
+        let inside_one_box =
+            from == to || frame_around_start || ancestors(parents, &to).contains(&from);
+        if inside_one_box && !names_its_frame {
             continue;
         }
         rolled
@@ -679,43 +1097,161 @@ pub enum LensError {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{Element, ElementName, SemanticKind, SubstrateKind};
+    use cutaway_architecture::{Colour, ElementName, MarkLabel, PackageName};
 
     use super::*;
 
-    fn element(id: &str, kind: SemanticKind) -> Element {
-        Element::semantic(
-            ElementId::new(id).unwrap(),
-            kind,
-            ElementName::new(id).unwrap(),
-        )
-    }
-
-    /// A place in the tree no language read a boundary out of.
-    fn directory(id: &str) -> Element {
-        Element::substrate(
-            ElementId::new(id).unwrap(),
-            SubstrateKind::Directory,
-            ElementName::new(id).unwrap(),
-            None,
-        )
-    }
+    const RUST: &str = "Rust";
+    const GO: &str = "Go";
 
     fn id(text: &str) -> ElementId {
         ElementId::new(text).unwrap()
     }
 
-    /// A cut with the named boundaries open and the default vocabulary.
+    fn ids<const N: usize>(texts: [&str; N]) -> BTreeSet<ElementId> {
+        texts.into_iter().map(id).collect()
+    }
+
+    fn analyzer(name: &str) -> AnalyzerName {
+        AnalyzerName::new(name).unwrap()
+    }
+
+    fn switch(analyzer_name: &str, kind: ResultKind) -> Switch {
+        Switch {
+            analyzer: analyzer(analyzer_name),
+            kind,
+        }
+    }
+
+    fn mark(analyzer_name: &str, package: &str) -> Mark {
+        Mark {
+            analyzer: analyzer(analyzer_name),
+            label: MarkLabel::new(format!("{analyzer_name} package")).unwrap(),
+            package: PackageName::new(package).unwrap(),
+            colour: Colour {
+                red: 0,
+                green: 0,
+                blue: 0,
+            },
+        }
+    }
+
+    /// The last segment of a path, or the name a declaration id ends in.
+    fn name_of(text: &str) -> ElementName {
+        ElementName::new(text.rsplit(['/', ':']).next().unwrap()).unwrap()
+    }
+
+    fn dependency(from: &str, to: &str) -> Relation {
+        Relation {
+            from: id(from),
+            to: id(to),
+            kind: RelationKind::DependsOn,
+        }
+    }
+
+    fn containment(from: &str, to: &str) -> Relation {
+        Relation {
+            from: id(from),
+            to: id(to),
+            kind: RelationKind::Contains,
+        }
+    }
+
+    fn add_inside(graph: &mut ArchitectureGraph, parent: &str, element: Element) {
+        let child = element.id.clone();
+        graph.add_element(element).unwrap();
+        graph
+            .add_relation(Relation {
+                from: id(parent),
+                to: child,
+                kind: RelationKind::Contains,
+            })
+            .unwrap();
+    }
+
+    fn add_marked_directory<const N: usize>(
+        graph: &mut ArchitectureGraph,
+        parent: &str,
+        path: &str,
+        marks: [Mark; N],
+    ) {
+        add_inside(
+            graph,
+            parent,
+            Element::directory(id(path), name_of(path), BTreeSet::from(marks)),
+        );
+    }
+
+    fn add_directory(graph: &mut ArchitectureGraph, parent: &str, path: &str) {
+        add_marked_directory(graph, parent, path, []);
+    }
+
+    fn add_file(graph: &mut ArchitectureGraph, parent: &str, path: &str) {
+        add_inside(graph, parent, Element::file(id(path), name_of(path), None));
+    }
+
+    /// A declaration the named analyzer read, or a plan added where None.
+    fn add_declaration(
+        graph: &mut ArchitectureGraph,
+        parent: &str,
+        text: &str,
+        kind: DeclarationKind,
+        analyzer_name: Option<&str>,
+    ) {
+        add_inside(
+            graph,
+            parent,
+            Element::declaration(id(text), name_of(text), kind, analyzer_name.map(analyzer)),
+        );
+    }
+
+    fn import(graph: &mut ArchitectureGraph, from: &str, to: &str, analyzer_name: &str) {
+        graph
+            .record_dependency(
+                id(from),
+                id(to),
+                DependencyOrigin {
+                    analyzer: analyzer(analyzer_name),
+                    kind: DependencyKind::Import,
+                },
+            )
+            .unwrap();
+    }
+
+    fn declare(graph: &mut ArchitectureGraph, from: &str, to: &str, analyzer_name: &str) {
+        graph
+            .record_dependency(
+                id(from),
+                id(to),
+                DependencyOrigin {
+                    analyzer: analyzer(analyzer_name),
+                    kind: DependencyKind::Declared,
+                },
+            )
+            .unwrap();
+    }
+
+    /// A fresh cut with the named boundaries opened as well.
     fn opened<const N: usize>(open: [&str; N]) -> Cut {
         let mut cut = Cut::whole();
-        cut.open = open.into_iter().map(id).collect();
+        cut.open.extend(open.into_iter().map(id));
         cut
     }
 
-    /// A cut scoped to one boundary, with the named boundaries open.
+    /// A cut scoped to one boundary, with the named boundaries opened.
     fn scoped<const N: usize>(scope: &str, open: [&str; N]) -> Cut {
         let mut cut = opened(open);
         cut.focus(Some(id(scope)));
+        cut
+    }
+
+    /// The cut switched off wholly: every switch the graph offers is off.
+    fn all_off<const N: usize>(graph: &ArchitectureGraph, open: [&str; N]) -> Cut {
+        let board = Switchboard::of(graph);
+        let mut cut = opened(open);
+        for analyzer in board.analyzers() {
+            cut.set_analyzer(&board, analyzer, Setting::Off);
+        }
         cut
     }
 
@@ -727,136 +1263,224 @@ mod tests {
             .collect()
     }
 
-    fn ids<const N: usize>(texts: [&str; N]) -> BTreeSet<ElementId> {
-        texts.into_iter().map(id).collect()
+    fn draws_edge(view: &BoundaryView, edge: &Relation) -> bool {
+        view.graph.relations().any(|relation| relation == edge)
     }
 
-    fn relation(from: &str, to: &str, kind: RelationKind) -> Relation {
-        Relation {
-            from: ElementId::new(from).unwrap(),
-            to: ElementId::new(to).unwrap(),
-            kind,
-        }
-    }
-
-    /// project ⊃ {package:a ⊃ {a/lib ⊃ a/util, a/beside},
-    ///            package:b ⊃ {b/lib, b/beside}}, with a/util depending on
-    /// b/lib. The two `beside` modules hold nothing and depend on nothing:
-    /// they stand beside the deeper modules as plain structure.
+    /// . ⊃ {a ⊃ {a/lib ⊃ a/lib/util.rs, a/beside.rs},
+    ///      b ⊃ {b/lib.rs, b/beside.rs}}
+    ///
+    /// a and b carry a Rust mark each, and a/lib/util.rs imports b/lib.rs.
+    /// The two beside files hold nothing and depend on nothing: they stand
+    /// beside the deeper entries as plain structure.
     fn fixture() -> ArchitectureGraph {
         let mut graph = ArchitectureGraph::new();
         graph
-            .add_element(element("project", SemanticKind::Project))
+            .add_element(Element::directory(
+                ElementId::root(),
+                name_of("."),
+                BTreeSet::new(),
+            ))
             .unwrap();
+        add_marked_directory(&mut graph, ".", "a", [mark(RUST, "a")]);
+        add_directory(&mut graph, "a", "a/lib");
+        add_file(&mut graph, "a/lib", "a/lib/util.rs");
+        add_file(&mut graph, "a", "a/beside.rs");
+        add_marked_directory(&mut graph, ".", "b", [mark(RUST, "b")]);
+        add_file(&mut graph, "b", "b/lib.rs");
+        add_file(&mut graph, "b", "b/beside.rs");
+        import(&mut graph, "a/lib/util.rs", "b/lib.rs", RUST);
         graph
-            .add_element(element("package:a", SemanticKind::Package))
-            .unwrap();
-        graph
-            .add_element(element("package:b", SemanticKind::Package))
-            .unwrap();
-        graph
-            .add_element(element("a/lib", SemanticKind::Module))
-            .unwrap();
-        graph
-            .add_element(element("a/util", SemanticKind::Module))
-            .unwrap();
-        graph
-            .add_element(element("a/beside", SemanticKind::Module))
-            .unwrap();
-        graph
-            .add_element(element("b/lib", SemanticKind::Module))
-            .unwrap();
-        graph
-            .add_element(element("b/beside", SemanticKind::Module))
-            .unwrap();
-        for (from, to) in [
-            ("project", "package:a"),
-            ("project", "package:b"),
-            ("package:a", "a/lib"),
-            ("package:a", "a/beside"),
-            ("a/lib", "a/util"),
-            ("package:b", "b/lib"),
-            ("package:b", "b/beside"),
+    }
+
+    /// The fixture with one Rust function written in each file of a.
+    fn fixture_with_items() -> ArchitectureGraph {
+        let mut graph = fixture();
+        for (file, item) in [
+            ("a/beside.rs", "a/beside.rs#function:near"),
+            ("a/lib/util.rs", "a/lib/util.rs#function:go"),
         ] {
-            graph
-                .add_relation(relation(from, to, RelationKind::Contains))
-                .unwrap();
+            add_declaration(
+                &mut graph,
+                file,
+                item,
+                DeclarationKind::Function,
+                Some(RUST),
+            );
         }
         graph
-            .add_relation(relation("a/util", "b/lib", RelationKind::DependsOn))
+    }
+
+    /// The fixture with a manifest in a declaring a dependency on b as a
+    /// whole.
+    fn fixture_with_a_manifest() -> ArchitectureGraph {
+        let mut graph = fixture();
+        add_file(&mut graph, "a", "a/Cargo.toml");
+        declare(&mut graph, "a/Cargo.toml", "b", RUST);
+        graph
+    }
+
+    /// The fixture with a method inside a type: `a/beside.rs` ⊃
+    /// `a/beside.rs#type:Config` ⊃ `a/beside.rs#function:Config::load`, the
+    /// method importing `b/lib.rs`.
+    fn fixture_with_a_method() -> ArchitectureGraph {
+        let mut graph = fixture();
+        add_declaration(
+            &mut graph,
+            "a/beside.rs",
+            "a/beside.rs#type:Config",
+            DeclarationKind::Type,
+            Some(RUST),
+        );
+        add_declaration(
+            &mut graph,
+            "a/beside.rs#type:Config",
+            "a/beside.rs#function:Config::load",
+            DeclarationKind::Function,
+            Some(RUST),
+        );
+        import(
+            &mut graph,
+            "a/beside.rs#function:Config::load",
+            "b/lib.rs",
+            RUST,
+        );
+        graph
+    }
+
+    /// The fixture with b/lib.rs holding a function and an inline module,
+    /// and a/lib/util.rs importing the function besides the file.
+    fn fixture_reaching_into_a_file() -> ArchitectureGraph {
+        let mut graph = fixture();
+        add_declaration(
+            &mut graph,
+            "b/lib.rs",
+            "b/lib.rs#function:go",
+            DeclarationKind::Function,
+            Some(RUST),
+        );
+        add_declaration(
+            &mut graph,
+            "b/lib.rs",
+            "b/lib.rs#module:inner",
+            DeclarationKind::Module,
+            Some(RUST),
+        );
+        import(&mut graph, "a/lib/util.rs", "b/lib.rs#function:go", RUST);
+        graph
+    }
+
+    /// The fixture with a directory beside a/lib, a function in b/lib.rs,
+    /// and a Go directory beside a and b:
+    ///
+    /// . ⊃ {a ⊃ {a/lib ⊃ a/lib/util.rs, a/beside.rs, a/other ⊃ a/other/deep.rs},
+    ///      b ⊃ {b/lib.rs ⊃ b/lib.rs#function:deep, b/beside.rs},
+    ///      c ⊃ c/lib.go}
+    ///
+    /// a/lib/util.rs imports b/lib.rs, b/lib.rs#function:deep and
+    /// a/other/deep.rs; c/lib.go imports a/lib/util.rs, read by Go; b/lib.rs
+    /// imports c/lib.go.
+    fn neighbourhood() -> ArchitectureGraph {
+        let mut graph = fixture();
+        add_directory(&mut graph, "a", "a/other");
+        add_file(&mut graph, "a/other", "a/other/deep.rs");
+        add_declaration(
+            &mut graph,
+            "b/lib.rs",
+            "b/lib.rs#function:deep",
+            DeclarationKind::Function,
+            Some(RUST),
+        );
+        add_marked_directory(&mut graph, ".", "c", [mark(GO, "c")]);
+        add_file(&mut graph, "c", "c/lib.go");
+        import(&mut graph, "a/lib/util.rs", "b/lib.rs#function:deep", RUST);
+        import(&mut graph, "a/lib/util.rs", "a/other/deep.rs", RUST);
+        import(&mut graph, "c/lib.go", "a/lib/util.rs", GO);
+        import(&mut graph, "b/lib.rs", "c/lib.go", RUST);
+        graph
+    }
+
+    /// The fixture with a Go type no file holds, importing b/lib.rs.
+    fn fixture_with_a_stray() -> ArchitectureGraph {
+        let mut graph = fixture();
+        graph
+            .add_element(Element::declaration(
+                id("stray.go#type:Stray"),
+                name_of("stray.go#type:Stray"),
+                DeclarationKind::Type,
+                Some(analyzer(GO)),
+            ))
             .unwrap();
+        import(&mut graph, "stray.go#type:Stray", "b/lib.rs", GO);
         graph
     }
 
     #[test]
-    fn module_dependencies_roll_up_to_their_packages() {
+    fn a_fresh_cut_opens_the_root_and_switches_nothing_off() {
+        let cut = Cut::whole();
+        assert_eq!(cut.open, BTreeSet::from([ElementId::root()]));
+        assert!(cut.off.is_empty());
+        assert_eq!(cut.scope, None);
+    }
+
+    #[test]
+    fn a_fresh_cut_draws_the_root_box_around_the_first_layer_of_the_tree() {
         let view = boundary_view(&fixture(), &Cut::whole()).unwrap();
-        let rolled = relation("package:a", "package:b", RelationKind::DependsOn);
-        assert!(view.graph.relations().any(|r| *r == rolled));
+        assert_eq!(drawn(&view), ids([".", "a", "b"]));
+        assert!(draws_edge(&view, &containment(".", "a")));
+        assert!(draws_edge(&view, &containment(".", "b")));
+    }
+
+    #[test]
+    fn dependencies_between_files_roll_up_to_the_closed_directories_holding_them() {
+        let view = boundary_view(&fixture(), &Cut::whole()).unwrap();
+        let rolled = dependency("a", "b");
+        assert!(draws_edge(&view, &rolled));
         assert_eq!(
             view.provenance[&rolled],
-            BTreeSet::from([relation("a/util", "b/lib", RelationKind::DependsOn)])
+            BTreeSet::from([dependency("a/lib/util.rs", "b/lib.rs")])
         );
     }
 
     #[test]
-    fn dependencies_within_one_boundary_disappear_from_the_view() {
+    fn dependencies_within_one_box_disappear_from_the_view() {
         let mut graph = fixture();
-        graph
-            .add_relation(relation("a/util", "a/lib", RelationKind::DependsOn))
-            .unwrap();
+        import(&mut graph, "a/lib/util.rs", "a/beside.rs", RUST);
         let view = boundary_view(&graph, &Cut::whole()).unwrap();
         assert_eq!(
             view.provenance.len(),
             1,
-            "only the cross-package edge remains"
+            "only the edge between the two directories remains"
         );
     }
 
     #[test]
-    fn the_project_stands_transparent_at_the_root() {
-        let view = boundary_view(&fixture(), &Cut::whole()).unwrap();
-        assert_eq!(drawn(&view), ids(["package:a", "package:b"]));
-        assert!(
-            view.graph
-                .relations()
-                .all(|r| r.kind != RelationKind::Contains),
-            "no box stands around the packages: the project is the picture itself"
-        );
-    }
-
-    #[test]
-    fn boundaries_nest_under_their_nearest_enclosing_boundary() {
-        let view = boundary_view(&fixture(), &opened(["package:a", "a/lib"])).unwrap();
-        let nested = relation("a/lib", "a/util", RelationKind::Contains);
-        let across = relation("package:a", "a/lib", RelationKind::Contains);
-        assert!(view.graph.relations().any(|r| *r == nested));
-        assert!(view.graph.relations().any(|r| *r == across));
+    fn boxes_nest_under_their_nearest_enclosing_box() {
+        let view = boundary_view(&fixture(), &opened(["a", "a/lib"])).unwrap();
+        assert!(draws_edge(&view, &containment("a/lib", "a/lib/util.rs")));
+        assert!(draws_edge(&view, &containment("a", "a/lib")));
     }
 
     #[test]
     fn a_frames_own_dependencies_attach_to_the_frame_itself() {
-        let mut graph = fixture();
-        graph
-            .add_relation(relation("a/lib", "b/lib", RelationKind::DependsOn))
-            .unwrap();
-        let view = boundary_view(&graph, &opened(["package:a", "a/lib", "package:b"])).unwrap();
+        let view = boundary_view(
+            &fixture_with_items(),
+            &opened(["a", "a/lib", "a/lib/util.rs", "b"]),
+        )
+        .unwrap();
 
-        let rolled = relation("a/lib", "b/lib", RelationKind::DependsOn);
-        assert!(view.graph.relations().any(|r| *r == rolled));
+        let rolled = dependency("a/lib/util.rs", "b/lib.rs");
+        assert!(draws_edge(&view, &rolled));
         assert_eq!(
             view.provenance[&rolled],
-            BTreeSet::from([relation("a/lib", "b/lib", RelationKind::DependsOn)])
+            BTreeSet::from([dependency("a/lib/util.rs", "b/lib.rs")])
         );
     }
 
     #[test]
     fn a_view_holds_no_elements_beyond_the_sources() {
-        let mut graph = fixture();
-        graph
-            .add_relation(relation("a/lib", "b/lib", RelationKind::DependsOn))
-            .unwrap();
-        let view = boundary_view(&graph, &opened(["package:a", "a/lib", "package:b"])).unwrap();
+        let graph = fixture_with_items();
+        let view = boundary_view(&graph, &opened(["a", "a/lib", "a/lib/util.rs", "b"])).unwrap();
 
         for element in view.graph.elements() {
             assert!(
@@ -869,542 +1493,654 @@ mod tests {
 
     #[test]
     fn a_dependency_from_a_frame_to_its_own_part_stays_inside_it() {
-        let mut graph = fixture();
-        graph
-            .add_relation(relation("a/lib", "a/util", RelationKind::DependsOn))
-            .unwrap();
-        let view = boundary_view(&graph, &opened(["package:a", "a/lib"])).unwrap();
+        let mut graph = fixture_with_items();
+        import(
+            &mut graph,
+            "a/lib/util.rs",
+            "a/lib/util.rs#function:go",
+            RUST,
+        );
+        let view = boundary_view(&graph, &opened(["a", "a/lib", "a/lib/util.rs"])).unwrap();
 
         assert!(
             !view
                 .provenance
-                .contains_key(&relation("a/lib", "a/util", RelationKind::DependsOn)),
+                .contains_key(&dependency("a/lib/util.rs", "a/lib/util.rs#function:go")),
             "a frame talking to its own part is implementation, not architecture"
         );
     }
 
     #[test]
     fn a_dependency_from_a_part_to_its_own_frame_stays_inside_it() {
-        let mut graph = fixture();
-        graph
-            .add_relation(relation("a/util", "a/lib", RelationKind::DependsOn))
-            .unwrap();
-        let view = boundary_view(&graph, &opened(["package:a", "a/lib"])).unwrap();
+        let mut graph = fixture_with_items();
+        import(
+            &mut graph,
+            "a/lib/util.rs#function:go",
+            "a/lib/util.rs",
+            RUST,
+        );
+        let view = boundary_view(&graph, &opened(["a", "a/lib", "a/lib/util.rs"])).unwrap();
 
-        assert!(!view.provenance.contains_key(&relation(
-            "a/util",
-            "a/lib",
-            RelationKind::DependsOn
-        )));
+        assert!(
+            !view
+                .provenance
+                .contains_key(&dependency("a/lib/util.rs#function:go", "a/lib/util.rs"))
+        );
     }
 
     #[test]
     fn a_dependency_naming_a_frame_as_a_whole_attaches_to_that_frame() {
-        let mut graph = fixture();
-        graph
-            .add_relation(relation("package:a", "package:b", RelationKind::DependsOn))
-            .unwrap();
-        let view = boundary_view(&graph, &opened(["package:a", "package:b"])).unwrap();
+        let view = boundary_view(&fixture_with_a_manifest(), &opened(["a", "b"])).unwrap();
 
-        let rolled = relation("package:a", "package:b", RelationKind::DependsOn);
+        let rolled = dependency("a/Cargo.toml", "b");
         assert!(
-            view.graph.relations().any(|r| *r == rolled),
-            "the frame takes the attachment like any other boundary"
+            draws_edge(&view, &rolled),
+            "the open frame takes the attachment like any other box"
         );
         assert_eq!(
             view.provenance[&rolled],
-            BTreeSet::from([relation("package:a", "package:b", RelationKind::DependsOn)])
+            BTreeSet::from([dependency("a/Cargo.toml", "b")])
+        );
+    }
+
+    #[test]
+    fn a_dependency_on_a_box_holds_whether_the_box_is_open_or_collapsed() {
+        let graph = fixture_with_a_manifest();
+        let edge = dependency("a/Cargo.toml", "b");
+
+        let open = boundary_view(&graph, &opened(["a", "b"])).unwrap();
+        assert!(
+            draws_edge(&open, &edge),
+            "an open frame takes the attachment on its border"
+        );
+
+        let collapsed = boundary_view(&graph, &opened(["a"])).unwrap();
+        assert!(
+            draws_edge(&collapsed, &edge),
+            "a collapsed directory is a single box, and the same edge holds"
         );
     }
 
     #[test]
     fn a_dependency_into_a_closed_frames_content_attaches_to_the_frame() {
-        let mut graph = fixture();
-        graph
-            .add_element(element("b/util", SemanticKind::Module))
-            .unwrap();
-        graph
-            .add_element(element("b/lib#function:go", SemanticKind::Function))
-            .unwrap();
-        for (from, to) in [("b/lib", "b/util"), ("b/lib", "b/lib#function:go")] {
-            graph
-                .add_relation(relation(from, to, RelationKind::Contains))
-                .unwrap();
-        }
-        graph
-            .add_relation(relation(
-                "a/util",
-                "b/lib#function:go",
-                RelationKind::DependsOn,
-            ))
-            .unwrap();
-        let view = boundary_view(&graph, &opened(["package:a", "a/lib", "package:b"])).unwrap();
-
-        let rolled = relation("a/util", "b/lib", RelationKind::DependsOn);
-        assert!(view.graph.relations().any(|r| *r == rolled));
-        assert_eq!(
-            view.provenance[&rolled],
-            BTreeSet::from([
-                relation("a/util", "b/lib", RelationKind::DependsOn),
-                relation("a/util", "b/lib#function:go", RelationKind::DependsOn),
-            ]),
-            "the dependency into the frame's content and the fixture's own \
-             dependency on the frame share the one edge into it"
-        );
-    }
-
-    #[test]
-    fn opening_a_module_shows_the_items_it_declares() {
-        let mut graph = fixture();
-        graph
-            .add_element(element("b/lib#type:Thing", SemanticKind::Type))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "b/lib",
-                "b/lib#type:Thing",
-                RelationKind::Contains,
-            ))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "a/util",
-                "b/lib#type:Thing",
-                RelationKind::DependsOn,
-            ))
-            .unwrap();
         let view = boundary_view(
-            &graph,
-            &opened(["package:a", "a/lib", "package:b", "b/lib"]),
+            &fixture_reaching_into_a_file(),
+            &opened(["a", "a/lib", "b"]),
         )
         .unwrap();
 
-        assert!(
-            view.graph
-                .element(&ElementId::new("b/lib#type:Thing").unwrap())
-                .is_some()
+        let rolled = dependency("a/lib/util.rs", "b/lib.rs");
+        assert!(draws_edge(&view, &rolled));
+        assert_eq!(
+            view.provenance[&rolled],
+            BTreeSet::from([
+                dependency("a/lib/util.rs", "b/lib.rs"),
+                dependency("a/lib/util.rs", "b/lib.rs#function:go"),
+            ]),
+            "the dependency into the file's content and the one on the file \
+             itself share the one edge into it"
         );
-        let edge = relation("a/util", "b/lib#type:Thing", RelationKind::DependsOn);
-        assert!(view.graph.relations().any(|r| *r == edge));
     }
 
     #[test]
-    fn a_dependency_outside_every_rendered_boundary_is_reported_as_unscoped() {
+    fn an_edge_into_a_frame_answers_for_its_own_code_and_the_frame_as_a_whole() {
+        let view = boundary_view(
+            &fixture_reaching_into_a_file(),
+            &opened(["a", "a/lib", "b"]),
+        )
+        .unwrap();
+
+        assert_eq!(
+            view.concrete_behind(&dependency("a/lib/util.rs", "b/lib.rs")),
+            BTreeSet::from([
+                dependency("a/lib/util.rs", "b/lib.rs"),
+                dependency("a/lib/util.rs", "b/lib.rs#function:go"),
+            ]),
+            "the dependency on the whole file and the one into its content \
+             answer as the one connection they draw as"
+        );
+    }
+
+    #[test]
+    fn opening_a_file_shows_the_declarations_written_in_it() {
         let mut graph = fixture();
-        graph
-            .add_element(element("stray", SemanticKind::Module))
-            .unwrap();
-        graph
-            .add_relation(relation("project", "stray", RelationKind::Contains))
-            .unwrap();
-        graph
-            .add_relation(relation("stray", "b/lib", RelationKind::DependsOn))
-            .unwrap();
+        add_declaration(
+            &mut graph,
+            "b/lib.rs",
+            "b/lib.rs#type:Thing",
+            DeclarationKind::Type,
+            Some(RUST),
+        );
+        import(&mut graph, "a/lib/util.rs", "b/lib.rs#type:Thing", RUST);
+        let view = boundary_view(&graph, &opened(["a", "a/lib", "b", "b/lib.rs"])).unwrap();
+
+        assert!(view.graph.element(&id("b/lib.rs#type:Thing")).is_some());
+        assert!(draws_edge(
+            &view,
+            &dependency("a/lib/util.rs", "b/lib.rs#type:Thing")
+        ));
+    }
+
+    #[test]
+    fn a_dependency_outside_every_drawn_box_is_reported_as_unscoped() {
         let mut cut = Cut::whole();
-        // Without modules in the vocabulary the stray module has no rendered
-        // boundary above it at all; the packaged ones climb to their
-        // packages.
-        cut.kinds.remove(&ElementKind::Module);
-        let view = boundary_view(&graph, &cut).unwrap();
+        cut.set(switch(GO, ResultKind::Types), Setting::Off);
+        let view = boundary_view(&fixture_with_a_stray(), &cut).unwrap();
+
         assert_eq!(
             view.unscoped,
-            BTreeSet::from([relation("stray", "b/lib", RelationKind::DependsOn)])
+            BTreeSet::from([dependency("stray.go#type:Stray", "b/lib.rs")]),
+            "the switched-off type stands in no drawn box at all"
         );
     }
 
-    /// The fixture with one function declared inside each module of
-    /// package:a.
-    fn fixture_with_items() -> ArchitectureGraph {
-        let mut graph = fixture();
-        for (module, item) in [
-            ("a/lib", "a/lib#function:near"),
-            ("a/util", "a/util#function:go"),
-        ] {
-            graph
-                .add_element(element(item, SemanticKind::Function))
-                .unwrap();
-            graph
-                .add_relation(relation(module, item, RelationKind::Contains))
-                .unwrap();
-        }
-        graph
-    }
-
     #[test]
-    fn expanding_a_boundary_opens_exactly_one_layer() {
+    fn expanding_a_box_opens_exactly_one_layer() {
         let graph = fixture_with_items();
         let mut cut = Cut::whole();
 
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(cut.expand(&view, &id("package:a")));
+        assert!(cut.expand(&view, &id("a")));
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(view.graph.element(&id("a/lib")).is_some());
         assert!(
-            view.graph.element(&id("a/util")).is_none(),
+            view.graph.element(&id("a/lib/util.rs")).is_none(),
             "the children arrive closed; opening each is a step of its own"
         );
         assert!(
-            view.graph.element(&id("b/lib")).is_none(),
-            "the package beside it stays whole"
+            view.graph.element(&id("b/lib.rs")).is_none(),
+            "the directory beside it stays whole"
         );
 
         assert!(cut.expand(&view, &id("a/lib")));
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(view.graph.element(&id("a/util")).is_some());
-        assert!(view.graph.element(&id("a/lib#function:near")).is_some());
+        assert!(view.graph.element(&id("a/lib/util.rs")).is_some());
+        assert!(
+            view.graph
+                .element(&id("a/lib/util.rs#function:go"))
+                .is_none()
+        );
         assert!(
             !cut.expand(&view, &id("a/lib")),
-            "an open boundary opens no further"
+            "an open box opens no further"
         );
     }
 
     #[test]
-    fn a_closed_boundary_stands_as_a_single_box_beside_open_ones() {
-        let view = boundary_view(&fixture(), &opened(["package:b"])).unwrap();
+    fn a_closed_box_stands_as_a_single_box_beside_open_ones() {
+        let view = boundary_view(&fixture(), &opened(["b"])).unwrap();
 
         assert!(view.graph.element(&id("a/lib")).is_none());
         assert!(
-            view.graph.element(&id("b/lib")).is_some(),
-            "the package beside it keeps its contents"
+            view.graph.element(&id("b/lib.rs")).is_some(),
+            "the directory beside it keeps its contents"
         );
-        let rolled = relation("package:a", "b/lib", RelationKind::DependsOn);
-        assert!(view.graph.relations().any(|r| *r == rolled));
+        assert!(draws_edge(&view, &dependency("a", "b/lib.rs")));
     }
 
     #[test]
-    fn an_open_flag_under_a_closed_boundary_leaves_its_contents_hidden() {
+    fn an_open_flag_under_a_closed_box_leaves_its_contents_hidden() {
         let view = boundary_view(&fixture_with_items(), &opened(["a/lib"])).unwrap();
 
         assert!(view.graph.element(&id("a/lib")).is_none());
         assert!(
-            view.graph.element(&id("a/util")).is_none(),
-            "nothing below a closed boundary reaches the picture"
+            view.graph.element(&id("a/lib/util.rs")).is_none(),
+            "nothing below a closed box reaches the picture"
         );
-        assert!(view.graph.element(&id("a/lib#function:near")).is_none());
+        assert!(
+            view.graph
+                .element(&id("a/lib/util.rs#function:go"))
+                .is_none()
+        );
     }
 
     #[test]
-    fn reopening_a_boundary_restores_the_openings_made_inside_it() {
+    fn reopening_a_box_restores_the_openings_made_inside_it() {
         let graph = fixture();
         let mut cut = Cut::whole();
 
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(cut.expand(&view, &id("package:a")));
+        assert!(cut.expand(&view, &id("a")));
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(cut.expand(&view, &id("a/lib")));
 
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(cut.collapse(&view, &id("package:a")));
+        assert!(cut.collapse(&view, &id("a")));
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(view.graph.element(&id("a/lib")).is_none());
 
-        assert!(cut.expand(&view, &id("package:a")));
+        assert!(cut.expand(&view, &id("a")));
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(
-            view.graph.element(&id("a/util")).is_some(),
+            view.graph.element(&id("a/lib/util.rs")).is_some(),
             "the flag on a/lib stayed latent through the closing"
         );
     }
 
     #[test]
-    fn edges_reattach_to_the_boundaries_the_reader_opens() {
+    fn edges_reattach_to_the_boxes_the_reader_opens() {
         let mut graph = fixture();
-        graph
-            .add_element(element("package:c", SemanticKind::Package))
-            .unwrap();
-        graph
-            .add_element(element("c/util", SemanticKind::Module))
-            .unwrap();
-        for (from, to) in [("project", "package:c"), ("package:c", "c/util")] {
-            graph
-                .add_relation(relation(from, to, RelationKind::Contains))
-                .unwrap();
-        }
-        graph
-            .add_relation(relation("c/util", "b/lib", RelationKind::DependsOn))
-            .unwrap();
+        add_directory(&mut graph, ".", "c");
+        add_file(&mut graph, "c", "c/util.rs");
+        import(&mut graph, "c/util.rs", "b/lib.rs", RUST);
 
-        let view = boundary_view(&graph, &opened(["package:a", "a/lib"])).unwrap();
+        let view = boundary_view(&graph, &opened(["a", "a/lib"])).unwrap();
 
-        let exposed = relation("a/util", "package:b", RelationKind::DependsOn);
         assert_eq!(
-            view.provenance[&exposed],
-            BTreeSet::from([relation("a/util", "b/lib", RelationKind::DependsOn)]),
-            "the opened package answers with the module the dependency leaves"
+            view.provenance[&dependency("a/lib/util.rs", "b")],
+            BTreeSet::from([dependency("a/lib/util.rs", "b/lib.rs")]),
+            "the opened directory answers with the file the dependency leaves"
         );
-        let rolled = relation("package:c", "package:b", RelationKind::DependsOn);
         assert_eq!(
-            view.provenance[&rolled],
-            BTreeSet::from([relation("c/util", "b/lib", RelationKind::DependsOn)]),
-            "the same dependency stays rolled up in the package beside it"
+            view.provenance[&dependency("c", "b")],
+            BTreeSet::from([dependency("c/util.rs", "b/lib.rs")]),
+            "the same kind of dependency stays rolled up in the directory beside it"
         );
-    }
-
-    #[test]
-    fn a_dependency_on_a_boundary_holds_whether_the_boundary_is_open_or_collapsed() {
-        let mut graph = fixture();
-        graph
-            .add_relation(relation("package:a", "package:b", RelationKind::DependsOn))
-            .unwrap();
-        let edge = relation("package:a", "package:b", RelationKind::DependsOn);
-
-        let open = boundary_view(&graph, &opened(["package:a", "package:b"])).unwrap();
-        assert!(
-            open.graph.relations().any(|r| *r == edge),
-            "an open frame takes the attachment on its border"
-        );
-
-        let collapsed = boundary_view(&graph, &opened(["package:a"])).unwrap();
-        assert!(
-            collapsed.graph.relations().any(|r| *r == edge),
-            "a collapsed package is a single box, and the same edge holds"
-        );
-    }
-
-    #[test]
-    fn hiding_functions_reattaches_their_connections_to_the_module() {
-        let mut graph = fixture();
-        graph
-            .add_element(element("b/lib#function:go", SemanticKind::Function))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "b/lib",
-                "b/lib#function:go",
-                RelationKind::Contains,
-            ))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "a/util",
-                "b/lib#function:go",
-                RelationKind::DependsOn,
-            ))
-            .unwrap();
-        let mut cut = opened(["package:a", "a/lib", "package:b", "b/lib"]);
-        cut.kinds.remove(&ElementKind::Function);
-        let view = boundary_view(&graph, &cut).unwrap();
-
-        assert!(view.graph.element(&id("b/lib#function:go")).is_none());
-        let edge = relation("a/util", "b/lib", RelationKind::DependsOn);
-        assert!(
-            view.provenance[&edge].contains(&relation(
-                "a/util",
-                "b/lib#function:go",
-                RelationKind::DependsOn
-            )),
-            "the dependency into the hidden function speaks through its module"
-        );
-    }
-
-    #[test]
-    fn hiding_modules_pools_their_types_in_the_package() {
-        let mut graph = fixture();
-        graph
-            .add_element(element("a/lib#type:One", SemanticKind::Type))
-            .unwrap();
-        graph
-            .add_element(element("a/beside#type:Two", SemanticKind::Type))
-            .unwrap();
-        for (module, item) in [
-            ("a/lib", "a/lib#type:One"),
-            ("a/beside", "a/beside#type:Two"),
-        ] {
-            graph
-                .add_relation(relation(module, item, RelationKind::Contains))
-                .unwrap();
-        }
-        graph
-            .add_relation(relation(
-                "a/lib#type:One",
-                "a/beside#type:Two",
-                RelationKind::DependsOn,
-            ))
-            .unwrap();
-        let mut cut = opened(["package:a"]);
-        cut.kinds.remove(&ElementKind::Module);
-        let view = boundary_view(&graph, &cut).unwrap();
-
-        for item in ["a/lib#type:One", "a/beside#type:Two"] {
-            assert!(view.graph.element(&id(item)).is_some());
-            let hoisted = relation("package:a", item, RelationKind::Contains);
-            assert!(
-                view.graph.relations().any(|r| *r == hoisted),
-                "{item} hoists past its transparent module into the package"
-            );
-        }
-        let edge = relation(
-            "a/lib#type:One",
-            "a/beside#type:Two",
-            RelationKind::DependsOn,
-        );
-        assert!(
-            view.graph.relations().any(|r| *r == edge),
-            "what passed between sibling modules now passes between their types"
-        );
-    }
-
-    /// The fixture with a directory inside package:a grouping two modules:
-    /// package:a ⊃ a/dir ⊃ {a/dir/one, a/dir/two}.
-    fn fixture_with_a_directory() -> ArchitectureGraph {
-        let mut graph = fixture();
-        graph.add_element(directory("a/dir")).unwrap();
-        for module in ["a/dir/one", "a/dir/two"] {
-            graph
-                .add_element(element(module, SemanticKind::Module))
-                .unwrap();
-        }
-        for (from, to) in [
-            ("package:a", "a/dir"),
-            ("a/dir", "a/dir/one"),
-            ("a/dir", "a/dir/two"),
-        ] {
-            graph
-                .add_relation(relation(from, to, RelationKind::Contains))
-                .unwrap();
-        }
-        graph
-    }
-
-    #[test]
-    fn hiding_directories_pools_their_modules_in_the_package() {
-        let graph = fixture_with_a_directory();
-        let mut cut = opened(["package:a"]);
-        cut.kinds.remove(&ElementKind::Directory);
-        let view = boundary_view(&graph, &cut).unwrap();
-
-        assert!(view.graph.element(&id("a/dir")).is_none());
-        for module in ["a/dir/one", "a/dir/two"] {
-            let hoisted = relation("package:a", module, RelationKind::Contains);
-            assert!(
-                view.graph.relations().any(|r| *r == hoisted),
-                "{module} hoists past its transparent directory into the package"
-            );
-        }
-    }
-
-    #[test]
-    fn a_directory_opens_one_layer_like_any_other_boundary() {
-        let graph = fixture_with_a_directory();
-        let mut cut = opened(["package:a"]);
-        let view = boundary_view(&graph, &cut).unwrap();
-
-        assert!(view.graph.element(&id("a/dir")).is_some());
-        assert!(
-            view.graph.element(&id("a/dir/one")).is_none(),
-            "a directory arrives closed, as every boundary does"
-        );
-
-        assert!(cut.expand(&view, &id("a/dir")));
-        let view = boundary_view(&graph, &cut).unwrap();
-        assert!(view.graph.element(&id("a/dir/one")).is_some());
-        assert!(view.graph.element(&id("a/dir/two")).is_some());
-    }
-
-    /// The fixture with a method inside a type: `a/lib` ⊃ `a/lib#type:Config`
-    /// ⊃ `a/lib#function:Config::load`, the method depending on `b/lib`.
-    fn fixture_with_a_method() -> ArchitectureGraph {
-        let mut graph = fixture();
-        graph
-            .add_element(element("a/lib#type:Config", SemanticKind::Type))
-            .unwrap();
-        graph
-            .add_element(element(
-                "a/lib#function:Config::load",
-                SemanticKind::Function,
-            ))
-            .unwrap();
-        for (from, to, kind) in [
-            ("a/lib", "a/lib#type:Config", RelationKind::Contains),
-            (
-                "a/lib#type:Config",
-                "a/lib#function:Config::load",
-                RelationKind::Contains,
-            ),
-            (
-                "a/lib#function:Config::load",
-                "b/lib",
-                RelationKind::DependsOn,
-            ),
-        ] {
-            graph.add_relation(relation(from, to, kind)).unwrap();
-        }
-        graph
     }
 
     #[test]
     fn opening_a_type_reveals_its_methods_one_layer_down() {
         let graph = fixture_with_a_method();
-        let mut cut = opened(["package:a", "a/lib"]);
+        let mut cut = opened(["a", "a/beside.rs"]);
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(view.graph.element(&id("a/lib#type:Config")).is_some());
+        assert!(view.graph.element(&id("a/beside.rs#type:Config")).is_some());
         assert!(
             view.graph
-                .element(&id("a/lib#function:Config::load"))
+                .element(&id("a/beside.rs#function:Config::load"))
                 .is_none(),
-            "a type with methods arrives closed, as every boundary does"
+            "a type with methods arrives closed, as every box does"
         );
 
-        assert!(cut.expand(&view, &id("a/lib#type:Config")));
+        assert!(cut.expand(&view, &id("a/beside.rs#type:Config")));
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(
             view.graph
-                .element(&id("a/lib#function:Config::load"))
+                .element(&id("a/beside.rs#function:Config::load"))
                 .is_some()
         );
     }
 
     #[test]
-    fn hiding_functions_pools_a_methods_connections_in_its_type() {
-        let graph = fixture_with_a_method();
-        let mut cut = opened(["package:a", "a/lib", "a/lib#type:Config", "package:b"]);
-        cut.kinds.remove(&ElementKind::Function);
-        let view = boundary_view(&graph, &cut).unwrap();
+    fn switching_functions_off_reattaches_their_dependencies_to_the_file() {
+        let mut cut = opened(["a", "a/lib", "b", "b/lib.rs"]);
+        cut.set(switch(RUST, ResultKind::Functions), Setting::Off);
+        let view = boundary_view(&fixture_reaching_into_a_file(), &cut).unwrap();
+
+        assert!(view.graph.element(&id("b/lib.rs#function:go")).is_none());
+        assert!(
+            view.provenance[&dependency("a/lib/util.rs", "b/lib.rs")]
+                .contains(&dependency("a/lib/util.rs", "b/lib.rs#function:go")),
+            "the dependency into the switched-off function speaks through its file"
+        );
+    }
+
+    #[test]
+    fn switching_functions_off_pools_a_methods_dependencies_in_its_type() {
+        let mut cut = opened(["a", "a/beside.rs", "a/beside.rs#type:Config"]);
+        cut.set(switch(RUST, ResultKind::Functions), Setting::Off);
+        let view = boundary_view(&fixture_with_a_method(), &cut).unwrap();
 
         assert!(
             view.graph
-                .element(&id("a/lib#function:Config::load"))
+                .element(&id("a/beside.rs#function:Config::load"))
                 .is_none()
         );
-        let rolled = relation("a/lib#type:Config", "b/lib", RelationKind::DependsOn);
+        let rolled = dependency("a/beside.rs#type:Config", "b");
         assert!(
-            view.graph.relations().any(|r| *r == rolled),
-            "the hidden method hands its connection to the type that holds it"
+            draws_edge(&view, &rolled),
+            "the switched-off method hands its dependency to the type that holds it"
         );
         assert_eq!(
             view.provenance[&rolled],
-            BTreeSet::from([relation(
-                "a/lib#function:Config::load",
-                "b/lib",
-                RelationKind::DependsOn
-            )])
+            BTreeSet::from([dependency("a/beside.rs#function:Config::load", "b/lib.rs")])
         );
     }
 
     #[test]
-    fn a_boundary_holding_nothing_the_vocabulary_shows_cannot_open() {
+    fn switching_types_off_stands_a_types_methods_directly_in_the_file() {
+        let mut cut = opened(["a", "a/beside.rs"]);
+        cut.set(switch(RUST, ResultKind::Types), Setting::Off);
+        let view = boundary_view(&fixture_with_a_method(), &cut).unwrap();
+
+        assert!(view.graph.element(&id("a/beside.rs#type:Config")).is_none());
+        assert!(draws_edge(
+            &view,
+            &containment("a/beside.rs", "a/beside.rs#function:Config::load")
+        ));
+        assert_eq!(
+            view.provenance[&dependency("a/beside.rs#function:Config::load", "b")],
+            BTreeSet::from([dependency("a/beside.rs#function:Config::load", "b/lib.rs")]),
+            "the method keeps its own arrow"
+        );
+    }
+
+    #[test]
+    fn switching_modules_off_pools_their_declarations_in_the_file() {
+        let mut graph = fixture();
+        for (module, item) in [
+            ("a/beside.rs#module:one", "a/beside.rs#type:one::One"),
+            ("a/beside.rs#module:two", "a/beside.rs#type:two::Two"),
+        ] {
+            add_declaration(
+                &mut graph,
+                "a/beside.rs",
+                module,
+                DeclarationKind::Module,
+                Some(RUST),
+            );
+            add_declaration(&mut graph, module, item, DeclarationKind::Type, Some(RUST));
+        }
+        import(
+            &mut graph,
+            "a/beside.rs#type:one::One",
+            "a/beside.rs#type:two::Two",
+            RUST,
+        );
+        let mut cut = opened(["a", "a/beside.rs"]);
+        cut.set(switch(RUST, ResultKind::Modules), Setting::Off);
+        let view = boundary_view(&graph, &cut).unwrap();
+
+        for item in ["a/beside.rs#type:one::One", "a/beside.rs#type:two::Two"] {
+            assert!(
+                draws_edge(&view, &containment("a/beside.rs", item)),
+                "{item} stands past its switched-off module in the file"
+            );
+        }
+        assert!(
+            draws_edge(
+                &view,
+                &dependency("a/beside.rs#type:one::One", "a/beside.rs#type:two::Two")
+            ),
+            "what passed between the two modules passes between their types"
+        );
+    }
+
+    #[test]
+    fn a_declaration_no_analyzer_read_draws_whatever_is_switched_off() {
+        let mut graph = fixture_with_items();
+        add_declaration(
+            &mut graph,
+            "b/lib.rs",
+            "b/lib.rs#function:planned",
+            DeclarationKind::Function,
+            None,
+        );
+        let view = boundary_view(&graph, &all_off(&graph, ["b", "b/lib.rs"])).unwrap();
+
+        assert!(
+            view.graph
+                .element(&id("b/lib.rs#function:planned"))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn directories_and_files_draw_with_every_switch_off() {
         let graph = fixture_with_items();
-        let mut cut = opened(["package:a", "a/lib"]);
-        cut.kinds.remove(&ElementKind::Function);
+        let view = boundary_view(&graph, &all_off(&graph, ["a", "a/lib", "b"])).unwrap();
+
+        assert_eq!(
+            drawn(&view),
+            ids([
+                ".",
+                "a",
+                "a/lib",
+                "a/lib/util.rs",
+                "a/beside.rs",
+                "b",
+                "b/lib.rs",
+                "b/beside.rs",
+            ])
+        );
+    }
+
+    #[test]
+    fn a_dependency_with_one_of_two_origins_off_still_draws() {
+        let mut graph = fixture();
+        import(&mut graph, "a/lib/util.rs", "b/lib.rs", GO);
+        let mut cut = Cut::whole();
+        cut.set(switch(RUST, ResultKind::Imports), Setting::Off);
+        let view = boundary_view(&graph, &cut).unwrap();
+
+        assert_eq!(
+            view.provenance[&dependency("a", "b")],
+            BTreeSet::from([dependency("a/lib/util.rs", "b/lib.rs")])
+        );
+    }
+
+    #[test]
+    fn a_dependency_with_every_origin_off_leaves_the_roll_up() {
+        let mut cut = Cut::whole();
+        cut.set(switch(RUST, ResultKind::Imports), Setting::Off);
+        let view = boundary_view(&fixture(), &cut).unwrap();
+
+        assert!(view.provenance.is_empty());
+        assert!(
+            view.graph
+                .relations()
+                .all(|relation| relation.kind != RelationKind::DependsOn)
+        );
+    }
+
+    #[test]
+    fn a_dependency_with_every_origin_off_is_not_reported_as_unscoped() {
+        let mut cut = Cut::whole();
+        cut.set(switch(GO, ResultKind::Types), Setting::Off);
+        cut.set(switch(GO, ResultKind::Imports), Setting::Off);
+        let view = boundary_view(&fixture_with_a_stray(), &cut).unwrap();
+
+        assert!(view.unscoped.is_empty());
+    }
+
+    #[test]
+    fn a_dependency_with_every_origin_off_makes_no_partner_stub() {
+        let mut cut = scoped("a/lib/util.rs", []);
+        cut.set(switch(GO, ResultKind::Imports), Setting::Off);
+        let view = boundary_view(&neighbourhood(), &cut).unwrap();
+
+        assert_eq!(view.stubs, ids(["a/other", "b"]));
+        assert_eq!(drawn(&view), ids(["a/lib/util.rs", "a/other", "b"]));
+    }
+
+    #[test]
+    fn a_dependency_without_origin_draws_whatever_is_switched_off() {
+        let mut graph = fixture();
+        graph
+            .add_relation(dependency("a/beside.rs", "b/beside.rs"))
+            .unwrap();
+        let view = boundary_view(&graph, &all_off(&graph, [])).unwrap();
+
+        assert_eq!(
+            view.provenance,
+            BTreeMap::from([(
+                dependency("a", "b"),
+                BTreeSet::from([dependency("a/beside.rs", "b/beside.rs")])
+            )]),
+            "the plan's dependency draws, and the switched-off import does not"
+        );
+    }
+
+    #[test]
+    fn a_switched_off_mark_leaves_the_views_element() {
+        let mut graph = fixture();
+        add_marked_directory(
+            &mut graph,
+            ".",
+            "both",
+            [mark(RUST, "both"), mark(GO, "both")],
+        );
+        let mut cut = Cut::whole();
+        cut.set(switch(RUST, ResultKind::Marks), Setting::Off);
+        let view = boundary_view(&graph, &cut).unwrap();
+
+        let both = view.graph.element(&id("both")).unwrap();
+        assert_eq!(both.marks(), &BTreeSet::from([mark(GO, "both")]));
+        assert_eq!(both.name(), &name_of("both"));
+        assert!(view.graph.element(&id("a")).unwrap().marks().is_empty());
+    }
+
+    /// The fixture holding results of two analyzers: Rust marks, imports,
+    /// declared dependencies and types, and Go functions, besides a
+    /// declaration and a dependency a plan added.
+    fn fixture_of_two_analyzers() -> ArchitectureGraph {
+        let mut graph = fixture_with_a_manifest();
+        add_declaration(
+            &mut graph,
+            "b/lib.rs",
+            "b/lib.rs#type:Thing",
+            DeclarationKind::Type,
+            Some(RUST),
+        );
+        add_declaration(
+            &mut graph,
+            "a/beside.rs",
+            "a/beside.rs#function:run",
+            DeclarationKind::Function,
+            Some(GO),
+        );
+        add_declaration(
+            &mut graph,
+            "b/beside.rs",
+            "b/beside.rs#function:planned",
+            DeclarationKind::Function,
+            None,
+        );
+        graph
+            .add_relation(dependency("a/beside.rs", "b/beside.rs"))
+            .unwrap();
+        graph
+    }
+
+    #[test]
+    fn the_offered_switches_are_exactly_the_pairs_the_graph_holds() {
+        let board = Switchboard::of(&fixture_of_two_analyzers());
+
+        assert_eq!(
+            board.switches(),
+            &BTreeSet::from([
+                switch(RUST, ResultKind::Marks),
+                switch(RUST, ResultKind::DeclaredDependencies),
+                switch(RUST, ResultKind::Imports),
+                switch(RUST, ResultKind::Types),
+                switch(GO, ResultKind::Functions),
+            ])
+        );
+        assert_eq!(
+            board.analyzers(),
+            BTreeSet::from([&analyzer(GO), &analyzer(RUST)])
+        );
+    }
+
+    #[test]
+    fn a_result_stands_under_the_switch_of_its_analyzer_and_kind() {
+        let graph = fixture_of_two_analyzers();
+        let element = |text: &str| graph.element(&id(text)).unwrap();
+
+        assert_eq!(
+            Switch::of_element(element("a/beside.rs#function:run")),
+            Some(switch(GO, ResultKind::Functions))
+        );
+        assert_eq!(
+            Switch::of_element(element("b/beside.rs#function:planned")),
+            None
+        );
+        assert_eq!(Switch::of_element(element("b")), None);
+        assert_eq!(Switch::of_element(element("b/lib.rs")), None);
+        assert_eq!(
+            Switch::of_mark(&mark(GO, "c")),
+            switch(GO, ResultKind::Marks)
+        );
+        assert_eq!(
+            Switch::of_origin(&DependencyOrigin {
+                analyzer: analyzer(RUST),
+                kind: DependencyKind::Declared,
+            }),
+            switch(RUST, ResultKind::DeclaredDependencies)
+        );
+    }
+
+    #[test]
+    fn a_whole_analyzer_switches_in_one_act() {
+        let board = Switchboard::of(&fixture_of_two_analyzers());
+        let mut cut = Cut::whole();
+
+        cut.set_analyzer(&board, &analyzer(RUST), Setting::Off);
+        assert_eq!(
+            cut.off,
+            board
+                .switches_of(&analyzer(RUST))
+                .cloned()
+                .collect::<BTreeSet<_>>()
+        );
+        assert!(cut.is_on(&switch(GO, ResultKind::Functions)));
+
+        cut.set_analyzer(&board, &analyzer(RUST), Setting::On);
+        assert!(cut.off.is_empty());
+    }
+
+    #[test]
+    fn a_kind_switches_across_every_analyzer_in_one_act() {
+        let mut graph = fixture();
+        import(&mut graph, "a/lib/util.rs", "b/lib.rs", GO);
+        let board = Switchboard::of(&graph);
+        let mut cut = Cut::whole();
+
+        cut.set_kind(&board, ResultKind::Imports, Setting::Off);
+        assert_eq!(
+            cut.off,
+            BTreeSet::from([
+                switch(RUST, ResultKind::Imports),
+                switch(GO, ResultKind::Imports),
+            ])
+        );
+
+        cut.set_kind(&board, ResultKind::Imports, Setting::On);
+        assert!(cut.off.is_empty());
+    }
+
+    #[test]
+    fn an_analyzer_is_wholly_off_only_when_it_offers_something_and_all_of_it_is_off() {
+        let board = Switchboard::of(&fixture_of_two_analyzers());
+        let mut cut = Cut::whole();
+
+        cut.set(switch(RUST, ResultKind::Imports), Setting::Off);
+        assert!(!cut.analyzer_is_off(&board, &analyzer(RUST)));
+
+        cut.set_analyzer(&board, &analyzer(RUST), Setting::Off);
+        assert!(cut.analyzer_is_off(&board, &analyzer(RUST)));
+        assert!(!cut.analyzer_is_off(&board, &analyzer(GO)));
+
+        cut.set(switch("Bazel", ResultKind::Marks), Setting::Off);
+        assert!(
+            !cut.analyzer_is_off(&board, &analyzer("Bazel")),
+            "an analyzer that offers nothing is never off"
+        );
+    }
+
+    #[test]
+    fn a_box_holding_nothing_switched_on_cannot_open() {
+        let graph = fixture_with_items();
+        let mut cut = opened(["a", "a/lib"]);
+        cut.set(switch(RUST, ResultKind::Functions), Setting::Off);
         let view = boundary_view(&graph, &cut).unwrap();
 
         assert!(
-            !view.openable.contains(&id("a/util")),
-            "a/util holds one function, and functions are outside the vocabulary"
+            !view.openable.contains(&id("a/lib/util.rs")),
+            "a/lib/util.rs holds one function, and functions are switched off"
         );
-        assert!(!cut.expand(&view, &id("a/util")));
+        assert!(!cut.expand(&view, &id("a/lib/util.rs")));
 
-        cut.kinds.insert(ElementKind::Function);
+        cut.set(switch(RUST, ResultKind::Functions), Setting::On);
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(view.openable.contains(&id("a/util")));
+        assert!(view.openable.contains(&id("a/lib/util.rs")));
     }
 
     #[test]
-    fn a_boundary_showing_a_single_box_cannot_collapse_further() {
+    fn a_box_showing_a_single_box_cannot_collapse_further() {
         let graph = fixture();
         let mut cut = Cut::whole();
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(!cut.collapse(&view, &id("package:a")));
+        assert!(!cut.collapse(&view, &id("a")));
         assert_eq!(cut, Cut::whole());
     }
 
@@ -1414,13 +2150,13 @@ mod tests {
         let mut cut = Cut::whole();
         let view = boundary_view(&graph, &cut).unwrap();
 
-        assert!(cut.expand_fully(&view, &graph, &id("package:a")));
+        assert!(cut.expand_fully(&view, &graph, &id("a")));
         let view = boundary_view(&graph, &cut).unwrap();
         for inside in [
             "a/lib",
-            "a/util",
-            "a/lib#function:near",
-            "a/util#function:go",
+            "a/lib/util.rs",
+            "a/lib/util.rs#function:go",
+            "a/beside.rs#function:near",
         ] {
             assert!(
                 view.graph.element(&id(inside)).is_some(),
@@ -1428,11 +2164,11 @@ mod tests {
             );
         }
         assert!(
-            view.graph.element(&id("b/lib")).is_none(),
-            "the package beside it stays whole"
+            view.graph.element(&id("b/lib.rs")).is_none(),
+            "the directory beside it stays whole"
         );
         assert!(
-            !cut.expand_fully(&view, &graph, &id("package:a")),
+            !cut.expand_fully(&view, &graph, &id("a")),
             "a subtree already open opens no further"
         );
     }
@@ -1447,13 +2183,13 @@ mod tests {
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(view.graph.element(&id("a/lib")).is_some());
         assert!(
-            view.graph.element(&id("a/util")).is_none(),
-            "one step opens the packages, not what their modules hold"
+            view.graph.element(&id("a/lib/util.rs")).is_none(),
+            "one step opens the first layer, not what its directories hold"
         );
 
         assert!(cut.expand_frontier(&view));
         let view = boundary_view(&graph, &cut).unwrap();
-        assert!(view.graph.element(&id("a/util")).is_some());
+        assert!(view.graph.element(&id("a/lib/util.rs")).is_some());
         assert!(
             !cut.expand_frontier(&view),
             "a picture with nothing left to open steps nowhere"
@@ -1462,8 +2198,8 @@ mod tests {
         assert!(cut.collapse_frontier(&view));
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(
-            view.graph.element(&id("a/util")).is_none(),
-            "the innermost open boundary closed first"
+            view.graph.element(&id("a/lib/util.rs")).is_none(),
+            "the innermost open box closed first"
         );
         assert!(view.graph.element(&id("a/lib")).is_some());
     }
@@ -1471,7 +2207,7 @@ mod tests {
     #[test]
     fn an_open_id_naming_no_element_changes_nothing() {
         let plain = boundary_view(&fixture(), &Cut::whole()).unwrap();
-        let stale = boundary_view(&fixture(), &opened(["package:gone"])).unwrap();
+        let stale = boundary_view(&fixture(), &opened(["gone"])).unwrap();
         assert_eq!(plain, stale);
     }
 
@@ -1479,139 +2215,48 @@ mod tests {
     fn the_concrete_relations_behind_an_edge_are_its_provenance() {
         let view = boundary_view(&fixture(), &Cut::whole()).unwrap();
         assert_eq!(
-            view.concrete_behind(&relation("package:a", "package:b", RelationKind::DependsOn)),
-            BTreeSet::from([relation("a/util", "b/lib", RelationKind::DependsOn)])
-        );
-    }
-
-    #[test]
-    fn an_edge_into_a_frame_answers_for_its_own_code_and_the_frame_as_a_whole() {
-        let mut graph = fixture();
-        graph
-            .add_element(element("b/util", SemanticKind::Module))
-            .unwrap();
-        graph
-            .add_relation(relation("b/lib", "b/util", RelationKind::Contains))
-            .unwrap();
-        // a/util reaches b/lib as a whole (the fixture dependency) and an
-        // item of b/lib's own content.
-        graph
-            .add_element(element("b/lib#function:go", SemanticKind::Function))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "b/lib",
-                "b/lib#function:go",
-                RelationKind::Contains,
-            ))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "a/util",
-                "b/lib#function:go",
-                RelationKind::DependsOn,
-            ))
-            .unwrap();
-        let view = boundary_view(&graph, &opened(["package:a", "a/lib", "package:b"])).unwrap();
-
-        let edge = relation("a/util", "b/lib", RelationKind::DependsOn);
-        assert_eq!(
-            view.concrete_behind(&edge),
-            BTreeSet::from([
-                relation("a/util", "b/lib", RelationKind::DependsOn),
-                relation("a/util", "b/lib#function:go", RelationKind::DependsOn),
-            ]),
-            "the whole-frame dependency and the one into the frame's content \
-             answer as the one connection they draw as"
+            view.concrete_behind(&dependency("a", "b")),
+            BTreeSet::from([dependency("a/lib/util.rs", "b/lib.rs")])
         );
     }
 
     #[test]
     fn an_edge_the_view_does_not_draw_answers_for_nothing() {
         let view = boundary_view(&fixture(), &Cut::whole()).unwrap();
-        assert!(
-            view.concrete_behind(&relation("package:b", "package:a", RelationKind::DependsOn))
-                .is_empty()
-        );
-    }
-
-    /// The fixture with a package beside the other two, a module beside
-    /// a/lib, and a module inside each of the far ones:
-    ///
-    /// project ⊃ {package:a ⊃ {a/lib ⊃ a/util, a/other ⊃ a/other/deep},
-    ///            package:b ⊃ b/lib ⊃ b/deep,
-    ///            package:c ⊃ c/lib}
-    ///
-    /// a/util reaches b/lib, b/deep and a/other/deep; c/lib reaches a/util;
-    /// b/lib reaches c/lib.
-    fn neighbourhood() -> ArchitectureGraph {
-        let mut graph = fixture();
-        graph
-            .add_element(element("package:c", SemanticKind::Package))
-            .unwrap();
-        for module in ["a/other", "a/other/deep", "b/deep", "c/lib"] {
-            graph
-                .add_element(element(module, SemanticKind::Module))
-                .unwrap();
-        }
-        for (from, to) in [
-            ("package:a", "a/other"),
-            ("a/other", "a/other/deep"),
-            ("b/lib", "b/deep"),
-            ("project", "package:c"),
-            ("package:c", "c/lib"),
-        ] {
-            graph
-                .add_relation(relation(from, to, RelationKind::Contains))
-                .unwrap();
-        }
-        for (from, to) in [
-            ("a/util", "b/deep"),
-            ("a/util", "a/other/deep"),
-            ("c/lib", "a/util"),
-            ("b/lib", "c/lib"),
-        ] {
-            graph
-                .add_relation(relation(from, to, RelationKind::DependsOn))
-                .unwrap();
-        }
-        graph
+        assert!(view.concrete_behind(&dependency("b", "a")).is_empty());
     }
 
     #[test]
     fn a_scoped_picture_holds_the_scope_the_partners_at_its_border_and_nothing_else() {
-        let view = boundary_view(&neighbourhood(), &scoped("a/util", [])).unwrap();
+        let view = boundary_view(&neighbourhood(), &scoped("a/lib/util.rs", [])).unwrap();
 
-        assert_eq!(
-            drawn(&view),
-            ids(["a/util", "a/other", "package:b", "package:c"])
-        );
-        assert_eq!(view.stubs, ids(["a/other", "package:b", "package:c"]));
+        assert_eq!(drawn(&view), ids(["a/lib/util.rs", "a/other", "b", "c"]));
+        assert_eq!(view.stubs, ids(["a/other", "b", "c"]));
     }
 
     #[test]
-    fn a_scoped_boundary_stands_at_the_root_of_the_picture() {
-        let view = boundary_view(&neighbourhood(), &scoped("a/util", [])).unwrap();
+    fn a_scoped_box_stands_at_the_root_of_the_picture() {
+        let view = boundary_view(&neighbourhood(), &scoped("a/lib/util.rs", [])).unwrap();
 
         assert!(
             view.graph
                 .relations()
-                .all(|r| r.kind != RelationKind::Contains || r.to != id("a/util")),
-            "no frame is drawn around the boundary the picture is about"
+                .all(|r| r.kind != RelationKind::Contains || r.to != id("a/lib/util.rs")),
+            "no frame is drawn around the box the picture is about"
         );
     }
 
     #[test]
-    fn a_partner_stands_as_the_largest_boundary_that_leaves_the_scope_out() {
-        let view = boundary_view(&neighbourhood(), &scoped("a/util", [])).unwrap();
+    fn a_partner_stands_as_the_largest_box_that_leaves_the_scope_out() {
+        let view = boundary_view(&neighbourhood(), &scoped("a/lib/util.rs", [])).unwrap();
 
         assert!(
-            view.graph.element(&id("b/deep")).is_none(),
-            "a partner in another package stands as that package"
+            view.graph.element(&id("b/lib.rs#function:deep")).is_none(),
+            "a partner elsewhere in the tree stands as the directory beside the scope's own"
         );
         assert!(
-            view.graph.element(&id("a/other/deep")).is_none(),
-            "a partner in the scope's own package stands as the boundary beside the scope"
+            view.graph.element(&id("a/other/deep.rs")).is_none(),
+            "a partner in a directory the scope shares stands as the box beside the scope"
         );
         assert!(
             view.graph
@@ -1623,31 +2268,27 @@ mod tests {
 
     #[test]
     fn every_dependency_to_one_partner_gathers_on_the_stub_that_stands_for_it() {
-        let view = boundary_view(&neighbourhood(), &scoped("a/util", [])).unwrap();
+        let view = boundary_view(&neighbourhood(), &scoped("a/lib/util.rs", [])).unwrap();
 
         assert_eq!(
-            view.provenance[&relation("a/util", "package:b", RelationKind::DependsOn)],
+            view.provenance[&dependency("a/lib/util.rs", "b")],
             BTreeSet::from([
-                relation("a/util", "b/deep", RelationKind::DependsOn),
-                relation("a/util", "b/lib", RelationKind::DependsOn),
+                dependency("a/lib/util.rs", "b/lib.rs#function:deep"),
+                dependency("a/lib/util.rs", "b/lib.rs"),
             ])
         );
         assert_eq!(
-            view.provenance[&relation("package:c", "a/util", RelationKind::DependsOn)],
-            BTreeSet::from([relation("c/lib", "a/util", RelationKind::DependsOn)]),
+            view.provenance[&dependency("c", "a/lib/util.rs")],
+            BTreeSet::from([dependency("c/lib.go", "a/lib/util.rs")]),
             "a dependency reaching into the scope stands as readily as one leaving it"
         );
     }
 
     #[test]
     fn a_dependency_between_two_partners_leaves_a_scoped_picture() {
-        let view = boundary_view(&neighbourhood(), &scoped("a/util", [])).unwrap();
+        let view = boundary_view(&neighbourhood(), &scoped("a/lib/util.rs", [])).unwrap();
 
-        assert!(!view.provenance.contains_key(&relation(
-            "package:b",
-            "package:c",
-            RelationKind::DependsOn
-        )));
+        assert!(!view.provenance.contains_key(&dependency("b", "c")));
         assert!(
             view.unscoped.is_empty(),
             "a dependency the picture is not about is dropped, not reported"
@@ -1657,35 +2298,71 @@ mod tests {
     #[test]
     fn a_partner_stays_closed_however_the_reader_asks_to_open_it() {
         let graph = neighbourhood();
-        let mut cut = scoped("a/util", []);
+        let mut cut = scoped("a/lib/util.rs", []);
         let view = boundary_view(&graph, &cut).unwrap();
 
-        assert!(!cut.expand(&view, &id("package:b")));
-        assert!(!cut.collapse(&view, &id("package:b")));
-        assert!(!cut.expand_fully(&view, &graph, &id("package:b")));
-        assert_eq!(cut, scoped("a/util", []));
+        assert!(!cut.expand(&view, &id("b")));
+        assert!(!cut.collapse(&view, &id("b")));
+        assert!(!cut.expand_fully(&view, &graph, &id("b")));
+        assert_eq!(cut, scoped("a/lib/util.rs", []));
     }
 
     #[test]
     fn an_open_flag_on_a_partner_is_ignored_while_the_scope_stands() {
-        let view = boundary_view(&neighbourhood(), &scoped("a/util", ["package:b"])).unwrap();
+        let view = boundary_view(&neighbourhood(), &scoped("a/lib/util.rs", ["b"])).unwrap();
 
-        assert!(view.graph.element(&id("b/lib")).is_none());
+        assert!(view.graph.element(&id("b/lib.rs")).is_none());
         assert!(
-            !view.open.contains(&id("package:b")) && !view.openable.contains(&id("package:b")),
+            !view.open.contains(&id("b")) && !view.openable.contains(&id("b")),
             "a stub stands whole, and offers nothing to open"
         );
     }
 
     #[test]
-    fn a_boundary_inside_the_scope_opens_as_it_would_without_a_scope() {
+    fn a_partner_draws_with_its_switch_off() {
+        let mut graph = fixture_with_items();
+        add_declaration(
+            &mut graph,
+            "a/lib/util.rs",
+            "a/lib/util.rs#type:Helper",
+            DeclarationKind::Type,
+            Some(RUST),
+        );
+        import(
+            &mut graph,
+            "a/lib/util.rs#function:go",
+            "a/lib/util.rs#type:Helper",
+            RUST,
+        );
+        let mut cut = scoped("a/lib/util.rs#function:go", []);
+        cut.set(switch(RUST, ResultKind::Types), Setting::Off);
+        let view = boundary_view(&graph, &cut).unwrap();
+
+        assert_eq!(view.stubs, ids(["a/lib/util.rs#type:Helper"]));
+        assert_eq!(
+            drawn(&view),
+            ids(["a/lib/util.rs#function:go", "a/lib/util.rs#type:Helper"])
+        );
+    }
+
+    #[test]
+    fn a_scoped_declaration_draws_with_its_switch_off() {
+        let mut cut = scoped("a/lib/util.rs#function:go", []);
+        cut.set(switch(RUST, ResultKind::Functions), Setting::Off);
+        let view = boundary_view(&fixture_with_items(), &cut).unwrap();
+
+        assert_eq!(drawn(&view), ids(["a/lib/util.rs#function:go"]));
+    }
+
+    #[test]
+    fn a_box_inside_the_scope_opens_as_it_would_without_a_scope() {
         let graph = neighbourhood();
-        let mut cut = scoped("package:a", []);
+        let mut cut = scoped("a", []);
 
         let view = boundary_view(&graph, &cut).unwrap();
-        assert_eq!(drawn(&view), ids(["package:a", "package:b", "package:c"]));
+        assert_eq!(drawn(&view), ids(["a", "b", "c"]));
 
-        assert!(cut.expand(&view, &id("package:a")));
+        assert!(cut.expand(&view, &id("a")));
         let view = boundary_view(&graph, &cut).unwrap();
         assert!(view.graph.element(&id("a/lib")).is_some());
         assert!(view.graph.element(&id("a/other")).is_some());
@@ -1694,63 +2371,63 @@ mod tests {
     #[test]
     fn the_scoped_frames_own_code_answers_from_the_frame_itself() {
         let mut graph = neighbourhood();
-        graph
-            .add_relation(relation("a/lib", "b/lib", RelationKind::DependsOn))
-            .unwrap();
-        let view = boundary_view(&graph, &scoped("package:a", ["package:a", "a/lib"])).unwrap();
+        add_declaration(
+            &mut graph,
+            "a/lib/util.rs",
+            "a/lib/util.rs#function:go",
+            DeclarationKind::Function,
+            Some(RUST),
+        );
+        let view = boundary_view(&graph, &scoped("a", ["a", "a/lib", "a/lib/util.rs"])).unwrap();
 
         assert_eq!(
-            view.provenance[&relation("a/lib", "package:b", RelationKind::DependsOn)],
-            BTreeSet::from([relation("a/lib", "b/lib", RelationKind::DependsOn)])
+            view.provenance[&dependency("a/lib/util.rs", "b")],
+            BTreeSet::from([
+                dependency("a/lib/util.rs", "b/lib.rs"),
+                dependency("a/lib/util.rs", "b/lib.rs#function:deep"),
+            ])
         );
     }
 
     #[test]
     fn a_partner_naming_the_scoped_frame_as_a_whole_stands_at_its_border() {
         let mut graph = neighbourhood();
-        graph
-            .add_relation(relation("c/lib", "package:a", RelationKind::DependsOn))
-            .unwrap();
-        let view = boundary_view(&graph, &scoped("package:a", ["package:a", "a/lib"])).unwrap();
+        import(&mut graph, "c/lib.go", "a", GO);
+        let view = boundary_view(&graph, &scoped("a", ["a", "a/lib"])).unwrap();
 
-        assert!(view.graph.element(&id("package:c")).is_some());
+        assert!(view.graph.element(&id("c")).is_some());
         assert_eq!(
-            view.provenance[&relation("package:c", "package:a", RelationKind::DependsOn)],
-            BTreeSet::from([relation("c/lib", "package:a", RelationKind::DependsOn)]),
+            view.provenance[&dependency("c", "a")],
+            BTreeSet::from([dependency("c/lib.go", "a")]),
             "a dependency naming the scoped frame as a whole attaches to the \
              frame's border, exactly as it does without a scope"
         );
     }
 
     #[test]
-    fn a_scope_on_a_single_item_shows_that_item_among_its_partners() {
+    fn a_scope_on_a_single_declaration_shows_it_among_its_partners() {
         let mut graph = neighbourhood();
-        graph
-            .add_element(element("a/util#function:go", SemanticKind::Function))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "a/util",
-                "a/util#function:go",
-                RelationKind::Contains,
-            ))
-            .unwrap();
-        graph
-            .add_relation(relation(
-                "a/util#function:go",
-                "b/deep",
-                RelationKind::DependsOn,
-            ))
-            .unwrap();
-        let view = boundary_view(&graph, &scoped("a/util#function:go", [])).unwrap();
+        add_declaration(
+            &mut graph,
+            "a/lib/util.rs",
+            "a/lib/util.rs#function:go",
+            DeclarationKind::Function,
+            Some(RUST),
+        );
+        import(
+            &mut graph,
+            "a/lib/util.rs#function:go",
+            "b/lib.rs#function:deep",
+            RUST,
+        );
+        let view = boundary_view(&graph, &scoped("a/lib/util.rs#function:go", [])).unwrap();
 
-        assert_eq!(drawn(&view), ids(["a/util#function:go", "package:b"]));
+        assert_eq!(drawn(&view), ids(["a/lib/util.rs#function:go", "b"]));
         assert_eq!(
-            view.provenance[&relation("a/util#function:go", "package:b", RelationKind::DependsOn)],
-            BTreeSet::from([relation(
-                "a/util#function:go",
-                "b/deep",
-                RelationKind::DependsOn
+            view.provenance[&dependency("a/lib/util.rs#function:go", "b")],
+            BTreeSet::from([dependency(
+                "a/lib/util.rs#function:go",
+                "b/lib.rs#function:deep"
             )])
         );
     }
@@ -1758,15 +2435,422 @@ mod tests {
     #[test]
     fn a_scope_naming_no_element_leaves_the_whole_picture_standing() {
         let plain = boundary_view(&fixture(), &Cut::whole()).unwrap();
-        let stale = boundary_view(&fixture(), &scoped("package:gone", [])).unwrap();
+        let stale = boundary_view(&fixture(), &scoped("gone", [])).unwrap();
         assert_eq!(plain, stale);
+    }
+
+    /// A graph holding only the root directory.
+    fn bare_root() -> ArchitectureGraph {
+        let mut graph = ArchitectureGraph::new();
+        graph
+            .add_element(Element::directory(
+                ElementId::root(),
+                name_of("."),
+                BTreeSet::new(),
+            ))
+            .unwrap();
+        graph
+    }
+
+    /// . ⊃ {crates ⊃ crates/app ⊃ {crates/app/main.rs, crates/app/lib.rs},
+    ///      docs ⊃ docs/guide.md}
+    ///
+    /// crates carries a Rust mark and crates/app a Go mark, so the two
+    /// switch apart.
+    fn chained() -> ArchitectureGraph {
+        let mut graph = bare_root();
+        add_marked_directory(&mut graph, ".", "crates", [mark(RUST, "workspace")]);
+        add_marked_directory(&mut graph, "crates", "crates/app", [mark(GO, "app")]);
+        add_file(&mut graph, "crates/app", "crates/app/main.rs");
+        add_file(&mut graph, "crates/app", "crates/app/lib.rs");
+        add_directory(&mut graph, ".", "docs");
+        add_file(&mut graph, "docs", "docs/guide.md");
+        graph
+    }
+
+    /// `chained` with a chain of three beside it:
+    /// src ⊃ src/a ⊃ src/a/b ⊃ {src/a/b/one.rs, src/a/b/two.rs}.
+    fn chained_three_deep() -> ArchitectureGraph {
+        let mut graph = chained();
+        add_directory(&mut graph, ".", "src");
+        add_directory(&mut graph, "src", "src/a");
+        add_directory(&mut graph, "src/a", "src/a/b");
+        add_file(&mut graph, "src/a/b", "src/a/b/one.rs");
+        add_file(&mut graph, "src/a/b", "src/a/b/two.rs");
+        graph
+    }
+
+    fn drawn_name(view: &BoundaryView, text: &str) -> String {
+        view.graph
+            .element(&id(text))
+            .unwrap()
+            .name()
+            .as_str()
+            .to_owned()
+    }
+
+    #[test]
+    fn a_directory_holding_only_one_directory_folds_with_it_into_one_box_named_by_both() {
+        let view = boundary_view(&chained(), &Cut::whole()).unwrap();
+
+        assert_eq!(drawn(&view), ids([".", "crates/app", "docs"]));
+        assert_eq!(drawn_name(&view, "crates/app"), "crates/app");
+        assert!(draws_edge(&view, &containment(".", "crates/app")));
+    }
+
+    #[test]
+    fn a_chain_of_three_directories_folds_into_one_box() {
+        let view = boundary_view(&chained_three_deep(), &Cut::whole()).unwrap();
+
+        assert_eq!(drawn(&view), ids([".", "crates/app", "docs", "src/a/b"]));
+        assert_eq!(drawn_name(&view, "src/a/b"), "src/a/b");
+    }
+
+    #[test]
+    fn a_directory_holding_a_single_file_does_not_fold() {
+        let view = boundary_view(&chained(), &opened(["docs"])).unwrap();
+
+        assert_eq!(drawn_name(&view, "docs"), "docs");
+        assert!(draws_edge(&view, &containment("docs", "docs/guide.md")));
+        assert!(!view.folded.contains_key(&id("docs")));
+    }
+
+    #[test]
+    fn the_root_does_not_fold_into_its_only_child_while_the_chain_below_it_does() {
+        let mut graph = bare_root();
+        add_directory(&mut graph, ".", "outer");
+        add_directory(&mut graph, "outer", "outer/inner");
+        add_file(&mut graph, "outer/inner", "outer/inner/one.rs");
+        add_file(&mut graph, "outer/inner", "outer/inner/two.rs");
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+
+        assert_eq!(drawn(&view), ids([".", "outer/inner"]));
+        assert_eq!(drawn_name(&view, "."), ".");
+        assert_eq!(drawn_name(&view, "outer/inner"), "outer/inner");
+        assert_eq!(
+            view.folded,
+            BTreeMap::from([(id("outer"), id("outer/inner"))])
+        );
+    }
+
+    #[test]
+    fn a_root_holding_only_one_directory_draws_around_it() {
+        let mut graph = bare_root();
+        add_directory(&mut graph, ".", "src");
+        add_file(&mut graph, "src", "src/main.rs");
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+
+        assert_eq!(drawn(&view), ids([".", "src"]));
+        assert!(draws_edge(&view, &containment(".", "src")));
+        assert!(view.folded.is_empty());
+    }
+
+    #[test]
+    fn a_dependency_ending_at_an_upper_directory_of_a_chain_attaches_to_its_box() {
+        let mut graph = chained();
+        import(&mut graph, "docs/guide.md", "crates", RUST);
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+
+        assert_eq!(
+            view.provenance,
+            BTreeMap::from([(
+                dependency("docs", "crates/app"),
+                BTreeSet::from([dependency("docs/guide.md", "crates")])
+            )])
+        );
+    }
+
+    #[test]
+    fn a_folded_box_shows_the_marks_of_every_directory_of_its_chain_that_are_switched_on() {
+        let graph = chained();
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+        assert_eq!(
+            view.graph.element(&id("crates/app")).unwrap().marks(),
+            &BTreeSet::from([mark(RUST, "workspace"), mark(GO, "app")])
+        );
+
+        let mut cut = Cut::whole();
+        cut.set(switch(RUST, ResultKind::Marks), Setting::Off);
+        let view = boundary_view(&graph, &cut).unwrap();
+        assert_eq!(
+            view.graph.element(&id("crates/app")).unwrap().marks(),
+            &BTreeSet::from([mark(GO, "app")])
+        );
+    }
+
+    #[test]
+    fn neither_a_switch_nor_the_frontier_renames_a_folded_box() {
+        let graph = chained();
+        let closed = boundary_view(&graph, &Cut::whole()).unwrap();
+        let open = boundary_view(&graph, &opened(["crates/app"])).unwrap();
+        let off = boundary_view(&graph, &all_off(&graph, [])).unwrap();
+
+        for view in [&closed, &open, &off] {
+            assert_eq!(drawn_name(view, "crates/app"), "crates/app");
+        }
+    }
+
+    #[test]
+    fn a_sibling_in_the_graph_unfolds_the_chain() {
+        let mut graph = chained();
+        add_file(&mut graph, "crates", "crates/README.md");
+        let view = boundary_view(&graph, &opened(["crates"])).unwrap();
+
+        assert_eq!(
+            drawn(&view),
+            ids([".", "crates", "crates/app", "crates/README.md", "docs"])
+        );
+        assert_eq!(drawn_name(&view, "crates"), "crates");
+        assert_eq!(drawn_name(&view, "crates/app"), "app");
+        assert!(view.folded.is_empty());
+    }
+
+    #[test]
+    fn opening_a_folded_box_shows_the_contents_of_its_deepest_directory() {
+        let graph = chained();
+        let mut cut = Cut::whole();
+        let view = boundary_view(&graph, &cut).unwrap();
+
+        assert!(cut.expand(&view, &id("crates/app")));
+        let view = boundary_view(&graph, &cut).unwrap();
+        assert!(draws_edge(
+            &view,
+            &containment("crates/app", "crates/app/main.rs")
+        ));
+        assert!(draws_edge(
+            &view,
+            &containment("crates/app", "crates/app/lib.rs")
+        ));
+    }
+
+    #[test]
+    fn an_open_flag_on_a_folded_away_directory_opens_nothing() {
+        let graph = chained();
+        assert_eq!(
+            boundary_view(&graph, &opened(["crates"])).unwrap(),
+            boundary_view(&graph, &Cut::whole()).unwrap()
+        );
+    }
+
+    #[test]
+    fn folded_maps_every_folded_away_directory_to_its_box_whether_drawn_or_not() {
+        let cut = Cut {
+            open: BTreeSet::new(),
+            ..Cut::whole()
+        };
+        let view = boundary_view(&chained_three_deep(), &cut).unwrap();
+
+        assert_eq!(drawn(&view), ids(["."]));
+        assert_eq!(
+            view.folded,
+            BTreeMap::from([
+                (id("crates"), id("crates/app")),
+                (id("src"), id("src/a/b")),
+                (id("src/a"), id("src/a/b")),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_scope_on_a_folded_away_directory_is_a_scope_on_its_box() {
+        let mut graph = chained();
+        import(&mut graph, "docs/guide.md", "crates", RUST);
+        let upper = boundary_view(&graph, &scoped("crates", [])).unwrap();
+        let deepest = boundary_view(&graph, &scoped("crates/app", [])).unwrap();
+
+        assert_eq!(upper, deepest);
+        assert_eq!(drawn(&upper), ids(["crates/app", "docs"]));
+        assert_eq!(
+            upper.provenance[&dependency("docs", "crates/app")],
+            BTreeSet::from([dependency("docs/guide.md", "crates")]),
+            "a dependency naming the upper directory reaches the scoped box"
+        );
+    }
+
+    #[test]
+    fn a_partner_behind_a_folded_chain_stands_as_its_box() {
+        let mut graph = chained();
+        import(&mut graph, "docs/guide.md", "crates/app/main.rs", RUST);
+        import(&mut graph, "docs/guide.md", "crates", RUST);
+        let view = boundary_view(&graph, &scoped("docs", [])).unwrap();
+
+        assert_eq!(view.stubs, ids(["crates/app"]));
+        assert_eq!(
+            view.provenance[&dependency("docs", "crates/app")],
+            BTreeSet::from([
+                dependency("docs/guide.md", "crates/app/main.rs"),
+                dependency("docs/guide.md", "crates"),
+            ])
+        );
+    }
+
+    /// . ⊃ {go.mod, lib.go,
+    ///      cmd ⊃ {cmd/other.go,
+    ///             cmd/tool ⊃ {cmd/tool/main.go, cmd/tool/flags.go}}}
+    fn nested_packages() -> ArchitectureGraph {
+        let mut graph = bare_root();
+        add_file(&mut graph, ".", "go.mod");
+        add_file(&mut graph, ".", "lib.go");
+        add_directory(&mut graph, ".", "cmd");
+        add_file(&mut graph, "cmd", "cmd/other.go");
+        add_directory(&mut graph, "cmd", "cmd/tool");
+        add_file(&mut graph, "cmd/tool", "cmd/tool/main.go");
+        add_file(&mut graph, "cmd/tool", "cmd/tool/flags.go");
+        graph
+    }
+
+    #[test]
+    fn a_dependency_on_the_directory_around_its_start_draws_from_the_inner_box_to_the_frame() {
+        let mut graph = nested_packages();
+        import(&mut graph, "cmd/tool/main.go", ".", GO);
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+
+        assert_eq!(
+            view.provenance,
+            BTreeMap::from([(
+                dependency("cmd", "."),
+                BTreeSet::from([dependency("cmd/tool/main.go", ".")])
+            )])
+        );
+    }
+
+    #[test]
+    fn an_arrow_to_the_frame_answers_for_the_dependencies_on_the_frame_itself() {
+        let mut graph = nested_packages();
+        import(&mut graph, "cmd/tool/main.go", "cmd", GO);
+        declare(&mut graph, "cmd/tool/flags.go", "cmd", GO);
+        let view = boundary_view(&graph, &opened(["cmd"])).unwrap();
+
+        assert_eq!(
+            view.concrete_behind(&dependency("cmd/tool", "cmd")),
+            BTreeSet::from([
+                dependency("cmd/tool/main.go", "cmd"),
+                dependency("cmd/tool/flags.go", "cmd"),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_dependency_on_the_directory_around_its_start_draws_nothing_while_that_directory_is_closed()
+    {
+        let mut graph = nested_packages();
+        import(&mut graph, "cmd/tool/main.go", "cmd", GO);
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+
+        assert!(view.provenance.is_empty());
+        assert!(view.unscoped.is_empty());
+    }
+
+    #[test]
+    fn a_dependency_from_a_frame_onto_its_own_contents_stays_inside_it() {
+        let mut graph = nested_packages();
+        graph
+            .add_relation(dependency("cmd", "cmd/tool/main.go"))
+            .unwrap();
+        let view = boundary_view(&graph, &opened(["cmd"])).unwrap();
+
+        assert!(view.provenance.is_empty());
+    }
+
+    #[test]
+    fn a_dependency_that_merely_resolves_to_the_frame_around_its_start_stays_inside_it() {
+        let mut graph = nested_packages();
+        add_declaration(
+            &mut graph,
+            "cmd",
+            "cmd#type:Loose",
+            DeclarationKind::Type,
+            Some(GO),
+        );
+        import(&mut graph, "cmd/tool/main.go", "cmd#type:Loose", GO);
+        let mut cut = opened(["cmd"]);
+        cut.set(switch(GO, ResultKind::Types), Setting::Off);
+        let view = boundary_view(&graph, &cut).unwrap();
+
+        assert!(
+            view.provenance.is_empty(),
+            "the switched-off type stands in the frame, but the dependency \
+             names the type, not the frame"
+        );
+    }
+
+    #[test]
+    fn a_dependency_on_a_file_holding_its_start_stays_inside_it() {
+        let mut graph = nested_packages();
+        add_declaration(
+            &mut graph,
+            "cmd/tool/main.go",
+            "cmd/tool/main.go#function:main",
+            DeclarationKind::Function,
+            Some(GO),
+        );
+        import(
+            &mut graph,
+            "cmd/tool/main.go#function:main",
+            "cmd/tool/main.go",
+            GO,
+        );
+        let view = boundary_view(&graph, &opened(["cmd", "cmd/tool", "cmd/tool/main.go"])).unwrap();
+
+        assert!(view.provenance.is_empty());
+    }
+
+    #[test]
+    fn a_dependency_on_a_directory_folded_into_the_frame_draws_to_the_frame() {
+        let mut graph = bare_root();
+        add_directory(&mut graph, ".", "svc");
+        add_directory(&mut graph, "svc", "svc/api");
+        add_file(&mut graph, "svc/api", "svc/api/handler.go");
+        add_directory(&mut graph, "svc/api", "svc/api/routes");
+        add_file(&mut graph, "svc/api/routes", "svc/api/routes/one.go");
+        add_file(&mut graph, "svc/api/routes", "svc/api/routes/two.go");
+        import(&mut graph, "svc/api/routes/one.go", "svc", GO);
+        let view = boundary_view(&graph, &opened(["svc/api"])).unwrap();
+
+        assert_eq!(
+            view.provenance,
+            BTreeMap::from([(
+                dependency("svc/api/routes", "svc/api"),
+                BTreeSet::from([dependency("svc/api/routes/one.go", "svc")])
+            )])
+        );
+    }
+
+    #[test]
+    fn a_scope_on_the_directory_around_a_start_draws_the_arrow_to_the_root_frame() {
+        let mut graph = nested_packages();
+        import(&mut graph, "cmd/tool/main.go", "cmd", GO);
+        let view = boundary_view(&graph, &scoped("cmd", ["cmd"])).unwrap();
+
+        assert_eq!(
+            view.provenance,
+            BTreeMap::from([(
+                dependency("cmd/tool", "cmd"),
+                BTreeSet::from([dependency("cmd/tool/main.go", "cmd")])
+            )])
+        );
+    }
+
+    #[test]
+    fn a_scope_inside_the_directory_a_start_depends_on_leaves_the_dependency_unscoped() {
+        let mut graph = nested_packages();
+        import(&mut graph, "cmd/tool/main.go", "cmd", GO);
+        let view = boundary_view(&graph, &scoped("cmd/tool", ["cmd/tool"])).unwrap();
+
+        assert!(view.provenance.is_empty());
+        assert!(view.stubs.is_empty());
+        assert_eq!(
+            view.unscoped,
+            BTreeSet::from([dependency("cmd/tool/main.go", "cmd")]),
+            "the directory holds the scope, so no stub can stand for it"
+        );
     }
 
     #[test]
     fn an_element_with_two_containers_is_rejected() {
         let mut graph = fixture();
         graph
-            .add_relation(relation("package:b", "a/util", RelationKind::Contains))
+            .add_relation(containment("b", "a/lib/util.rs"))
             .unwrap();
         assert!(matches!(
             boundary_view(&graph, &Cut::whole()),

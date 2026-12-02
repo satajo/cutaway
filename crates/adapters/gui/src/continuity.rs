@@ -17,7 +17,6 @@ use cutaway_architecture::{ArchitectureGraph, ElementId, Relation};
 use cutaway_lenses::BoundaryView;
 
 use crate::Selection;
-use crate::focus;
 
 /// What became of one selection: where it reappears, and what it lost on the
 /// way.
@@ -57,11 +56,12 @@ pub(crate) fn translated(
 /// Where a selected boundary reappears. The rules, in order:
 ///
 /// - A boundary the new picture holds answers as itself.
+/// - A folded-away directory answers as the folded box standing for it.
 /// - A boundary the new picture hides answers as the nearest boundary above
 ///   it, which is where its content rolled up to.
 /// - A boundary no rendered boundary holds answers nothing.
 fn node_in(graph: &ArchitectureGraph, after: &BoundaryView, id: &ElementId) -> Option<ElementId> {
-    focus::boundary_in_view(&after.graph, graph, id)
+    after.box_showing(graph, id)
 }
 
 /// Where a selected connection reappears.
@@ -136,127 +136,86 @@ fn most_alike<'a>(
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{Element, ElementKind, ElementName, RelationKind, SemanticKind};
-    use cutaway_lenses::{Cut, boundary_view};
+    use cutaway_lenses::{Cut, ResultKind, Switch, boundary_view};
 
     use super::*;
+    use crate::fixture::{analyzer, depends, graph_of, id};
 
-    fn id(text: &str) -> ElementId {
-        ElementId::new(text).unwrap()
-    }
-
-    fn add(graph: &mut ArchitectureGraph, id_text: &str, kind: SemanticKind) {
-        graph
-            .add_element(Element::semantic(
-                id(id_text),
-                kind,
-                ElementName::new(id_text).unwrap(),
-            ))
-            .unwrap();
-    }
-
-    fn relate(graph: &mut ArchitectureGraph, from: &str, to: &str, kind: RelationKind) {
-        graph
-            .add_relation(Relation {
-                from: id(from),
-                to: id(to),
-                kind,
-            })
-            .unwrap();
-    }
-
-    fn depends(from: &str, to: &str) -> Relation {
-        Relation {
-            from: id(from),
-            to: id(to),
-            kind: RelationKind::DependsOn,
-        }
-    }
-
-    /// project ⊃ {package:a ⊃ {a/one ⊃ a/one#type:X, a/two},
-    /// package:b ⊃ b/one, package:c ⊃ {c/one ⊃ {c/one/inner, c/one#type:Y},
-    /// c/two}, stray}. Everything on the left reaches b/one, and a/one also
-    /// reaches a/two beside it. a/one is a leaf at modules and a frame at
-    /// items; c/one is a frame at both, and c/two stands beside it so that
-    /// c/one is a boundary of its own rather than the whole of package:c.
+    /// The root ⊃ {a ⊃ {a/one.rs ⊃ the type X, a/two.rs}, b ⊃ b/one.rs,
+    /// c ⊃ {c/one ⊃ {c/one/inner.rs, c/one/other.rs}, c/two.rs}, stray.rs}.
+    /// Everything in a reaches b/one.rs, and a/one.rs also reaches a/two.rs
+    /// beside it. a/one.rs is a leaf while types are off and a frame while
+    /// they are on.
     fn graph() -> ArchitectureGraph {
-        let mut graph = ArchitectureGraph::new();
-        add(&mut graph, "project", SemanticKind::Project);
-        for package in ["package:a", "package:b", "package:c"] {
-            add(&mut graph, package, SemanticKind::Package);
-        }
-        for module in [
-            "a/one",
-            "a/two",
-            "b/one",
-            "c/one",
-            "c/one/inner",
-            "c/two",
-            "stray",
-        ] {
-            add(&mut graph, module, SemanticKind::Module);
-        }
-        add(&mut graph, "a/one#type:X", SemanticKind::Type);
-        add(&mut graph, "c/one#type:Y", SemanticKind::Type);
-        for (frame, inner) in [
-            ("project", "package:a"),
-            ("project", "package:b"),
-            ("project", "package:c"),
-            ("project", "stray"),
-            ("package:a", "a/one"),
-            ("package:a", "a/two"),
-            ("package:b", "b/one"),
-            ("package:c", "c/one"),
-            ("package:c", "c/two"),
-            ("a/one", "a/one#type:X"),
-            ("c/one", "c/one/inner"),
-            ("c/one", "c/one#type:Y"),
-        ] {
-            relate(&mut graph, frame, inner, RelationKind::Contains);
-        }
-        for (from, to) in [
-            ("a/one", "b/one"),
-            ("a/one#type:X", "b/one"),
-            ("a/two", "b/one"),
-            ("a/one", "a/two"),
-            ("c/one", "b/one"),
-            ("c/one#type:Y", "b/one"),
-        ] {
-            relate(&mut graph, from, to, RelationKind::DependsOn);
-        }
-        graph
+        graph_of(
+            &[
+                ".",
+                "a",
+                "a/one.rs",
+                "a/one.rs#type:X",
+                "a/two.rs",
+                "b",
+                "b/one.rs",
+                "c",
+                "c/one",
+                "c/one/inner.rs",
+                "c/one/other.rs",
+                "c/two.rs",
+                "stray.rs",
+            ],
+            &[
+                (".", "a"),
+                (".", "b"),
+                (".", "c"),
+                (".", "stray.rs"),
+                ("a", "a/one.rs"),
+                ("a", "a/two.rs"),
+                ("a/one.rs", "a/one.rs#type:X"),
+                ("b", "b/one.rs"),
+                ("c", "c/one"),
+                ("c", "c/two.rs"),
+                ("c/one", "c/one/inner.rs"),
+                ("c/one", "c/one/other.rs"),
+            ],
+            &[
+                ("a/one.rs", "b/one.rs"),
+                ("a/one.rs#type:X", "b/one.rs"),
+                ("a/two.rs", "b/one.rs"),
+                ("a/one.rs", "a/two.rs"),
+                ("c/one/inner.rs", "b/one.rs"),
+            ],
+        )
     }
 
-    /// The whole structure of the fixture open: every package and every
-    /// frame of a module, with the items still outside the vocabulary.
+    /// The whole tree of the fixture open, with the types switched off.
     fn structure() -> Cut {
         let mut cut = Cut::whole();
-        cut.open = ["package:a", "package:b", "package:c", "a/one", "c/one"]
-            .into_iter()
-            .map(id)
-            .collect();
-        cut.kinds = BTreeSet::from([ElementKind::Package, ElementKind::Module]);
+        cut.open
+            .extend(["a", "b", "c", "c/one", "a/one.rs"].into_iter().map(id));
+        cut.off.insert(Switch {
+            analyzer: analyzer(),
+            kind: ResultKind::Types,
+        });
         cut
     }
 
-    /// Everything closed: the project as boxes.
+    /// Only the root open: the first layer of the repository as boxes.
     fn closed() -> Cut {
         Cut::whole()
     }
 
-    /// The structure open with every kind in the vocabulary, so the items
-    /// stand in the picture too.
+    /// The tree open with every switch on, so the types stand in the
+    /// picture too.
     fn everything() -> Cut {
         let mut cut = structure();
-        cut.kinds = Cut::whole().kinds;
+        cut.off.clear();
         cut
     }
 
-    /// Only the packages in the vocabulary: what a reader who hides every
-    /// finer kind is left with.
-    fn packages_alone() -> Cut {
-        let mut cut = Cut::whole();
-        cut.kinds = BTreeSet::from([ElementKind::Package]);
+    /// The tree open and the picture scoped to a.
+    fn scoped_to_a() -> Cut {
+        let mut cut = structure();
+        cut.focus(Some(id("a")));
         cut
     }
 
@@ -276,25 +235,29 @@ mod tests {
     #[test]
     fn a_selected_boundary_survives_a_coarser_cut_as_its_ancestor() {
         assert_eq!(
-            carried(&structure(), &closed(), &Selection::Node(id("a/one"))),
-            Some(Selection::Node(id("package:a")))
+            carried(&structure(), &closed(), &Selection::Node(id("a/one.rs"))),
+            Some(Selection::Node(id("a")))
         );
     }
 
     #[test]
     fn a_selected_boundary_a_finer_cut_still_shows_stays_the_selection() {
         assert_eq!(
-            carried(&closed(), &structure(), &Selection::Node(id("package:a"))),
-            Some(Selection::Node(id("package:a"))),
-            "opening the packages keeps the packages themselves in the picture"
+            carried(&closed(), &structure(), &Selection::Node(id("a"))),
+            Some(Selection::Node(id("a"))),
+            "opening the directories keeps the directories themselves in the picture"
         );
     }
 
     #[test]
     fn a_boundary_that_opens_into_a_frame_stays_the_selection_itself() {
         assert_eq!(
-            carried(&structure(), &everything(), &Selection::Node(id("a/one"))),
-            Some(Selection::Node(id("a/one"))),
+            carried(
+                &structure(),
+                &everything(),
+                &Selection::Node(id("a/one.rs"))
+            ),
+            Some(Selection::Node(id("a/one.rs"))),
             "the reader selected the boundary, not what it holds"
         );
     }
@@ -304,11 +267,11 @@ mod tests {
         assert_eq!(
             carried(
                 &structure(),
-                &packages_alone(),
-                &Selection::Node(id("stray"))
+                &scoped_to_a(),
+                &Selection::Node(id("c/two.rs"))
             ),
             None,
-            "a module outside every package rolls up to nothing a picture of packages holds"
+            "a box outside the scope and partner of nothing in it rolls up to nothing the scoped picture holds"
         );
     }
 
@@ -318,35 +281,27 @@ mod tests {
             carried(
                 &structure(),
                 &closed(),
-                &Selection::Edge(depends("a/one", "b/one"))
+                &Selection::Edge(depends("a/one.rs", "b/one.rs"))
             ),
-            Some(Selection::Edge(depends("package:a", "package:b")))
+            Some(Selection::Edge(depends("a", "b")))
         );
     }
 
     #[test]
     fn a_connection_answers_with_the_finer_one_standing_for_most_of_it() {
         assert_eq!(
-            carried(
-                &closed(),
-                &structure(),
-                &Selection::Edge(depends("package:a", "package:b"))
-            ),
-            Some(Selection::Edge(depends("a/one", "b/one"))),
-            "a/one carries two of the three concrete dependencies, a/two the third"
+            carried(&closed(), &structure(), &Selection::Edge(depends("a", "b"))),
+            Some(Selection::Edge(depends("a/one.rs", "b/one.rs"))),
+            "a/one.rs carries two of the three concrete dependencies, a/two.rs the third"
         );
     }
 
     #[test]
     fn a_partial_edge_translation_says_so() {
-        let piece = crossing(
-            &closed(),
-            &structure(),
-            &Selection::Edge(depends("package:a", "package:b")),
-        )
-        .expect("the connection reappears between the modules behind it")
-        .piece
-        .expect("one of the three concrete dependencies stayed behind");
+        let piece = crossing(&closed(), &structure(), &Selection::Edge(depends("a", "b")))
+            .expect("the connection reappears between the files behind it")
+            .piece
+            .expect("one of the three concrete dependencies stayed behind");
 
         assert_eq!((piece.carried, piece.whole), (2, 3));
     }
@@ -356,9 +311,9 @@ mod tests {
         let carried = crossing(
             &structure(),
             &closed(),
-            &Selection::Edge(depends("a/one", "b/one")),
+            &Selection::Edge(depends("a/one.rs", "b/one.rs")),
         )
-        .expect("the connection reappears between the packages above it");
+        .expect("the connection reappears between the directories above it");
 
         assert!(
             carried.piece.is_none(),
@@ -372,16 +327,16 @@ mod tests {
             carried(
                 &structure(),
                 &closed(),
-                &Selection::Edge(depends("a/one", "a/two"))
+                &Selection::Edge(depends("a/one.rs", "a/two.rs"))
             ),
-            Some(Selection::Node(id("package:a"))),
-            "a dependency inside one package draws no edge at packages"
+            Some(Selection::Node(id("a"))),
+            "a dependency inside one directory draws no edge while it stands closed"
         );
     }
 
     #[test]
     fn a_connection_with_nothing_concrete_behind_it_survives_where_both_its_ends_do() {
-        let planned = Selection::Edge(depends("b/one", "a/two"));
+        let planned = Selection::Edge(depends("b/one.rs", "a/two.rs"));
         assert_eq!(
             carried(&structure(), &everything(), &planned),
             Some(planned.clone()),

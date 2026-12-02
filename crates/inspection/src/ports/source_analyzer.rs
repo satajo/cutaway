@@ -1,52 +1,55 @@
+use std::collections::BTreeSet;
 use std::fmt;
 
-use cutaway_architecture::{Element, ElementId, Relation};
+use cutaway_architecture::{
+    AnalyzerName, Colour, DeclarationKind, DependencyKind, ElementId, ElementName, MarkLabel,
+    PackageName,
+};
 
 use crate::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 
-/// Driven port: extracts architecture facts from one version of a project's
-/// sources.
+/// Driven port: reads one language ecosystem out of one version of a
+/// project's sources.
 ///
-/// One implementation understands one language ecosystem and turns manifests
-/// and source text into elements and relations. The analyzer sees the whole
-/// tree at once because dependency resolution needs project-wide knowledge
+/// The directory tree is the structure of every project, and the core builds
+/// it from the files alone: every directory and every file stands in the
+/// graph under its name on disk, whatever any analyzer reads. An analyzer
+/// only adds to that tree, and it says what it read in terms of the tree -
+/// directories, files, and declarations in files. The analyzer sees all
+/// files at once because resolving a dependency needs project-wide knowledge
 /// (which packages exist, which file a module path leads to).
 ///
-/// An analyzer never states where an element sits. The file tree is the
-/// containment skeleton of every project, and an analyzer says only what it
-/// read and over which part of the tree it read it - its [`Extent`]. The
-/// core builds the tree, fuses each element with the piece of tree it
-/// interprets whole, and derives containment from that. What the analyzer
-/// leaves uninterpreted stands as a plain directory or file, so inspection
-/// is total whatever the analyzers do.
-///
 /// Contract, enforced by the inspector where possible:
-/// - Element ids derive only from source paths, kinds, and names — never from
-///   ambient state — so the graphs of two versions of a project align.
-///   Established schemes: `project:<name>`, `package:<name>`, `<path>` for a
-///   file, `<path>#<kind>:<name>` for a declaration. A declaration nested in
-///   another extends the holder's name with the language's own separator
-///   (`<path>#function:Config::new`, `<path>#function:Config.load`), so the
-///   id stays deterministic however deep declarations nest.
-/// - Every element carries the language's reading alone. The core adds the
-///   substrate aspect and the fingerprint where an element fuses with the
-///   tree, because the tree is the authority on what a place holds.
-/// - Extents must lie within the analyzed tree: inspection fails on an
-///   extent naming a file or a directory the sources do not hold.
-/// - Two interpretations of one extent - from one analyzer or several - are
-///   contested: neither fuses, the piece of tree stands plain, and both
-///   elements stand inside it. Two elements sharing one id still fail
-///   inspection.
-/// - Declarations hang where they are written: a top-level declaration's
-///   extent is [`Extent::Within`] with no parent, in every language.
-/// - Relations may name interpreted elements and the ids of plain substrate
-///   nodes, which are paths. The inspector validates every endpoint after
-///   assembly.
+/// - An analyzer never mints an element id and never names itself on a
+///   result. The core derives every id from the paths, kinds and names a
+///   result states, and stamps [`SourceAnalyzer::name`] on every mark,
+///   declaration, dependency and gap.
+/// - A mark states that a directory is a package a manifest declares. A
+///   directory carries any number of marks, from one analyzer or several,
+///   and they never compete. A mark changes nothing about its directory.
+/// - A declaration stands in its file, or inside the declaration of the same
+///   file it is written in. A nested declaration's name is qualified the way
+///   its language writes it (`Config::new`, `Config.load`), so the names of
+///   one kind stay unique within a file however deep declarations nest. Two
+///   declarations of one file, kind and name fail inspection.
+/// - An import starts at a file or at a declaration in a file, and ends at
+///   the most specific thing it names: a declaration, else a file, else a
+///   directory. A declared dependency starts at its manifest and ends at the
+///   directory marked as the package it names. Only what lies in the tree is
+///   the end of a dependency. The same dependency read twice is one
+///   dependency with two origins.
+/// - Every directory, file and declaration a result names must stand in the
+///   tree, and a declaration must not lie inside itself: inspection fails on
+///   a result that breaks this, because the analyzer is wrong rather than
+///   the sources.
 /// - Analysis never fails. Input an analyzer cannot read is a gap in what it
 ///   read, declared as such ([`AnalysisGap`]) and never silently dropped:
 ///   whatever stands around the unreadable part is still read, and the
 ///   picture says where it is thin.
 pub trait SourceAnalyzer {
+    /// The name every result of this analyzer carries: "Rust", "Go".
+    fn name(&self) -> AnalyzerName;
+
     fn analyze(&self, files: &[SourceFile]) -> SourceStructure;
 }
 
@@ -54,9 +57,199 @@ pub trait SourceAnalyzer {
 /// could not read what stands there.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SourceStructure {
-    pub interpretations: Vec<Interpretation>,
-    pub relations: Vec<Relation>,
+    pub marks: Vec<DirectoryMark>,
+    pub declarations: Vec<Declaration>,
+    pub dependencies: Vec<Dependency>,
     pub gaps: Vec<AnalysisGap>,
+}
+
+/// A directory is a package a manifest declares: what the mark reads as, the
+/// colour it is painted in, and the name the manifest gives the package.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DirectoryMark {
+    pub directory: DirectoryPath,
+    pub label: MarkLabel,
+    pub package: PackageName,
+    pub colour: Colour,
+}
+
+/// Something written in a file: a type, a function, or a module written
+/// inline. Its name is qualified by the declarations around it the way its
+/// language writes it, and it is both the element's name and the name in the
+/// element's id.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Declaration {
+    pub file: SourcePath,
+    pub kind: DeclarationKind,
+    pub name: ElementName,
+    /// The declaration of the same file this one is written inside; None for
+    /// one written directly in the file.
+    pub enclosing: Option<Enclosing>,
+}
+
+impl Declaration {
+    /// How a dependency or another declaration refers to this one.
+    #[must_use]
+    pub fn reference(&self) -> DeclarationRef {
+        DeclarationRef {
+            file: self.file.clone(),
+            kind: self.kind,
+            name: self.name.clone(),
+        }
+    }
+
+    /// The declaration this one is written inside, in its own file.
+    #[must_use]
+    pub fn enclosing_reference(&self) -> Option<DeclarationRef> {
+        self.enclosing.as_ref().map(|enclosing| DeclarationRef {
+            file: self.file.clone(),
+            kind: enclosing.kind,
+            name: enclosing.name.clone(),
+        })
+    }
+}
+
+/// The declaration another one is written inside. It lies in the file of
+/// the declaration it encloses, so it names no file of its own.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Enclosing {
+    pub kind: DeclarationKind,
+    pub name: ElementName,
+}
+
+/// One declaration, named by its file, its kind and its name.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct DeclarationRef {
+    pub file: SourcePath,
+    pub kind: DeclarationKind,
+    pub name: ElementName,
+}
+
+impl DeclarationRef {
+    /// The id of the declaration's element.
+    #[must_use]
+    pub fn element_id(&self) -> ElementId {
+        ElementId::declaration(&self.file.element_id(), self.kind, &self.name)
+    }
+}
+
+impl fmt::Display for DeclarationRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            DeclarationKind::Module => "module",
+            DeclarationKind::Type => "type",
+            DeclarationKind::Function => "function",
+        };
+        write!(f, "the {kind} {} in {}", self.name, self.file)
+    }
+}
+
+/// One thing in the tree depending on another, as an analyzer read it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Dependency {
+    /// Code in a file uses something.
+    Import {
+        from: DependencyStart,
+        to: DependencyEnd,
+    },
+    /// A manifest declares that its package depends on the package of a
+    /// marked directory, in any section of the manifest.
+    Declared {
+        manifest: SourcePath,
+        package: DirectoryPath,
+    },
+}
+
+impl Dependency {
+    #[must_use]
+    pub fn kind(&self) -> DependencyKind {
+        match self {
+            Self::Import { .. } => DependencyKind::Import,
+            Self::Declared { .. } => DependencyKind::Declared,
+        }
+    }
+
+    #[must_use]
+    pub fn start(&self) -> DependencyStart {
+        match self {
+            Self::Import { from, .. } => from.clone(),
+            Self::Declared { manifest, .. } => DependencyStart::File(manifest.clone()),
+        }
+    }
+
+    #[must_use]
+    pub fn end(&self) -> DependencyEnd {
+        match self {
+            Self::Import { to, .. } => to.clone(),
+            Self::Declared { package, .. } => DependencyEnd::Directory(package.clone()),
+        }
+    }
+}
+
+/// Where a dependency starts: the file that says it, or the declaration in
+/// that file that says it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DependencyStart {
+    File(SourcePath),
+    Declaration(DeclarationRef),
+}
+
+impl DependencyStart {
+    #[must_use]
+    pub fn element_id(&self) -> ElementId {
+        match self {
+            Self::File(path) => path.element_id(),
+            Self::Declaration(declaration) => declaration.element_id(),
+        }
+    }
+}
+
+impl fmt::Display for DependencyStart {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => write!(f, "the file {path}"),
+            Self::Declaration(declaration) => declaration.fmt(f),
+        }
+    }
+}
+
+/// Where a dependency ends: the most specific thing it names.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DependencyEnd {
+    Declaration(DeclarationRef),
+    File(SourcePath),
+    Directory(DirectoryPath),
+}
+
+impl DependencyEnd {
+    #[must_use]
+    pub fn element_id(&self) -> ElementId {
+        match self {
+            Self::Declaration(declaration) => declaration.element_id(),
+            Self::File(path) => path.element_id(),
+            Self::Directory(path) => path.element_id(),
+        }
+    }
+}
+
+impl fmt::Display for DependencyEnd {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Declaration(declaration) => declaration.fmt(f),
+            Self::File(path) => write!(f, "the file {path}"),
+            Self::Directory(path) => write_directory(f, path),
+        }
+    }
+}
+
+/// A directory as a sentence names it, the root by its role because its
+/// path is empty.
+pub(crate) fn write_directory(f: &mut fmt::Formatter<'_>, path: &DirectoryPath) -> fmt::Result {
+    if *path == DirectoryPath::root() {
+        f.write_str("the root directory")
+    } else {
+        write!(f, "the directory {path}")
+    }
 }
 
 /// One place an analyzer could not read the sources, and what it therefore
@@ -77,8 +270,17 @@ pub struct AnalysisGap {
 /// phrasing stands with the type rather than with each reader of it.
 impl fmt::Display for AnalysisGap {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.path, self.reason)
+        write_gap(f, &self.path, &self.reason)
     }
+}
+
+/// The one line every gap reads as, whoever carries it.
+pub(crate) fn write_gap(
+    f: &mut fmt::Formatter<'_>,
+    path: &SourcePath,
+    reason: &GapReason,
+) -> fmt::Result {
+    write!(f, "{path}: {reason}")
 }
 
 /// Why one file yielded less than it holds.
@@ -98,14 +300,28 @@ pub enum GapReason {
         column: usize,
         regions: usize,
     },
-    /// A manifest that could not be understood; the ecosystem structure it
-    /// would have declared - the package, and everything standing under it -
-    /// is absent from the picture.
+    /// A manifest that could not be understood. The mark of the package it
+    /// would have declared and the dependencies it declares are absent from
+    /// the picture; its directory and files stand as they are.
     ManifestUnreadable { detail: String },
-    /// Two files define the same boundary. Neither reading joins the
-    /// picture: emitting both would collide, and picking one would lie about
-    /// which of them the language reads.
+    /// One part of a manifest that could not be understood - a dependency
+    /// entry, a section, a block - while everything else in it was: the
+    /// detail names the part. What that part declares is absent from the
+    /// picture; the mark of the manifest's package and everything else it
+    /// declares stand.
+    ManifestPartUnreadable { detail: String },
+    /// Two files define the same module. Both stand in the tree as files,
+    /// but imports of that module are not followed, because nothing tells
+    /// which of the two the language reads.
     ConflictingDefinitions { other: SourcePath },
+    /// Two or more packages of one ecosystem share a name. An import or a
+    /// manifest naming it cannot be told which of them it means, so no
+    /// dependency is drawn for that name. Each manifest involved carries
+    /// one such gap, naming the others.
+    SharedPackageName {
+        name: PackageName,
+        others: OtherManifests,
+    },
 }
 
 impl fmt::Display for GapReason {
@@ -127,92 +343,76 @@ impl fmt::Display for GapReason {
                  and further syntax it could not read after that; everything \
                  around them was read"
             ),
-            Self::ManifestUnreadable { detail } => {
-                write!(f, "a manifest that cannot be read: {detail}")
-            }
+            Self::ManifestUnreadable { detail } => write!(
+                f,
+                "a manifest that cannot be read, so its package is not marked and \
+                 none of its dependencies is drawn: {detail}"
+            ),
+            Self::ManifestPartUnreadable { detail } => write!(
+                f,
+                "a part of the manifest that cannot be read, so nothing it declares \
+                 is drawn; everything else in the manifest was read: {detail}"
+            ),
             Self::ConflictingDefinitions { other } => write!(
                 f,
-                "the same boundary is defined here and in {other}, so neither reading stands"
+                "the same module is defined here and in {other}, so imports of it \
+                 are not followed"
+            ),
+            Self::SharedPackageName { name, others } => write!(
+                f,
+                "the package name {name} is shared with {others}, so no dependency \
+                 on that name is drawn"
             ),
         }
     }
 }
 
-/// One element a language read, and the part of the source tree it read it
-/// out of.
+/// The manifests besides the one a gap stands at that declare a shared
+/// package name: at least one.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Interpretation {
-    /// The language's reading alone. The core fuses the substrate aspect and
-    /// the fingerprint onto it where the extent covers a whole piece of the
-    /// tree.
-    pub element: Element,
-    pub extent: Extent,
-}
+pub struct OtherManifests(BTreeSet<SourcePath>);
 
-/// The part of the source tree one element interprets.
-///
-/// Fusion follows from coincidence of extent, never from kind: an element
-/// that is the sole interpretation of a whole file or directory becomes that
-/// node of the tree under two readings at once, while an element covering
-/// less than a file stands inside the node holding it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Extent {
-    /// The whole file. The element fuses with the file's node: it gains a
-    /// File substrate aspect named by the file name, and the file's
-    /// fingerprint.
-    File(SourcePath),
-    /// The whole directory. The element fuses with the directory's node: it
-    /// gains a Directory substrate aspect named by the directory. The
-    /// repository root is [`Extent::Root`] instead, because the root carries
-    /// no name of its own.
-    Directory(DirectoryPath),
-    /// A file together with the directory that expands it: Rust's `foo.rs`
-    /// beside `foo/`, or `foo/` holding `foo/mod.rs`. One node covers both:
-    /// the defining file dissolves into it, the substrate aspect is the
-    /// directory, and the fingerprint comes from the defining file.
-    FileAndDirectory {
-        file: SourcePath,
-        directory: DirectoryPath,
-    },
-    /// The repository root itself: a package whose manifest sits at the top
-    /// of the tree. The element stands under the project and everything at
-    /// the root stands inside it, because a repository whose root manifest
-    /// names a package is that package's territory.
-    Root,
-    /// A span inside a file: an inline module, a type, a function. `parent`
-    /// names the enclosing declaration; None means the file's own node,
-    /// whatever the core made of it.
-    Within {
-        file: SourcePath,
-        parent: Option<ElementId>,
-    },
-}
-
-impl Extent {
-    /// What a whole directory is an extent of, whichever directory it is:
-    /// the repository root reads as [`Extent::Root`], because the root
-    /// carries no name of its own to stand under.
-    ///
-    /// Every analyzer that discovers a package from a manifest asks this,
-    /// so no analyzer has to know the root is the exception.
-    #[must_use]
-    pub fn directory(directory: DirectoryPath) -> Self {
-        if directory == DirectoryPath::root() {
-            Self::Root
-        } else {
-            Self::Directory(directory)
+impl OtherManifests {
+    pub fn new(manifests: impl IntoIterator<Item = SourcePath>) -> Result<Self, NoOtherManifest> {
+        let manifests: BTreeSet<SourcePath> = manifests.into_iter().collect();
+        if manifests.is_empty() {
+            return Err(NoOtherManifest);
         }
+        Ok(Self(manifests))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &SourcePath> {
+        self.0.iter()
     }
 }
+
+impl fmt::Display for OtherManifests {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let listed: Vec<&str> = self.0.iter().map(SourcePath::as_str).collect();
+        f.write_str(&listed.join(", "))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("a shared package name is shared with at least one other manifest")]
+pub struct NoOtherManifest;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn path(text: &str) -> SourcePath {
+        SourcePath::new(text).unwrap()
+    }
+
+    fn name(text: &str) -> ElementName {
+        ElementName::new(text).unwrap()
+    }
+
     #[test]
     fn a_gap_names_the_file_before_the_reason() {
         let gap = AnalysisGap {
-            path: SourcePath::new("src/broken.rs").unwrap(),
+            path: path("src/broken.rs"),
             reason: GapReason::NonUtf8Text,
         };
 
@@ -243,6 +443,93 @@ mod tests {
             at(3).contains("further"),
             "several breaks send the reader past the first one: {}",
             at(3)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_part_of_a_manifest_reads_as_that_part_alone_with_the_rest_read() {
+        let reason = GapReason::ManifestPartUnreadable {
+            detail: "[dependencies] is not a table".to_owned(),
+        };
+
+        assert_eq!(
+            reason.to_string(),
+            "a part of the manifest that cannot be read, so nothing it declares is drawn; \
+             everything else in the manifest was read: [dependencies] is not a table"
+        );
+    }
+
+    #[test]
+    fn a_shared_package_name_reads_with_the_name_and_every_other_manifest() {
+        let reason = GapReason::SharedPackageName {
+            name: PackageName::new("util").unwrap(),
+            others: OtherManifests::new([path("b/package.json"), path("a/package.json")]).unwrap(),
+        };
+
+        assert_eq!(
+            reason.to_string(),
+            "the package name util is shared with a/package.json, b/package.json, \
+             so no dependency on that name is drawn"
+        );
+    }
+
+    #[test]
+    fn a_shared_package_name_is_shared_with_at_least_one_other_manifest() {
+        assert_eq!(OtherManifests::new([]), Err(NoOtherManifest));
+    }
+
+    #[test]
+    fn a_declaration_is_identified_by_its_file_its_kind_and_its_name() {
+        let declaration = Declaration {
+            file: path("src/config.rs"),
+            kind: DeclarationKind::Function,
+            name: name("Config::new"),
+            enclosing: None,
+        };
+
+        assert_eq!(
+            declaration.reference().element_id().as_str(),
+            "src/config.rs#function:Config::new"
+        );
+    }
+
+    #[test]
+    fn a_nested_declaration_lies_inside_a_declaration_of_its_own_file() {
+        let declaration = Declaration {
+            file: path("src/config.rs"),
+            kind: DeclarationKind::Function,
+            name: name("Config::new"),
+            enclosing: Some(Enclosing {
+                kind: DeclarationKind::Type,
+                name: name("Config"),
+            }),
+        };
+
+        assert_eq!(
+            declaration.enclosing_reference(),
+            Some(DeclarationRef {
+                file: path("src/config.rs"),
+                kind: DeclarationKind::Type,
+                name: name("Config"),
+            })
+        );
+    }
+
+    #[test]
+    fn a_declared_dependency_runs_from_its_manifest_to_the_package_directory() {
+        let dependency = Dependency::Declared {
+            manifest: path("app/Cargo.toml"),
+            package: DirectoryPath::new("engine").unwrap(),
+        };
+
+        assert_eq!(dependency.kind(), DependencyKind::Declared);
+        assert_eq!(
+            dependency.start(),
+            DependencyStart::File(path("app/Cargo.toml"))
+        );
+        assert_eq!(
+            dependency.end(),
+            DependencyEnd::Directory(DirectoryPath::new("engine").unwrap())
         );
     }
 }

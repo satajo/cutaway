@@ -11,22 +11,26 @@
 //! The GUI drives the application core and knows nothing about where
 //! architectures or plans come from: the composition root hands it a
 //! [`ProjectOpener`] and every opened project carries its own
-//! [`PlanStore`]. The boundary canvas shows the architecture cut along a
-//! frontier of open boundaries; the user severs, draws, and annotates
-//! connections, marks whole boundaries for removal, and plans new ones, and
-//! every markup lands in the project's plan immediately.
+//! [`PlanStore`]. The boundary canvas shows the directory tree of the
+//! repository as nested boxes - one open root box named after the
+//! repository's directory, a box for every directory and file under it, and
+//! the declarations analyzers read inside the files - cut along a frontier
+//! of open boundaries. The user severs, draws, and annotates connections,
+//! marks whole boundaries for removal, and plans new ones, and every markup
+//! lands in the project's plan immediately.
 //!
 //! What the plan adds stands in the picture beside what the sources declare:
 //! the lens views the architecture with the plan's own additions drawn in,
-//! so a planned boundary takes a box, receives connections, and rolls up
-//! exactly as a real one does. What the plan removes stays in the picture
-//! too, marked red: the reader must see what is going. What the plan
-//! modifies - renamed, split, merged, reworked - stays where it is and turns
-//! amber: a modification states intent for whoever implements the plan and
-//! redraws nothing, so only the mark can say it.
+//! so a planned directory, file, type or function takes a box, receives
+//! connections, and rolls up exactly as a real one does. What the plan
+//! removes stays in the picture too, marked red: the reader must see what is
+//! going. What the plan modifies - renamed, split, merged, reworked - stays
+//! where it is and turns amber: a modification states intent for whoever
+//! implements the plan and redraws nothing, so only the mark can say it.
 //!
-//! The toolbar's chips set the vocabulary of the picture - which element
-//! kinds it renders at all - and the frontier says how deep it reaches: a
+//! The switch panel under the toolbar sets which results of which analyzer
+//! the picture shows - marks, declared dependencies, imports, types,
+//! functions, inline modules - and the frontier says how deep it reaches: a
 //! double click on a boundary, or the inspector's Expand and Collapse,
 //! opens or closes one layer of that boundary, and the layer buttons step
 //! the whole frontier at once. Every such change carries the selection
@@ -35,7 +39,7 @@
 //! Focusing scopes the picture to one boundary: it becomes the whole
 //! picture, its dependency partners stand at the border as single closed
 //! boxes, and the rest of the project leaves. The scope outlives the
-//! vocabulary and every expansion - those say how the boundary is read, not
+//! switches and every expansion - those say how the boundary is read, not
 //! which boundary is read - and the toolbar names it until the reader shows
 //! everything again.
 
@@ -44,6 +48,8 @@ mod camera;
 mod canvas;
 mod compare;
 mod continuity;
+#[cfg(test)]
+mod fixture;
 mod focus;
 mod glyph;
 mod inspector;
@@ -53,26 +59,22 @@ mod minimap;
 mod palette;
 mod routing;
 mod summary;
-mod vocabulary;
+mod switches;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
-use cutaway_architecture::{
-    ArchitectureGraph, Element, ElementId, ElementKind, ElementName, Relation, RelationKind,
-    SemanticKind,
-};
+use cutaway_architecture::{ArchitectureGraph, ElementId, ElementName, Relation, RelationKind};
 use cutaway_inspection::ports::project_history::{Version, VersionId};
-use cutaway_inspection::ports::source_analyzer::AnalysisGap;
 use cutaway_inspection::ports::source_tree::SourcePath;
-use cutaway_inspection::{Inspection, InspectionError};
-use cutaway_lenses::{BoundaryView, Cut, boundary_view};
+use cutaway_inspection::{DeclaredGap, Inspection, InspectionError};
+use cutaway_lenses::{BoundaryView, Cut, Hit, Switchboard, boundary_view};
 use cutaway_planning::ports::plan_store::PlanStore;
 use cutaway_planning::{
-    GroupStanding, Modification, ModificationKind, Note, Plan, PlanError, ProposedChange,
-    SplitParts, Subject, addition_of_element,
+    GroupStanding, Modification, ModificationKind, Note, Plan, PlanError, PlannedKind,
+    ProposedChange, SplitParts, Subject, addition_of_element,
 };
 use eframe::egui::{self, Rect};
 
@@ -91,7 +93,7 @@ pub struct OpenedProject {
     /// Everywhere the analyzers could not read what the sources hold. A
     /// picture standing on a partial read travels with the declaration of
     /// what is missing from it.
-    pub gaps: Vec<AnalysisGap>,
+    pub gaps: Vec<DeclaredGap>,
     pub plan: Plan,
     pub store: Box<dyn PlanStore>,
     /// The project's recent versions, newest first. The comparison picks its
@@ -180,8 +182,8 @@ fn whole_reason(error: &dyn Error) -> String {
 /// in front of the reader, and where the files themselves are named.
 ///
 /// It counts files and not gaps, because one file can stop a reading twice
-/// over - a module two files contest and one of them holding syntax the
-/// grammar cannot read - and the reader counts what they would have to go
+/// over - two analyzers reading one file, or one reading stopping at two
+/// places in it - and the reader counts what they would have to go
 /// and open. Taking the gaps themselves rather than a number is what keeps
 /// the two counts from ever parting.
 ///
@@ -189,7 +191,7 @@ fn whole_reason(error: &dyn Error) -> String {
 /// it - so this speaks in the voice of a warning and never of an error. It
 /// says what is at stake rather than that something went wrong, because the
 /// risk here is a thin picture read as a whole one.
-fn partial_read(gaps: &[AnalysisGap]) -> String {
+fn partial_read(gaps: &[DeclaredGap]) -> String {
     let files: BTreeSet<&SourcePath> = gaps.iter().map(|gap| &gap.path).collect();
     if files.len() == 1 {
         "1 file could not be read in full; the picture may be missing what it holds. \
@@ -213,10 +215,10 @@ fn partial_read(gaps: &[AnalysisGap]) -> String {
 /// cap the rest are counted rather than named: the cap is a display limit
 /// and not a data limit, and the count above the panel already speaks for
 /// all of them.
-fn partial_read_files(ui: &mut egui::Ui, heading: &str, gaps: &[AnalysisGap]) {
+fn partial_read_files(ui: &mut egui::Ui, heading: &str, gaps: &[DeclaredGap]) {
     ui.separator();
     ui.colored_label(ui.visuals().warn_fg_color, heading);
-    let mut sorted: Vec<&AnalysisGap> = gaps.iter().collect();
+    let mut sorted: Vec<&DeclaredGap> = gaps.iter().collect();
     sorted.sort_by(|one, other| one.path.cmp(&other.path));
     for gap in sorted.iter().take(inspector::ROW_LIMIT) {
         ui.small(gap.to_string());
@@ -225,6 +227,16 @@ fn partial_read_files(ui: &mut egui::Ui, heading: &str, gaps: &[AnalysisGap]) {
     if held_back > 0 {
         ui.small(format!("{} and {held_back} more", glyph::ELLIPSIS));
     }
+}
+
+/// The gaps a picture declares: those of every analyzer not wholly off in
+/// its cut. With an analyzer off the picture is as if it had not run, and
+/// with nothing of its reading in the picture, nothing of it is missing.
+fn declared(gaps: &[DeclaredGap], cut: &Cut, board: &Switchboard) -> Vec<DeclaredGap> {
+    gaps.iter()
+        .filter(|gap| !cut.analyzer_is_off(board, &gap.analyzer))
+        .cloned()
+        .collect()
 }
 
 /// A failure where the panel's content would have stood. A whole cause chain
@@ -315,16 +327,18 @@ struct Session {
     /// Everywhere the analyzers could not read what the sources hold. The
     /// picture is drawn from what they did read, so the gaps travel with it
     /// and the panel declares them for as long as the session stands.
-    gaps: Vec<AnalysisGap>,
+    gaps: Vec<DeclaredGap>,
+    /// The switches the architecture offers. What a plan adds belongs to no
+    /// analyzer and offers none, so the sources answer for the whole picture.
+    board: Switchboard,
     /// The architecture the picture shows: the sources' graph with the
     /// plan's own additions drawn into it. The lens reads this, and so does
     /// every question about where a planned element sits.
     viewed: ArchitectureGraph,
     plan: Plan,
     store: Box<dyn PlanStore>,
-    /// Where the picture cuts the hierarchy: the frontier of open
-    /// boundaries, the vocabulary of kinds it renders, and the boundary the
-    /// picture is about.
+    /// Where the picture cuts the tree: the frontier of open boundaries,
+    /// the switches that are off, and the boundary the picture is about.
     cut: Cut,
     /// The new names the plan gives elements. Both the arrangement and the
     /// paint read the labels, so the renames resolve once per rebuild.
@@ -374,19 +388,21 @@ struct Session {
 #[derive(Debug, Clone)]
 struct Addition {
     name: String,
-    /// Only what a language reads is planned: the directories and files a
-    /// project lies in are read out of the sources, never stated ahead of
-    /// them.
-    kind: SemanticKind,
+    kind: PlannedKind,
+    /// Why the plan refused the last addition the reader asked for, while
+    /// that answer stands.
+    refused: Option<String>,
 }
 
 impl Default for Addition {
     fn default() -> Self {
         Self {
             name: String::new(),
-            // A module is what fits inside most boundaries; a panel that
-            // cannot hold a module offers its own kinds and picks the first.
-            kind: SemanticKind::Module,
+            // A file is what a directory most often gains; a panel whose
+            // boundary cannot hold one offers its own kinds and picks the
+            // first.
+            kind: PlannedKind::File,
+            refused: None,
         }
     }
 }
@@ -405,7 +421,7 @@ enum Modifying {
 impl Session {
     fn open(
         graph: ArchitectureGraph,
-        gaps: Vec<AnalysisGap>,
+        gaps: Vec<DeclaredGap>,
         plan: &Plan,
         store: Box<dyn PlanStore>,
     ) -> Self {
@@ -415,6 +431,7 @@ impl Session {
         // or extends it, so every markup matches by provenance from here on.
         let plan = plan.normalized(&graph);
         let mut session = Self {
+            board: Switchboard::of(&graph),
             viewed: graph.clone(),
             graph,
             gaps,
@@ -443,13 +460,6 @@ impl Session {
         session
     }
 
-    /// The element behind an id, read from the architecture the picture
-    /// shows: it holds every element a view can draw, so an element the
-    /// picture does not draw - and a planned one - still has a name.
-    fn element_of(&self, id: &ElementId) -> Option<&Element> {
-        self.viewed.element(id)
-    }
-
     /// Paints the cut anew, leaving the camera where it is: opening or
     /// closing one boundary changes what the picture holds, not what the
     /// reader looks at. Whatever the new cut no longer shows is dropped.
@@ -472,11 +482,10 @@ impl Session {
         let viewed = &self.viewed;
         let weights = &self.weights;
         let renames = &self.renames;
-        let vocabulary = &self.cut.kinds;
         self.scene = boundary_view(&self.viewed, &self.cut)
             .map_err(|error| error.to_string())
             .map(|view| {
-                let layout = layout::compute(&view.graph, weights, vocabulary, renames);
+                let layout = layout::compute(&view.graph, weights, renames);
                 Scene {
                     generation,
                     containment: Containment::of(&view.graph),
@@ -506,7 +515,7 @@ impl Session {
         }
     }
 
-    /// Repaints the picture after a change of vocabulary or of the whole
+    /// Repaints the picture after a change of the switches or of the whole
     /// frontier, carrying the selection across.
     ///
     /// Element ids hold across cuts, so whatever stood selected reappears as
@@ -533,7 +542,7 @@ impl Session {
                 let Selection::Edge(relation) = &selection else {
                     return None;
                 };
-                let labels = Labels::of(&before.graph, &self.cut.kinds);
+                let labels = Labels::of(&before.graph);
                 Some(following_a_piece(
                     &labels.qualified(&relation.from),
                     &labels.qualified(&relation.to),
@@ -555,12 +564,15 @@ impl Session {
         }
     }
 
-    /// Adds one kind to the picture's vocabulary, or takes it out.
-    fn toggle_kind(&mut self, kind: ElementKind) {
-        if !self.cut.kinds.remove(&kind) {
-            self.cut.kinds.insert(kind);
-        }
+    /// Flips the switches one act names.
+    fn flip(&mut self, flip: &switches::Flip) {
+        switches::flip(&mut self.cut, &self.board, flip);
         self.recut();
+    }
+
+    /// The gaps the picture declares under its cut.
+    fn declared_gaps(&self) -> Vec<DeclaredGap> {
+        declared(&self.gaps, &self.cut, &self.board)
     }
 
     /// Opens every boundary the picture offers to open: the whole frontier
@@ -642,14 +654,16 @@ impl Session {
         self.refit();
     }
 
-    /// Whether one element of the architecture stands inside the scope the
-    /// picture holds, and true while the picture holds no scope: without a
-    /// scope every element is in the picture's reach.
-    fn within_scope(&self, id: &ElementId) -> bool {
-        let Some(scope) = &self.cut.scope else {
-            return true;
+    /// The whole name of one element as a text beside the picture writes
+    /// it, rename included: the name its box draws with where the picture
+    /// draws one - a folded box reads its whole chain - and the name the
+    /// architecture gives it otherwise.
+    fn qualified(&self, id: &ElementId) -> String {
+        let graph = match &self.scene {
+            Ok(scene) if scene.view.graph.element(id).is_some() => &scene.view.graph,
+            _ => &self.viewed,
         };
-        Containment::of(&self.viewed).subtree(scope).contains(id)
+        Labels::renaming(graph, &self.renames).qualified(id)
     }
 
     fn shows(&self, id: &ElementId) -> bool {
@@ -716,6 +730,7 @@ impl Session {
         // on; the next subject is a new question.
         self.modifying = Modifying::Nothing;
         self.modification_draft.clear();
+        self.addition.refused = None;
         self.selection = selection;
     }
 
@@ -750,44 +765,34 @@ impl Session {
         self.camera.fly(camera::fit(world, self.viewport));
     }
 
-    /// Puts one element of the full architecture in front of the reader.
+    /// Puts one hit of a search in front of the reader.
     ///
-    /// A search reaches past the picture, so the element found is often
-    /// hidden inside closed boundaries. The cut then opens down to it - one
-    /// open flag per boundary on the way, exactly as expanding each of them
-    /// by hand would - and the element's kind joins the vocabulary where it
-    /// was outside it, and the element itself becomes the selection the
-    /// camera moves to. Where even that leaves it hidden, the nearest
-    /// boundary above it answers instead, so the reader always lands
-    /// somewhere the picture holds.
-    fn locate(&mut self, target: &ElementId) {
-        // A search reaches past the picture, and past its scope with it. An
-        // element outside the scope is answered by showing everything again:
-        // a scoped picture has no box to put it in.
-        if !self.within_scope(target) {
-            self.unfocus();
+    /// A search reaches past the picture, so what it found is often hidden
+    /// inside closed boundaries, switched off, or outside the scope. The cut
+    /// reveals it as the lens rules - every boundary above it opens, its own
+    /// switch and the switch of the mark that answered turn on, and a scope
+    /// it lies outside drops - and the box showing it becomes the selection
+    /// the camera moves to: the hit itself, or the folded box standing for a
+    /// folded-away directory.
+    fn locate(&mut self, hit: &Hit) {
+        let before = self.cut.clone();
+        if let Err(error) = self.cut.reveal(&self.viewed, hit) {
+            self.status = Some(error.to_string());
+            return;
         }
-        if !self.shows(target) {
-            for boundary in palette::boundaries_revealing(&self.graph, target) {
-                // A boundary the reader closed opens again: the search is
-                // the later question, and the later question wins.
-                self.cut.open.insert(boundary);
-            }
-            // Only an element no reading of which the vocabulary renders
-            // needs a kind switched on: one the picture already speaks for
-            // is reachable as it stands, and turning a further kind on
-            // would change what every other element draws as.
-            if let Some(element) = self.graph.element(target)
-                && element.speaks_as(&self.cut.kinds).is_none()
-            {
-                self.cut.kinds.insert(element.primary_kind());
-            }
+        if self.cut != before {
+            self.status = None;
             self.rebuild_view();
+            // Another scope lays the world out anew, so the old coordinates
+            // point at arbitrary content.
+            if self.cut.scope != before.scope {
+                self.refit();
+            }
         }
         let Ok(scene) = &self.scene else {
             return;
         };
-        let Some(found) = focus::boundary_in_view(&scene.view.graph, &self.graph, target) else {
+        let Some(found) = scene.view.box_showing(&self.viewed, hit.id()) else {
             return;
         };
         let selection = Selection::Node(found);
@@ -971,34 +976,39 @@ impl Session {
         self.planned(result);
     }
 
-    /// Plans a new element inside a boundary, or - with no boundary - at the
-    /// root of the project. The element enters the picture at once: the
-    /// viewed architecture carries the plan's additions, so the reader draws
-    /// dependencies to it and annotates it exactly as they would a boundary
-    /// the sources declare.
-    fn add_element(&mut self, parent: Option<&ElementId>, kind: SemanticKind) {
-        let name = match ElementName::new(self.addition.name.trim()) {
-            Ok(name) => name,
-            Err(error) => {
-                self.status = Some(error.to_string());
-                return;
-            }
-        };
-        let changes = match addition_of_element(parent, kind, &name) {
-            Ok(changes) => changes,
-            Err(error) => {
-                self.status = Some(error.to_string());
-                return;
-            }
-        };
+    /// Plans a new element inside a boundary: a directory or a file inside a
+    /// directory, a type or a function inside a file. The element enters the
+    /// picture at once: the viewed architecture carries the plan's
+    /// additions, so the reader draws dependencies to it and annotates it
+    /// exactly as they would an element the sources declare.
+    ///
+    /// A name or a parent the plan refuses stays beside the field that asked,
+    /// with the reason, until the reader asks again.
+    fn add_element(&mut self, parent: &ElementId, kind: PlannedKind) {
+        match self.addition_of(parent, kind) {
+            Ok(changes) => self.plan_addition(changes),
+            Err(reason) => self.addition.refused = Some(reason),
+        }
+    }
+
+    /// What the plan gains to add the element the add field names, or why
+    /// it cannot.
+    fn addition_of(
+        &self,
+        parent: &ElementId,
+        kind: PlannedKind,
+    ) -> Result<Vec<ProposedChange>, String> {
+        let name =
+            ElementName::new(self.addition.name.trim()).map_err(|error| error.to_string())?;
+        addition_of_element(&self.viewed, parent, kind, &name).map_err(|error| error.to_string())
+    }
+
+    fn plan_addition(&mut self, changes: Vec<ProposedChange>) {
+        self.addition.refused = None;
         let Some(ProposedChange::AddElement(element)) = changes.first() else {
             return;
         };
         let added = element.id.clone();
-        if self.viewed.element(&added).is_some() {
-            self.status = Some(format!("{added} is already there"));
-            return;
-        }
         let mut result = Ok(());
         for change in changes {
             result = result.and(self.plan.propose(change));
@@ -1158,16 +1168,6 @@ impl Session {
             .filter(|change| matches!(change, ProposedChange::AddElement(_)))
             .count()
             .saturating_sub(1)
-    }
-
-    /// The element every package hangs under, where the architecture names
-    /// one. A planned package joins the project exactly as the inspected
-    /// ones do.
-    fn project_root(&self) -> Option<ElementId> {
-        self.graph
-            .elements()
-            .find(|element| element.primary_kind() == ElementKind::Project)
-            .map(|element| element.id.clone())
     }
 
     fn draw_edge(&mut self, from: ElementId, to: ElementId) {
@@ -1554,6 +1554,28 @@ impl CutawayApp {
         });
     }
 
+    /// The switches of the picture in front of the reader, under the toolbar
+    /// and over everything else: what the picture shows is decided before
+    /// the picture is read.
+    fn switches(&mut self, ui: &mut egui::Ui) {
+        match self.mode {
+            Mode::Explore => {
+                if let Some(Ok(session)) = &mut self.session
+                    && let Some(flip) = switches::panel(ui, &session.cut, &session.board)
+                {
+                    session.flip(&flip);
+                }
+            }
+            Mode::Compare => {
+                if let Some((_, Ok(comparison))) =
+                    comparing(self.history.as_ref(), &mut self.compare)
+                {
+                    compare::switches(ui, comparison);
+                }
+            }
+        }
+    }
+
     /// The panel beside the picture. Nothing opened yet leaves it nothing
     /// to show, and an empty panel beside an empty canvas reads as a broken
     /// window: the invitation in the middle carries the whole of it instead.
@@ -1689,15 +1711,9 @@ fn mode_requested(ctx: &egui::Context) -> Option<Mode> {
 
 /// The search and the keys that stand over the explored picture.
 fn explore_overlay(ctx: &egui::Context, session: &mut Session) {
-    let found = palette::show(
-        ctx,
-        &mut session.palette,
-        &session.graph,
-        &session.cut.kinds,
-        session.viewport,
-    );
-    if let Some(target) = found {
-        session.locate(&target);
+    let found = palette::show(ctx, &mut session.palette, &session.viewed, session.viewport);
+    if let Some(hit) = found {
+        session.locate(&hit);
     }
     // The keys reach the picture only after the palette had every one of
     // this frame: an open palette answers to keys of its own, and a digit
@@ -1705,7 +1721,7 @@ fn explore_overlay(ctx: &egui::Context, session: &mut Session) {
     if session.palette.is_open() {
         return;
     }
-    if let Some(request) = vocabulary::requested(ctx, &vocabulary::present_kinds(&session.viewed)) {
+    if let Some(request) = switches::requested(ctx, &session.board) {
         obey(session, request);
     }
     if camera::refit_requested(ctx) {
@@ -1739,6 +1755,7 @@ impl eframe::App for CutawayApp {
         // before the tools of whichever mode stands.
         mode_rail(ui, &mut self.mode);
         self.toolbar(ui);
+        self.switches(ui);
         self.details(ui);
         self.canvas(ui);
         // The palette floats over everything and takes its keys before any
@@ -1749,11 +1766,11 @@ impl eframe::App for CutawayApp {
 }
 
 /// Carries out what a key or a toolbar button asked of the picture.
-fn obey(session: &mut Session, request: vocabulary::Request) {
+fn obey(session: &mut Session, request: switches::Request) {
     match request {
-        vocabulary::Request::Toggle(kind) => session.toggle_kind(kind),
-        vocabulary::Request::OpenLayer => session.open_layer(),
-        vocabulary::Request::CloseLayer => session.close_layer(),
+        switches::Request::Flip(flip) => session.flip(&flip),
+        switches::Request::OpenLayer => session.open_layer(),
+        switches::Request::CloseLayer => session.close_layer(),
     }
 }
 
@@ -1807,34 +1824,26 @@ fn invitation(ui: &mut egui::Ui, picking: bool) -> bool {
 /// and leaves the mode by clicking the same label again.
 fn project_tools(ui: &mut egui::Ui, session: &mut Session) {
     ui.separator();
-    ui.label("Show");
-    // Presence comes from the viewed graph, so a kind a plan alone brings in
-    // counts, and one the project gains later frees its chip by itself.
-    let present = vocabulary::present_kinds(&session.viewed);
-    if let Some(kind) = vocabulary::chips(ui, &session.cut.kinds, &present) {
-        session.toggle_kind(kind);
-    }
-    if let Some(request) = vocabulary::layer_buttons(ui) {
+    if let Some(request) = switches::layer_buttons(ui) {
         obey(session, request);
     }
-    // How deep the reader's openings reach, so the row of closed chips alone
-    // never misnames the picture.
+    // How deep the reader's openings reach, so the buttons alone never
+    // misname the picture.
     let open = session
         .scene
         .as_ref()
         .map(|scene| scene.view.open.len())
         .unwrap_or_default();
-    if let Some(standing) = vocabulary::standing(open) {
+    if let Some(standing) = switches::standing(open) {
         ui.label(egui::RichText::new(standing).weak().small());
     }
     // A scoped picture leaves the rest of the project out, and a reader who
-    // forgets that reads a whole project into one package. The scope
-    // therefore names itself beside the chips, where the picture's own terms
-    // stand, together with the way back out.
+    // forgets that reads a whole project into one directory. The scope
+    // therefore names itself beside the frontier, where the picture's own
+    // terms stand, together with the way back out.
     if let Some(scope) = session.cut.scope.clone() {
         ui.separator();
-        let name = Labels::renaming(&session.viewed, &session.cut.kinds, &session.renames)
-            .qualified(&scope);
+        let name = session.qualified(&scope);
         ui.label(format!("Focused on {name}"));
         if ui
             .button("Show everything")
@@ -1861,8 +1870,7 @@ fn project_tools(ui: &mut egui::Ui, session: &mut Session) {
     // A merge is asked for on the panel and answered on the canvas, so the
     // toolbar says what the next click means.
     if let Some(subject) = session.merging.clone() {
-        let folds = Labels::renaming(&session.viewed, &session.cut.kinds, &session.renames)
-            .qualified(&subject);
+        let folds = session.qualified(&subject);
         if ui
             .selectable_label(true, "Merging: pick the element to merge into")
             .on_hover_text(format!(
@@ -1917,7 +1925,6 @@ fn picture(ui: &mut egui::Ui, session: &mut Session) {
             world: scene.world,
             edges: &scene.edges,
             nodes: &scene.nodes,
-            vocabulary: &session.cut.kinds,
             renames: &session.renames,
             selected_edge,
             selected_node,
@@ -1938,7 +1945,10 @@ mod tests {
     use cutaway_planning::ports::plan_store::PlanStoreError;
     use eframe::egui::{pos2, vec2};
 
+    use cutaway_architecture::{AnalyzerName, DeclarationKind, Element};
+
     use super::*;
+    use crate::fixture::{depends, graph_of, id};
 
     /// Whatever an adapter puts behind a step of the opening, however deep
     /// its own causes go. The GUI never learns these types; the walker must
@@ -1980,8 +1990,13 @@ mod tests {
         );
     }
 
-    fn unread(path: &str, reason: GapReason) -> AnalysisGap {
-        AnalysisGap {
+    fn unread(path: &str, reason: GapReason) -> DeclaredGap {
+        unread_by("Alpha", path, reason)
+    }
+
+    fn unread_by(analyzer: &str, path: &str, reason: GapReason) -> DeclaredGap {
+        DeclaredGap {
+            analyzer: cutaway_architecture::AnalyzerName::new(analyzer).unwrap(),
             path: SourcePath::new(path).unwrap(),
             reason,
         }
@@ -2039,18 +2054,6 @@ mod tests {
         );
     }
 
-    fn id(text: &str) -> ElementId {
-        ElementId::new(text).unwrap()
-    }
-
-    fn depends(from: &str, to: &str) -> Relation {
-        Relation {
-            from: id(from),
-            to: id(to),
-            kind: RelationKind::DependsOn,
-        }
-    }
-
     /// Two boxes in opposite corners of a world, and nothing else.
     fn layout() -> Layout {
         Layout {
@@ -2102,46 +2105,17 @@ mod tests {
         );
     }
 
-    fn add(graph: &mut ArchitectureGraph, id_text: &str, kind: cutaway_architecture::SemanticKind) {
-        graph
-            .add_element(Element::semantic(
-                id(id_text),
-                kind,
-                cutaway_architecture::ElementName::new(id_text).unwrap(),
-            ))
-            .unwrap();
+    /// a ⊃ {a/one.rs, a/two.rs}, b ⊃ {b/one.rs}, with both files of a
+    /// depending on b/one.rs.
+    fn two_directories() -> ArchitectureGraph {
+        graph_of(
+            &["a", "b", "a/one.rs", "a/two.rs", "b/one.rs"],
+            &[("a", "a/one.rs"), ("a", "a/two.rs"), ("b", "b/one.rs")],
+            &[("a/one.rs", "b/one.rs"), ("a/two.rs", "b/one.rs")],
+        )
     }
 
-    /// package:a ⊃ {a/one, a/two}, package:b ⊃ {b/one}, with both of a's
-    /// modules depending on b/one.
-    fn two_packages() -> ArchitectureGraph {
-        use cutaway_architecture::SemanticKind;
-        let mut graph = ArchitectureGraph::new();
-        add(&mut graph, "package:a", SemanticKind::Package);
-        add(&mut graph, "package:b", SemanticKind::Package);
-        add(&mut graph, "a/one", SemanticKind::Module);
-        add(&mut graph, "a/two", SemanticKind::Module);
-        add(&mut graph, "b/one", SemanticKind::Module);
-        for (from, to) in [
-            ("package:a", "a/one"),
-            ("package:a", "a/two"),
-            ("package:b", "b/one"),
-        ] {
-            graph
-                .add_relation(Relation {
-                    from: id(from),
-                    to: id(to),
-                    kind: RelationKind::Contains,
-                })
-                .unwrap();
-        }
-        for from in ["a/one", "a/two"] {
-            graph.add_relation(depends(from, "b/one")).unwrap();
-        }
-        graph
-    }
-
-    /// A cut with the named boundaries open and the default vocabulary.
+    /// A cut with the named boundaries open and every switch on.
     fn opened<const N: usize>(open: [&str; N]) -> Cut {
         let mut cut = Cut::whole();
         cut.open = open.into_iter().map(id).collect();
@@ -2163,9 +2137,9 @@ mod tests {
         node_statuses(&view.graph, &viewed, plan)
     }
 
-    fn removing_package_a() -> Plan {
+    fn removing_directory_a() -> Plan {
         let mut plan = Plan::new();
-        for change in Plan::new().removal_of_element(&id("package:a"), &two_packages()) {
+        for change in Plan::new().removal_of_element(&id("a"), &two_directories()) {
             plan.propose(change).unwrap();
         }
         plan
@@ -2174,19 +2148,19 @@ mod tests {
     #[test]
     fn a_boundary_planned_for_removal_marks_everything_inside_it() {
         let statuses = statuses(
-            &two_packages(),
-            &removing_package_a(),
-            &opened(["package:a", "package:b"]),
+            &two_directories(),
+            &removing_directory_a(),
+            &opened(["a", "b"]),
         );
-        for inside in ["package:a", "a/one", "a/two"] {
+        for inside in ["a", "a/one.rs", "a/two.rs"] {
             assert_eq!(
                 statuses.get(&id(inside)),
                 Some(&NodeStatus::Removed),
-                "{inside} goes with the package that holds it"
+                "{inside} goes with the directory that holds it"
             );
         }
-        assert_eq!(statuses.get(&id("package:b")), None);
-        assert_eq!(statuses.get(&id("b/one")), None);
+        assert_eq!(statuses.get(&id("b")), None);
+        assert_eq!(statuses.get(&id("b/one.rs")), None);
     }
 
     fn modifying(plan: &mut Plan, subject: &str, kind: ModificationKind) {
@@ -2202,16 +2176,16 @@ mod tests {
         let mut plan = Plan::new();
         modifying(
             &mut plan,
-            "package:a",
+            "a",
             ModificationKind::Rename {
                 to: ElementName::new("engine").unwrap(),
             },
         );
 
-        let statuses = statuses(&two_packages(), &plan, &opened(["package:a", "package:b"]));
-        assert_eq!(statuses.get(&id("package:a")), Some(&NodeStatus::Modified));
+        let statuses = statuses(&two_directories(), &plan, &opened(["a", "b"]));
+        assert_eq!(statuses.get(&id("a")), Some(&NodeStatus::Modified));
         assert_eq!(
-            statuses.get(&id("a/one")),
+            statuses.get(&id("a/one.rs")),
             None,
             "a modification speaks about the element it names and nothing inside it"
         );
@@ -2219,22 +2193,24 @@ mod tests {
 
     #[test]
     fn a_boundary_on_its_way_out_reads_as_removed_however_it_was_modified() {
-        let mut plan = removing_package_a();
-        modifying(&mut plan, "package:a", ModificationKind::Rework);
+        let mut plan = removing_directory_a();
+        modifying(&mut plan, "a", ModificationKind::Rework);
 
-        let statuses = statuses(&two_packages(), &plan, &opened(["package:a", "package:b"]));
+        let statuses = statuses(&two_directories(), &plan, &opened(["a", "b"]));
         assert_eq!(
-            statuses.get(&id("package:a")),
+            statuses.get(&id("a")),
             Some(&NodeStatus::Removed),
             "what is going is the story, not what it would have become"
         );
     }
 
-    fn planning_a_module(parent: &str, name: &str) -> Plan {
+    fn planning_a_file(parent: &str, name: &str) -> Plan {
         let mut plan = Plan::new();
+        let graph = two_directories();
         for change in addition_of_element(
-            Some(&id(parent)),
-            SemanticKind::Module,
+            &graph,
+            &id(parent),
+            PlannedKind::File,
             &ElementName::new(name).unwrap(),
         )
         .unwrap()
@@ -2246,28 +2222,25 @@ mod tests {
 
     #[test]
     fn a_planned_element_stands_in_the_picture_marked_as_planned() {
-        let plan = planning_a_module("package:a", "wiring");
-        let statuses = statuses(&two_packages(), &plan, &opened(["package:a", "package:b"]));
-        assert_eq!(
-            statuses.get(&id("package:a/wiring")),
-            Some(&NodeStatus::Added)
-        );
+        let plan = planning_a_file("a", "wiring.rs");
+        let statuses = statuses(&two_directories(), &plan, &opened(["a", "b"]));
+        assert_eq!(statuses.get(&id("a/wiring.rs")), Some(&NodeStatus::Added));
     }
 
     #[test]
     fn a_dependency_drawn_to_a_planned_element_draws_at_every_cut() {
-        let mut plan = planning_a_module("package:a", "wiring");
+        let mut plan = planning_a_file("a", "wiring.rs");
         plan.propose(ProposedChange::AddRelation(depends(
-            "b/one",
-            "package:a/wiring",
+            "b/one.rs",
+            "a/wiring.rs",
         )))
         .unwrap();
-        let graph = two_packages();
+        let graph = two_directories();
 
-        let fine = visuals(&graph, &plan, &opened(["package:a", "package:b"]));
+        let fine = visuals(&graph, &plan, &opened(["a", "b"]));
         assert!(
             fine.iter()
-                .any(|edge| edge.relation == depends("b/one", "package:a/wiring")
+                .any(|edge| edge.relation == depends("b/one.rs", "a/wiring.rs")
                     && edge.status == EdgeStatus::Drawn),
             "the planned element is in the viewed graph, so the lens draws to it: {fine:?}"
         );
@@ -2276,9 +2249,8 @@ mod tests {
         assert!(
             coarse
                 .iter()
-                .any(|edge| edge.relation == depends("package:b", "package:a")
-                    && edge.status == EdgeStatus::Drawn),
-            "and rolls it up to the packages exactly as a concrete one: {coarse:?}"
+                .any(|edge| edge.relation == depends("b", "a") && edge.status == EdgeStatus::Drawn),
+            "and rolls it up to the directories exactly as a concrete one: {coarse:?}"
         );
     }
 
@@ -2293,8 +2265,11 @@ mod tests {
 
     #[test]
     fn a_connection_with_every_dependency_severed_draws_as_severed() {
-        let plan = removing(&[depends("a/one", "b/one"), depends("a/two", "b/one")]);
-        let edges = visuals(&two_packages(), &plan, &Cut::whole());
+        let plan = removing(&[
+            depends("a/one.rs", "b/one.rs"),
+            depends("a/two.rs", "b/one.rs"),
+        ]);
+        let edges = visuals(&two_directories(), &plan, &Cut::whole());
         assert_eq!(edges.len(), 1);
         assert_eq!(edges[0].status, EdgeStatus::Severed);
         assert_eq!(edges[0].weight, 2);
@@ -2302,8 +2277,8 @@ mod tests {
 
     #[test]
     fn a_connection_with_part_of_its_dependencies_severed_draws_the_partial_mark() {
-        let plan = removing(&[depends("a/one", "b/one")]);
-        let edges = visuals(&two_packages(), &plan, &Cut::whole());
+        let plan = removing(&[depends("a/one.rs", "b/one.rs")]);
+        let edges = visuals(&two_directories(), &plan, &Cut::whole());
         assert_eq!(
             edges[0].status,
             EdgeStatus::PartiallySevered {
@@ -2315,55 +2290,58 @@ mod tests {
 
     #[test]
     fn a_planned_removal_keeps_its_mark_when_the_target_boundary_opens() {
-        let plan = removing(&[depends("a/one", "b/one"), depends("a/two", "b/one")]);
-        let edges = visuals(&two_packages(), &plan, &opened(["package:b"]));
+        let plan = removing(&[
+            depends("a/one.rs", "b/one.rs"),
+            depends("a/two.rs", "b/one.rs"),
+        ]);
+        let edges = visuals(&two_directories(), &plan, &opened(["b"]));
         assert_eq!(edges.len(), 1);
         assert_eq!(
             edges[0].relation,
-            depends("package:a", "b/one"),
-            "the same dependencies reattach to the module the boundary opened onto"
+            depends("a", "b/one.rs"),
+            "the same dependencies reattach to the file the boundary opened onto"
         );
         assert_eq!(edges[0].status, EdgeStatus::Severed);
     }
 
     #[test]
     fn a_drawn_dependency_draws_at_every_cut() {
-        let mut graph = two_packages();
-        for from in ["a/one", "a/two"] {
-            graph.remove_relation(&depends(from, "b/one")).unwrap();
+        let mut graph = two_directories();
+        for from in ["a/one.rs", "a/two.rs"] {
+            graph.remove_relation(&depends(from, "b/one.rs")).unwrap();
         }
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::AddRelation(depends("a/one", "b/one")))
+        plan.propose(ProposedChange::AddRelation(depends("a/one.rs", "b/one.rs")))
             .unwrap();
 
         let coarse = visuals(&graph, &plan, &Cut::whole());
         assert_eq!(coarse.len(), 1);
-        assert_eq!(coarse[0].relation, depends("package:a", "package:b"));
+        assert_eq!(coarse[0].relation, depends("a", "b"));
         assert_eq!(coarse[0].status, EdgeStatus::Drawn);
 
-        let fine = visuals(&graph, &plan, &opened(["package:a", "package:b"]));
+        let fine = visuals(&graph, &plan, &opened(["a", "b"]));
         assert_eq!(fine.len(), 1);
-        assert_eq!(fine[0].relation, depends("a/one", "b/one"));
+        assert_eq!(fine[0].relation, depends("a/one.rs", "b/one.rs"));
         assert_eq!(fine[0].status, EdgeStatus::Drawn);
     }
 
     #[test]
     fn a_drawn_dependency_naming_an_open_frame_still_draws() {
-        let mut graph = two_packages();
-        for from in ["a/one", "a/two"] {
-            graph.remove_relation(&depends(from, "b/one")).unwrap();
+        let mut graph = two_directories();
+        for from in ["a/one.rs", "a/two.rs"] {
+            graph.remove_relation(&depends(from, "b/one.rs")).unwrap();
         }
         let mut plan = Plan::new();
-        plan.propose(ProposedChange::AddRelation(depends("a/one", "package:b")))
+        plan.propose(ProposedChange::AddRelation(depends("a/one.rs", "b")))
             .unwrap();
 
-        let edges = visuals(&graph, &plan, &opened(["package:a", "package:b"]));
+        let edges = visuals(&graph, &plan, &opened(["a", "b"]));
         assert_eq!(
             edges.len(),
             1,
             "the whole-frame addition attaches to the frame's border like any dependency"
         );
-        assert_eq!(edges[0].relation, depends("a/one", "package:b"));
+        assert_eq!(edges[0].relation, depends("a/one.rs", "b"));
         assert_eq!(edges[0].status, EdgeStatus::Drawn);
     }
 
@@ -2402,10 +2380,15 @@ mod tests {
         }
     }
 
-    /// A session over [`two_packages`] with an empty plan, cut at packages,
-    /// read whole.
+    /// A session over [`two_directories`] with an empty plan, both
+    /// directories closed, read whole.
     fn session() -> Session {
-        Session::open(two_packages(), Vec::new(), &Plan::new(), Box::new(Nowhere))
+        Session::open(
+            two_directories(),
+            Vec::new(),
+            &Plan::new(),
+            Box::new(Nowhere),
+        )
     }
 
     fn scene(session: &Session) -> &Scene {
@@ -2432,10 +2415,10 @@ mod tests {
     fn planning_a_removal_marks_its_boxes_in_the_picture_at_once() {
         let mut session = session();
 
-        session.plan_removal(&id("package:a"));
+        session.plan_removal(&id("a"));
 
         assert_eq!(
-            scene(&session).nodes.get(&id("package:a")),
+            scene(&session).nodes.get(&id("a")),
             Some(&NodeStatus::Removed)
         );
     }
@@ -2445,7 +2428,7 @@ mod tests {
         let mut session = session();
         let before = scene(&session).generation;
 
-        session.plan_removal(&id("package:a"));
+        session.plan_removal(&id("a"));
 
         assert!(
             scene(&session).generation > before,
@@ -2458,12 +2441,194 @@ mod tests {
         let mut session = session();
         let generation = scene(&session).generation;
 
-        session.select(Some(Selection::Node(id("package:a"))));
+        session.select(Some(Selection::Node(id("a"))));
 
         assert_eq!(
             scene(&session).generation,
             generation,
             "a selection asks a question about the picture; it does not rebuild it"
+        );
+    }
+
+    /// Alpha read a type and a function, Beta a type.
+    fn read_by_two() -> ArchitectureGraph {
+        let mut graph = graph_of(&["a.src", "a.src#function:f"], &[], &[]);
+        for (text, by) in [("a.src#type:A", "Alpha"), ("b.src#type:B", "Beta")] {
+            graph
+                .add_element(Element::declaration(
+                    id(text),
+                    ElementName::new("declared").unwrap(),
+                    DeclarationKind::Type,
+                    Some(AnalyzerName::new(by).unwrap()),
+                ))
+                .unwrap();
+        }
+        graph
+    }
+
+    #[test]
+    fn a_gap_hides_while_its_analyzer_is_wholly_off_and_stands_otherwise() {
+        let gaps = [
+            unread_by("Alpha", "a.src", GapReason::NonUtf8Text),
+            unread_by("Beta", "b.src", GapReason::NonUtf8Text),
+        ];
+        let board = Switchboard::of(&read_by_two());
+        let alpha = AnalyzerName::new("Alpha").unwrap();
+        let mut cut = Cut::whole();
+
+        cut.set(
+            cutaway_lenses::Switch {
+                analyzer: alpha.clone(),
+                kind: cutaway_lenses::ResultKind::Types,
+            },
+            cutaway_lenses::Setting::Off,
+        );
+        assert_eq!(
+            declared(&gaps, &cut, &board).len(),
+            2,
+            "an analyzer partly on still has its reading in the picture"
+        );
+
+        cut.set_analyzer(&board, &alpha, cutaway_lenses::Setting::Off);
+        assert_eq!(
+            declared(&gaps, &cut, &board),
+            [gaps[1].clone()],
+            "nothing of a switched-off analyzer is in the picture, so nothing of it is missing"
+        );
+    }
+
+    /// The root ⊃ {crates ⊃ app ⊃ main.rs ⊃ the type `App`, README.md}.
+    fn repository() -> ArchitectureGraph {
+        graph_of(
+            &[
+                ".",
+                "crates",
+                "crates/app",
+                "crates/app/main.rs",
+                "crates/app/main.rs#type:App",
+                "README.md",
+            ],
+            &[
+                (".", "crates"),
+                (".", "README.md"),
+                ("crates", "crates/app"),
+                ("crates/app", "crates/app/main.rs"),
+                ("crates/app/main.rs", "crates/app/main.rs#type:App"),
+            ],
+            &[],
+        )
+    }
+
+    fn opened_on(graph: ArchitectureGraph) -> Session {
+        Session::open(graph, Vec::new(), &Plan::new(), Box::new(Nowhere))
+    }
+
+    #[test]
+    fn a_fresh_picture_stands_as_one_open_root_box() {
+        let session = opened_on(repository());
+        let view = &scene(&session).view;
+        assert!(view.open.contains(&ElementId::root()));
+        assert!(view.graph.element(&id("crates/app")).is_some());
+        assert!(view.graph.element(&id("README.md")).is_some());
+    }
+
+    #[test]
+    fn accepting_a_hit_on_a_folded_away_directory_selects_its_folded_box() {
+        let mut session = opened_on(repository());
+        let hit = cutaway_lenses::find(&session.viewed, "crates")
+            .into_iter()
+            .find(|hit| hit.id() == &id("crates"))
+            .expect("the directory answers by its name");
+
+        session.locate(&hit);
+
+        assert_eq!(session.selection, Some(Selection::Node(id("crates/app"))));
+    }
+
+    #[test]
+    fn accepting_a_hit_inside_closed_boxes_opens_the_picture_down_to_it() {
+        let mut session = opened_on(repository());
+        let hit = cutaway_lenses::find(&session.viewed, "App")
+            .into_iter()
+            .find(|hit| hit.id() == &id("crates/app/main.rs#type:App"))
+            .expect("the type answers by its name");
+
+        session.locate(&hit);
+
+        assert_eq!(
+            session.selection,
+            Some(Selection::Node(id("crates/app/main.rs#type:App")))
+        );
+    }
+
+    #[test]
+    fn switching_a_kind_off_carries_the_selection_to_the_box_that_held_it() {
+        let mut session = opened_on(repository());
+        let hit = cutaway_lenses::find(&session.viewed, "App")
+            .into_iter()
+            .find(|hit| hit.id() == &id("crates/app/main.rs#type:App"))
+            .unwrap();
+        session.locate(&hit);
+
+        session.flip(&switches::Flip::Kind(cutaway_lenses::ResultKind::Types));
+
+        assert_eq!(
+            session.selection,
+            Some(Selection::Node(id("crates/app/main.rs"))),
+            "the type rolled up into its file, and the question follows it there"
+        );
+    }
+
+    #[test]
+    fn a_refused_addition_reads_beside_the_field_and_plans_nothing() {
+        let mut session = opened_on(repository());
+        session.addition.name = "nested.rs".to_owned();
+
+        session.add_element(&id("README.md"), PlannedKind::File);
+
+        assert!(
+            session.addition.refused.is_some(),
+            "a file holds no file, and the reader is told why"
+        );
+        assert!(session.plan.is_empty());
+    }
+
+    #[test]
+    fn an_addition_inside_a_folded_box_lands_in_its_deepest_directory() {
+        let mut session = opened_on(repository());
+        session.addition.name = "lib.rs".to_owned();
+
+        session.add_element(&id("crates/app"), PlannedKind::File);
+
+        assert_eq!(session.addition.refused, None);
+        assert!(session.viewed.element(&id("crates/app/lib.rs")).is_some());
+    }
+
+    #[test]
+    fn a_dependency_on_the_directory_around_its_start_stands_in_the_picture() {
+        let mut graph = graph_of(
+            &[".", "app", "app/manifest.toml", "app/main.src", "README.md"],
+            &[
+                (".", "app"),
+                (".", "README.md"),
+                ("app", "app/manifest.toml"),
+                ("app", "app/main.src"),
+            ],
+            &[],
+        );
+        graph
+            .add_relation(depends("app/manifest.toml", "app"))
+            .unwrap();
+        let mut session = opened_on(graph);
+
+        session.expand(&id("app"));
+
+        assert!(
+            scene(&session)
+                .view
+                .provenance
+                .contains_key(&depends("app/manifest.toml", "app")),
+            "the picture is laid out with the edge from the inner box to its frame"
         );
     }
 }

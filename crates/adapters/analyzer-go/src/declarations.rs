@@ -1,91 +1,119 @@
-//! Top-level declarations of one source file, and what the directory they
-//! sit in offers to the rest of the project.
+//! Top-level declarations of one source file, the methods written for its
+//! types, and what the package they sit in offers to the rest of the project.
 
 use std::collections::BTreeMap;
 use std::ops::Range;
 
-use cutaway_architecture::{Element, ElementId, ElementName, SemanticKind};
-use cutaway_inspection::ports::source_tree::SourcePath;
+use cutaway_architecture::{DeclarationKind, ElementName};
+use cutaway_inspection::ports::source_analyzer::{Declaration, DeclarationRef, Enclosing};
+use cutaway_inspection::ports::source_tree::{DirectoryPath, SourcePath};
 
-/// One top-level declaration and how far it reaches.
+/// One top-level function or type and how far it reaches.
 #[derive(Debug, Clone)]
-pub struct Declaration {
-    pub element: Element,
+pub struct TopLevel {
+    pub reference: DeclarationRef,
     /// True when the name starts with an upper-case letter: Go's own rule
     /// for what leaves the package. An unexported declaration is the
-    /// directory's internals - code of the same directory may name it, but
-    /// the architecture shows the directory, not the item.
+    /// package's internals - code of the same package may name it, but the
+    /// architecture shows the package directory, not the item.
     pub exported: bool,
     /// The byte range the declaration covers, so a reference found inside it
-    /// attributes to the declaration rather than to the whole module.
+    /// attributes to the declaration rather than to the whole file.
     pub span: Range<usize>,
 }
 
-/// One declaration living inside another: an exported method of an exported
-/// same-file type. It is an element of its own, contained by the type its
-/// receiver extends.
+impl TopLevel {
+    /// The declaration as it stands in the tree: directly in its file.
+    pub fn declaration(&self) -> Declaration {
+        Declaration {
+            file: self.reference.file.clone(),
+            kind: self.reference.kind,
+            name: self.reference.name.clone(),
+            enclosing: None,
+        }
+    }
+}
+
+/// An exported method of an exported same-file type. It is a declaration of
+/// its own, written inside the type its receiver extends and named
+/// `Type.Method`, so that same-named methods of different types stay apart.
+/// Go forbids a type two same-named methods, so the name is collision-free.
 #[derive(Debug, Clone)]
-pub struct NestedDeclaration {
-    pub element: Element,
-    /// The type element that holds this declaration.
-    pub holder: ElementId,
+pub struct Method {
+    pub reference: DeclarationRef,
+    /// The type the method extends, declared in the same file.
+    pub receiver: DeclarationRef,
     pub span: Range<usize>,
+}
+
+impl Method {
+    /// The declaration as it stands in the tree: inside its receiver type.
+    pub fn declaration(&self) -> Declaration {
+        Declaration {
+            file: self.reference.file.clone(),
+            kind: self.reference.kind,
+            name: self.reference.name.clone(),
+            enclosing: Some(Enclosing {
+                kind: self.receiver.kind,
+                name: self.receiver.name.clone(),
+            }),
+        }
+    }
 }
 
 /// What the index answers about one declared name.
 #[derive(Debug)]
 pub struct IndexedDeclaration {
-    pub id: ElementId,
+    pub reference: DeclarationRef,
     pub exported: bool,
 }
 
-/// Looks up a top-level declaration by the directory that declares it and by
-/// name, so that a qualified reference resolves onto the declared item. The
-/// key is the directory rather than the file because the files of one Go
-/// directory share a single namespace: an importer names the directory and
-/// never learns which file answered.
+/// Looks up a top-level declaration by the package directory that declares
+/// it and by name, so that a qualified reference resolves onto the declared
+/// item. The key is the directory rather than the file because the files of
+/// one Go package share a single namespace: an importer names the package
+/// and never learns which file answered.
 ///
 /// Unexported declarations are indexed too: resolution must know that the
-/// name lands in this directory, even though the item itself stays out of
-/// the architecture. When one name is declared twice in a directory, the
-/// first declaration in source order answers.
+/// name lands in this package, even though the item itself stays out of the
+/// architecture. When one name is declared twice in a package, the first
+/// declaration in source order answers.
 #[derive(Debug, Default)]
-pub struct DeclarationIndex(BTreeMap<(String, String), IndexedDeclaration>);
+pub struct DeclarationIndex(BTreeMap<(DirectoryPath, String), IndexedDeclaration>);
 
 impl DeclarationIndex {
-    pub fn add(&mut self, directory: &str, declarations: &[Declaration]) {
+    pub fn add(&mut self, package: &DirectoryPath, declarations: &[TopLevel]) {
         for declaration in declarations {
             self.0
                 .entry((
-                    directory.to_owned(),
-                    declaration.element.primary_name().as_str().to_owned(),
+                    package.clone(),
+                    declaration.reference.name.as_str().to_owned(),
                 ))
                 .or_insert_with(|| IndexedDeclaration {
-                    id: declaration.element.id.clone(),
+                    reference: declaration.reference.clone(),
                     exported: declaration.exported,
                 });
         }
     }
 
-    pub fn declaration(&self, directory: &str, name: &str) -> Option<&IndexedDeclaration> {
-        self.0.get(&(directory.to_owned(), name.to_owned()))
+    pub fn declaration(&self, package: &DirectoryPath, name: &str) -> Option<&IndexedDeclaration> {
+        self.0.get(&(package.clone(), name.to_owned()))
     }
 }
 
 /// The top-level functions and types a file declares.
 ///
 /// Methods carry a receiver and belong to the type they extend, not to the
-/// directory's namespace; [`nested`] declares them inside their type.
-/// Constants and variables stay out for the same reason the Rust adapter
-/// keeps them out: the architecture speaks about behaviour and shape, not
-/// about values.
-pub fn top_level(root: tree_sitter::Node<'_>, text: &str, path: &SourcePath) -> Vec<Declaration> {
+/// package's namespace; [`methods`] declares them inside their type.
+/// Constants and variables stay out: the architecture speaks about
+/// behaviour and shape, not about values.
+pub fn top_level(root: tree_sitter::Node<'_>, text: &str, path: &SourcePath) -> Vec<TopLevel> {
     let mut cursor = root.walk();
     let mut declarations = Vec::new();
     for node in root.named_children(&mut cursor) {
         match node.kind() {
             "function_declaration" => {
-                if let Some(declared) = declared(node, text, path, SemanticKind::Function) {
+                if let Some(declared) = declared(node, text, path, DeclarationKind::Function) {
                     declarations.push(declared);
                 }
             }
@@ -97,7 +125,7 @@ pub fn top_level(root: tree_sitter::Node<'_>, text: &str, path: &SourcePath) -> 
                     if !matches!(spec.kind(), "type_spec" | "type_alias") {
                         continue;
                     }
-                    if let Some(declared) = declared(spec, text, path, SemanticKind::Type) {
+                    if let Some(declared) = declared(spec, text, path, DeclarationKind::Type) {
                         declarations.push(declared);
                     }
                 }
@@ -112,122 +140,119 @@ fn declared(
     node: tree_sitter::Node<'_>,
     text: &str,
     path: &SourcePath,
-    kind: SemanticKind,
-) -> Option<Declaration> {
+    kind: DeclarationKind,
+) -> Option<TopLevel> {
     let name = node
         .child_by_field_name("name")?
         .utf8_text(text.as_bytes())
         .expect("node ranges lie within the parsed text");
-    let exported = name.chars().next().is_some_and(char::is_uppercase);
-    let name = ElementName::new(name).expect("a parsed identifier is never empty");
-    Some(Declaration {
-        element: Element::semantic(
-            ElementId::declaration(path.as_str(), kind, &name),
+    Some(TopLevel {
+        reference: DeclarationRef {
+            file: path.clone(),
             kind,
-            name,
-        ),
-        exported,
+            name: ElementName::new(name).expect("a parsed identifier is never empty"),
+        },
+        exported: is_exported(name),
         span: node.byte_range(),
     })
 }
 
-/// The exported methods the file declares for its exported types. Each
-/// becomes an element of the type its receiver extends, named `Type.name`
-/// in its id so that same-named methods of different types stay distinct.
-/// Go forbids a type two same-named methods, so the id is collision-free.
-pub fn nested(
+/// The exported methods the file declares for its exported types.
+pub fn methods(
     root: tree_sitter::Node<'_>,
     text: &str,
     path: &SourcePath,
-    declarations: &[Declaration],
-) -> Vec<NestedDeclaration> {
+    declarations: &[TopLevel],
+) -> Vec<Method> {
     let mut found = Vec::new();
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
         let Some((method_name, extended)) = extended_type(node, text, declarations) else {
             continue;
         };
-        if !method_name.chars().next().is_some_and(char::is_uppercase) {
+        if !is_exported(&method_name) {
             continue;
         }
-        let holder_name = extended.element.primary_name().as_str();
-        found.push(NestedDeclaration {
-            element: Element::semantic(
-                ElementId::declaration(
-                    path.as_str(),
-                    SemanticKind::Function,
-                    &ElementName::new(format!("{holder_name}.{method_name}"))
-                        .expect("a qualified name is never empty"),
-                ),
-                SemanticKind::Function,
-                ElementName::new(&method_name).expect("a parsed identifier is never empty"),
-            ),
-            holder: extended.element.id.clone(),
+        found.push(Method {
+            reference: DeclarationRef {
+                file: path.clone(),
+                kind: DeclarationKind::Function,
+                name: ElementName::new(format!("{}.{method_name}", extended.reference.name))
+                    .expect("a qualified name is never empty"),
+            },
+            receiver: extended.reference.clone(),
             span: node.byte_range(),
         });
     }
     found
 }
 
-/// Which element speaks for each part of the file, so a reference attributes
-/// to the declaration that writes it rather than to the whole module. Only
-/// exported declarations speak: an unexported one is no element, so what it
-/// references honestly belongs to the module. Anything outside every speaking
-/// span - the package clause, the imports, top-level code, the bodies of
-/// unexported declarations - is the module's own.
+/// Which declaration speaks for each part of the file, so a reference
+/// attributes to the declaration that writes it rather than to the whole
+/// file. Only declarations that stand in the tree speak: an unexported one
+/// is no element, so what it references honestly belongs to the file.
+/// Anything outside every speaking span - the package clause, the imports,
+/// top-level code, the bodies of unexported declarations - is the file's
+/// own.
 #[derive(Debug, Default)]
-pub struct Attributions(Vec<(Range<usize>, ElementId)>);
+pub struct Attributions(Vec<(Range<usize>, DeclarationRef)>);
 
 impl Attributions {
     /// The innermost declaration whose span covers the offset, should spans
     /// ever nest; Go's top-level declarations stand apart, so the innermost
     /// is normally the only one.
-    pub fn speaker_at(&self, offset: usize) -> Option<&ElementId> {
+    pub fn speaker_at(&self, offset: usize) -> Option<&DeclarationRef> {
         self.0
             .iter()
             .filter(|(span, _)| span.contains(&offset))
             .min_by_key(|(span, _)| span.end - span.start)
-            .map(|(_, id)| id)
+            .map(|(_, declaration)| declaration)
     }
 }
 
 /// Reads the file's speaking spans: every exported top-level declaration,
-/// every method element the file declares, and every remaining method whose
-/// receiver is an exported same-file type. Go attaches behaviour to a type
-/// in declarations that stand apart from the type's own, so what an
-/// unexported method writes is still the receiver type's coupling; an
-/// exported method is an element and speaks for itself. A method whose
-/// receiver is unexported, or is declared in another file of the directory,
+/// every method the file declares, and every remaining method whose receiver
+/// is an exported same-file type. Go attaches behaviour to a type in
+/// declarations that stand apart from the type's own, so what an unexported
+/// method writes is still the receiver type's coupling; an exported method
+/// is a declaration of its own and speaks for itself. A method whose
+/// receiver is unexported, or is declared in another file of the package,
 /// speaks for no declaration of this file, and its references stay the
-/// module's.
+/// file's.
 pub fn attributions(
     root: tree_sitter::Node<'_>,
     text: &str,
-    declarations: &[Declaration],
-    nested: &[NestedDeclaration],
+    declarations: &[TopLevel],
+    methods: &[Method],
 ) -> Attributions {
-    let mut spans: Vec<(Range<usize>, ElementId)> = declarations
+    let mut spans: Vec<(Range<usize>, DeclarationRef)> = declarations
         .iter()
         .filter(|declaration| declaration.exported)
-        .map(|declaration| (declaration.span.clone(), declaration.element.id.clone()))
+        .map(|declaration| (declaration.span.clone(), declaration.reference.clone()))
         .collect();
-    for declaration in nested {
-        spans.push((declaration.span.clone(), declaration.element.id.clone()));
+    for method in methods {
+        spans.push((method.span.clone(), method.reference.clone()));
     }
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
-        if nested
+        if methods
             .iter()
-            .any(|declaration| declaration.span == node.byte_range())
+            .any(|method| method.span == node.byte_range())
         {
             continue;
         }
         let Some((_, extended)) = extended_type(node, text, declarations) else {
             continue;
         };
-        spans.push((node.byte_range(), extended.element.id.clone()));
+        spans.push((node.byte_range(), extended.reference.clone()));
     }
     Attributions(spans)
+}
+
+/// Go's rule for what leaves the package: a name starting with an
+/// upper-case letter.
+fn is_exported(name: &str) -> bool {
+    name.chars().next().is_some_and(char::is_uppercase)
 }
 
 /// The method name and the exported same-file type a method declaration
@@ -235,8 +260,8 @@ pub fn attributions(
 fn extended_type<'a>(
     node: tree_sitter::Node<'_>,
     text: &str,
-    declarations: &'a [Declaration],
-) -> Option<(String, &'a Declaration)> {
+    declarations: &'a [TopLevel],
+) -> Option<(String, &'a TopLevel)> {
     if node.kind() != "method_declaration" {
         return None;
     }
@@ -245,7 +270,9 @@ fn extended_type<'a>(
         .utf8_text(text.as_bytes())
         .expect("node ranges lie within the parsed text");
     let extended = declarations.iter().find(|declaration| {
-        declaration.exported && declaration.element.primary_name().as_str() == receiver_name
+        declaration.exported
+            && declaration.reference.kind == DeclarationKind::Type
+            && declaration.reference.name.as_str() == receiver_name
     })?;
     let method_name = node
         .child_by_field_name("name")?
