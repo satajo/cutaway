@@ -93,6 +93,16 @@ impl Camera {
         at
     }
 
+    /// Keeps one box where it stood on the screen while the picture around
+    /// it is laid out anew, given its world rectangle before and after. A
+    /// camera that stands nowhere yet has nothing to keep: the fit that
+    /// comes shows the whole picture.
+    pub(crate) fn keep_in_place(&mut self, before: Rect, after: Rect) {
+        if let Some(at) = self.at {
+            self.hold(holding(at, before, after));
+        }
+    }
+
     /// Sends the camera to another stand, over time. A camera that stands
     /// nowhere yet has no journey to make: it simply arrives.
     pub(crate) fn fly(&mut self, to: TSTransform) {
@@ -316,6 +326,16 @@ fn centered_on(world: Vec2, scaling: f32, viewport: Rect) -> TSTransform {
         * TSTransform::from_scaling(scaling)
 }
 
+/// The camera under which a box laid out anew stands where it stood: its new
+/// top-left corner meets the screen point its old one had, at the same
+/// magnification.
+fn holding(camera: TSTransform, before: Rect, after: Rect) -> TSTransform {
+    shifted(
+        camera,
+        camera.mul_pos(before.min) - camera.mul_pos(after.min),
+    )
+}
+
 fn shifted(camera: TSTransform, by: Vec2) -> TSTransform {
     TSTransform {
         translation: camera.translation + by,
@@ -483,6 +503,25 @@ mod tests {
         assert!(
             same(wheel_zoom(vec2(0.0, 14.0), true), 1.0),
             "shift asks the wheel to pan, whichever axis the delta arrives on"
+        );
+    }
+
+    #[test]
+    fn holding_a_box_maps_its_new_corner_to_the_screen_point_its_old_corner_had() {
+        let camera = centered_on(vec2(1000.0, 500.0), 0.4, viewport());
+        let before = Rect::from_min_size(pos2(700.0, 300.0), vec2(120.0, 80.0));
+        let after = Rect::from_min_size(pos2(940.0, 210.0), vec2(600.0, 400.0));
+
+        let held = holding(camera, before, after);
+
+        assert!(
+            same(held.scaling, camera.scaling),
+            "holding a box keeps the magnification the reader chose: {held:?}"
+        );
+        let (old, new) = (camera.mul_pos(before.min), held.mul_pos(after.min));
+        assert!(
+            same(old.x, new.x) && same(old.y, new.y),
+            "the box stays where it stood on the screen: {old:?} against {new:?}"
         );
     }
 

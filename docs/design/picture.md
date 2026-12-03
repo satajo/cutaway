@@ -20,6 +20,16 @@ declarations inside it.
 Directories and files cannot be hidden. They are the structure; closing a
 directory is the way to see less of it.
 
+A file is drawn quieter than a directory, and a closed directory is drawn as
+a small open one, so that the two read apart by more than their names. The
+name of a closed directory stands where it stays when the directory opens.
+
+A closed directory shows the number of files that opening it would reveal, at
+any depth, so that a reader sees where there is much to explore before opening
+anything. Files a plan adds count. In a comparison the files of both versions
+count, so a moved file counts twice, as the picture draws it: one removal and
+one addition.
+
 ## Folding
 
 A directory whose only content is one directory folds with it into a single
@@ -37,6 +47,39 @@ box addresses the deepest directory.
 
 Folding is a matter of presentation. It never reads as a change when two
 versions are compared.
+
+## Arrangement
+
+An open directory shows its files and its subdirectories apart: the files
+together at the start of the box, the subdirectories after them. A
+subdirectory is somewhere to explore further and a file is what the directory
+itself holds; mixed together, neither reads at a glance.
+
+The files come first because they are small. They barely move while the
+subdirectories open and grow away from them.
+
+Within each of the two groups, dependencies set the order and names settle the
+rest. Boxes that depend on one another stand in the order of the dependency,
+the dependent before what it depends on. Boxes with no dependency among them
+stand in order of name, whatever the case of its letters.
+
+The files stand in a table, its rows sharing columns. The subdirectories pack
+row by row and share no columns: an open directory would otherwise widen a
+whole column of closed ones, which a deep tree opened in a few places cannot
+afford.
+
+Opening or closing a box changes the sizes of boxes and never the order they
+stand in. A reader who opens a box finds everything else where it was, pushed
+apart and not shuffled.
+
+A switch may rearrange the picture. It changes the dependencies the order
+rests on, and an order whose reason is not drawn would mislead.
+
+The box that is opened or closed stays where it is on the screen. The rest of
+the picture takes its new place around it at once, without gliding. This holds
+for every way of opening or closing one box, opening it all the way down
+included, in Explore and in Compare. An action that changes many boxes at
+once, such as a switch, names no box to hold and is not bound by this.
 
 ## Marks
 

@@ -5,27 +5,40 @@
 //! bottom, the contents of a frame inside one left to right again. One
 //! direction alone would grow the picture into a long horizontal sprawl
 //! whose edges all travel the same way and overlap; turning the flow lets
-//! the picture grow in both directions. Top-level boundaries form columns:
-//! a boundary sits one column past the boundaries that depend on it.
-//! Inside a container the children form bands the same way along the
-//! frame's own flow: every dependency, however deep its endpoints nest,
-//! lifts to the enclosing siblings, and a child's dependency sits in the
-//! band past it. A band with more members than the wrap limit splits into
-//! adjacent runs laid across the flow, so a wide layer stays a readable
-//! block instead of one long line. Within a column, and within every
-//! band, boundaries order by the average position of their dependency
-//! partners, which keeps edges short and crossings few. A leaf's box grows
-//! with the number of concepts the full graph places inside it, so a busy
-//! boundary reads as a big one.
+//! the picture grow in both directions.
+//!
+//! A frame shows its children in two blocks along its flow: first its
+//! files (or, in a file, its declarations), then its subdirectories. Within
+//! each block the children form dependency bands: every dependency between
+//! two children of one block, however deep its endpoints nest, lifts to
+//! those children, and a child's dependency sits in the band past it. A
+//! dependency between a file and a subdirectory decides nothing about
+//! position. Within a band, boxes stand in order of name, whatever the case
+//! of the letters. A band with more members than the block's wrap limit
+//! splits into adjacent runs; runs advance along the flow and their members
+//! stand side by side across it. The files form a table whose columns
+//! every run shares; the subdirectories pack each run by their own sizes.
+//!
+//! Nothing inside a frame is centred: every run starts at the start of the
+//! content, so a box that grows moves only what stands after it. A lone
+//! top-level box stands at the origin. Several top-level boxes form
+//! columns: a boundary sits one column past the boundaries that depend on
+//! it, and within a column boundaries order by the average position of
+//! their dependency partners, which keeps edges short and crossings few.
+//!
+//! A leaf's box grows with the number of concepts the full graph places
+//! inside it, so a busy boundary reads as a big one.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, RelationKind};
+use cutaway_architecture::{ArchitectureGraph, Element, ElementId, ElementKind, RelationKind};
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
 
-use crate::canvas::{LABEL_SIZE, MARK_CLEARANCE, MARK_SIZE, MARK_SPACING};
-use crate::label::{Label, Labels, MarkTag, Renames};
+use crate::canvas::{
+    FILE_COUNT_CLEARANCE, FILE_COUNT_SIZE, LABEL_SIZE, MARK_CLEARANCE, MARK_SIZE, MARK_SPACING,
+};
+use crate::label::{FileCount, Label, Labels, MarkTag, Renames};
 
 /// The height of the smallest box a leaf ever gets: room for one label and
 /// the space around it.
@@ -35,8 +48,9 @@ pub(crate) const HEADER: f32 = 26.0;
 const GAP: f32 = 16.0;
 const COLUMN_GAP: f32 = 110.0;
 const ROW_GAP: f32 = 40.0;
-/// The gap between dependency bands inside a frame: tighter than the root
-/// [`COLUMN_GAP`], but wide enough for the arrows crossing it to read.
+/// The gap between dependency bands inside a frame, and between its two
+/// blocks: tighter than the root [`COLUMN_GAP`], but wide enough for the
+/// arrows crossing it to read.
 const BAND_GAP: f32 = 48.0;
 /// The gap between band members standing shoulder to shoulder when the
 /// flow runs downward. Boxes are wider than tall, so across a downward
@@ -133,8 +147,39 @@ pub struct Nested {
 /// graph. Sizing uses this, not the boundary view: a rolled-up boundary
 /// still answers for everything hidden inside it.
 pub fn concept_weights(graph: &ArchitectureGraph) -> BTreeMap<ElementId, usize> {
-    fn count(
+    sum_beneath(graph, |_| 1)
+}
+
+/// The number of files beneath each element of a graph by containment, at
+/// any depth: what opening a closed directory would reveal. A declaration
+/// is no file, so a file has none beneath it.
+#[derive(Debug, Default)]
+pub(crate) struct FileCounts(BTreeMap<ElementId, usize>);
+
+impl FileCounts {
+    pub(crate) fn of(graph: &ArchitectureGraph) -> Self {
+        Self(sum_beneath(graph, |element| {
+            usize::from(element.kind() == ElementKind::File)
+        }))
+    }
+
+    /// The files beneath an element, or nothing for an element the graph
+    /// these counts were taken from does not hold.
+    pub(crate) fn beneath(&self, id: &ElementId) -> Option<usize> {
+        self.0.get(id).copied()
+    }
+}
+
+/// What each element of a graph holds beneath it by containment, at any
+/// depth: the sum of `worth` over every element inside it, in one walk.
+fn sum_beneath(
+    graph: &ArchitectureGraph,
+    worth: impl Fn(&Element) -> usize,
+) -> BTreeMap<ElementId, usize> {
+    fn sum(
         id: &ElementId,
+        graph: &ArchitectureGraph,
+        worth: &impl Fn(&Element) -> usize,
         children: &BTreeMap<&ElementId, Vec<&ElementId>>,
         memo: &mut BTreeMap<ElementId, usize>,
         visiting: &mut BTreeSet<ElementId>,
@@ -149,7 +194,10 @@ pub fn concept_weights(graph: &ArchitectureGraph) -> BTreeMap<ElementId, usize> 
             .get(id)
             .into_iter()
             .flatten()
-            .map(|child| 1 + count(child, children, memo, visiting))
+            .map(|child| {
+                let own = graph.element(child).map_or(0, worth);
+                own + sum(child, graph, worth, children, memo, visiting)
+            })
             .sum();
         visiting.remove(id);
         memo.insert(id.clone(), total);
@@ -170,8 +218,15 @@ pub fn concept_weights(graph: &ArchitectureGraph) -> BTreeMap<ElementId, usize> 
     graph
         .elements()
         .map(|element| {
-            let weight = count(&element.id, &children, &mut memo, &mut visiting);
-            (element.id.clone(), weight)
+            let total = sum(
+                &element.id,
+                graph,
+                &worth,
+                &children,
+                &mut memo,
+                &mut visiting,
+            );
+            (element.id.clone(), total)
         })
         .collect()
 }
@@ -179,6 +234,7 @@ pub fn concept_weights(graph: &ArchitectureGraph) -> BTreeMap<ElementId, usize> 
 pub fn compute(
     view: &ArchitectureGraph,
     weights: &BTreeMap<ElementId, usize>,
+    counts: &FileCounts,
     renames: &Renames,
 ) -> Layout {
     let mut parents: BTreeMap<ElementId, ElementId> = BTreeMap::new();
@@ -207,13 +263,13 @@ pub fn compute(
         current
     };
 
-    let roots: Vec<ElementId> = view
+    let roots: BTreeSet<ElementId> = view
         .elements()
         .map(|e| e.id.clone())
         .filter(|id| !parents.contains_key(id))
         .collect();
 
-    let root_edges: Vec<(ElementId, ElementId)> = depends
+    let root_edges: Lifted = depends
         .iter()
         .map(|(from, to)| (root_of(from), root_of(to)))
         .filter(|(from, to)| from != to)
@@ -230,48 +286,60 @@ pub fn compute(
     let mut columns: Vec<Vec<ElementId>> = grouped.into_values().collect();
     reduce_crossings(&mut columns, &root_edges);
 
-    let mut orders: BTreeMap<ElementId, Vec<Vec<ElementId>>> = children
+    let blocks: BTreeMap<ElementId, Blocks> = children
         .iter()
-        .map(|(parent, kids)| (parent.clone(), banded(kids, &depends, &parents)))
+        .map(|(parent, kids)| (parent.clone(), Blocks::of(view, kids, &depends, &parents)))
         .collect();
 
     // A box must fit the label the canvas writes on it, glyph, shortened
-    // name, the plan's rename and the row of mark labels included, so both
-    // read the label from the same place.
-    let labels = Labels::renaming(view, renames);
-    let label_width_of = |id: &ElementId| -> f32 { label_extent(&labels.label(id)) };
+    // name, the plan's rename, the file count and the row of mark labels
+    // included, so both read the label from the same place.
+    let sizing = Sizing {
+        labels: Labels::renaming(view, renames).counting(counts),
+        weights,
+    };
 
-    // Refinement must read each frame the way its own flow does, and the
-    // flow follows from how deep the frame nests.
-    let flows: BTreeMap<ElementId, Flow> = children
-        .keys()
-        .map(|parent| {
-            let mut depth = 0;
-            let mut current = parent;
-            while let Some(above) = parents.get(current) {
-                depth += 1;
-                current = above;
-            }
-            (parent.clone(), Flow::at(depth))
-        })
-        .collect();
+    arrange(&columns, &blocks, &sizing)
+}
 
-    // Arrange twice: the first pass reveals where everything lands, the
-    // second reorders siblings toward their dependency partners.
-    let first = arrange(&columns, &orders, weights, &label_width_of);
-    refine_sibling_orders(&mut orders, &depends, &flows, &first);
-    arrange(&columns, &orders, weights, &label_width_of)
+/// Dependencies lifted to one set of siblings, each pair once and in order
+/// of the siblings' ids. Every cut that draws the siblings and differs only
+/// in what is open lifts the same pairs, so what is built from them is the
+/// same in every such cut.
+type Lifted = BTreeSet<(ElementId, ElementId)>;
+
+/// What the size of a box rests on: the label the canvas writes on it and
+/// the number of concepts it holds in the full graph.
+struct Sizing<'a> {
+    labels: Labels<'a>,
+    weights: &'a BTreeMap<ElementId, usize>,
+}
+
+impl Sizing<'_> {
+    /// The width of the label the canvas writes on the box as it is drawn.
+    fn label(&self, id: &ElementId) -> f32 {
+        label_extent(&self.labels.label(id))
+    }
+
+    /// The size of the box drawn closed: room for the label a closed box
+    /// writes, and growth with the concepts it holds. A leaf has exactly
+    /// this size, and a table sizes its columns by it whether the box is
+    /// open now or not.
+    fn closed(&self, id: &ElementId) -> Vec2 {
+        let label = self.labels.closed(id);
+        let growth = growth_of(self.weights.get(id).copied().unwrap_or(0));
+        vec2(label_extent(&label) + growth, NODE_HEIGHT + growth * 0.6)
+    }
 }
 
 fn arrange(
     columns: &[Vec<ElementId>],
-    orders: &BTreeMap<ElementId, Vec<Vec<ElementId>>>,
-    weights: &BTreeMap<ElementId, usize>,
-    label_width_of: &impl Fn(&ElementId) -> f32,
+    blocks: &BTreeMap<ElementId, Blocks>,
+    sizing: &Sizing,
 ) -> Layout {
     let mut measures = Measures::default();
     for root in columns.iter().flatten() {
-        measure(root, 0, orders, weights, label_width_of, &mut measures);
+        measure(root, 0, blocks, sizing, &mut measures);
     }
 
     let mut layout = Layout {
@@ -279,6 +347,13 @@ fn arrange(
         containers: Vec::new(),
         leaves: Vec::new(),
     };
+    let roots: Vec<&ElementId> = columns.iter().flatten().collect();
+    if let [root] = roots.as_slice() {
+        // A lone box stands at the origin, so growing a box inside it moves
+        // only what stands after it.
+        place(root, Pos2::ZERO, 0, &measures, &mut layout);
+        return layout;
+    }
     let sizes = &measures.sizes;
     let mut x = 0.0;
     for column in columns {
@@ -312,37 +387,72 @@ struct Arrangement {
     extent: Vec2,
 }
 
+impl Arrangement {
+    /// The two blocks of a frame one after the other along its flow, the
+    /// files first, a band gap between them when both hold anything.
+    fn stacked(files: Packed, subdirectories: Packed, flow: Flow) -> Self {
+        let gap = if files.offsets.is_empty() || subdirectories.offsets.is_empty() {
+            0.0
+        } else {
+            BAND_GAP
+        };
+        let start = flow.along(files.extent) + gap;
+        let shift = flow.compose(start, 0.0);
+        let offsets = files
+            .offsets
+            .into_iter()
+            .chain(
+                subdirectories
+                    .offsets
+                    .into_iter()
+                    .map(|(id, offset)| (id, offset + shift)),
+            )
+            .collect();
+        let breadth = flow
+            .across(files.extent)
+            .max(flow.across(subdirectories.extent));
+        Self {
+            offsets,
+            extent: flow.compose(start + flow.along(subdirectories.extent), breadth),
+        }
+    }
+}
+
 fn measure(
     id: &ElementId,
     depth: usize,
-    orders: &BTreeMap<ElementId, Vec<Vec<ElementId>>>,
-    weights: &BTreeMap<ElementId, usize>,
-    label_width_of: &impl Fn(&ElementId) -> f32,
+    blocks: &BTreeMap<ElementId, Blocks>,
+    sizing: &Sizing,
     measures: &mut Measures,
 ) -> Vec2 {
-    let label = label_width_of(id);
-    let size = match orders.get(id) {
-        None => {
-            let growth = growth_of(weights.get(id).copied().unwrap_or(0));
-            vec2(label + growth, NODE_HEIGHT + growth * 0.6)
-        }
+    let size = match blocks.get(id) {
+        None => sizing.closed(id),
         Some(inner) => {
-            let sized: Vec<Vec<Vec2>> = inner
-                .iter()
-                .map(|band| {
-                    band.iter()
-                        .map(|child| {
-                            measure(child, depth + 1, orders, weights, label_width_of, measures)
-                        })
-                        .collect()
-                })
-                .collect();
-            let bands = Bands::new(&sized, Flow::at(depth));
-            let arrangement = Arrangement {
-                offsets: inner.iter().flatten().cloned().zip(bands.offsets).collect(),
-                extent: bands.extent,
+            let flow = Flow::at(depth);
+            let mut sized = |bands: &[Vec<ElementId>]| -> Vec<Vec<Member>> {
+                bands
+                    .iter()
+                    .map(|band| {
+                        band.iter()
+                            .map(|child| Member {
+                                id: child.clone(),
+                                size: measure(child, depth + 1, blocks, sizing, measures),
+                            })
+                            .collect()
+                    })
+                    .collect()
             };
-            let size = framed(arrangement.extent, label);
+            let files = sized(&inner.files);
+            let subdirectories = sized(&inner.subdirectories);
+
+            let file_runs = runs(&files, flow);
+            let columns = Slots::table(&file_runs, |child| sizing.closed(child), flow);
+            let arrangement = Arrangement::stacked(
+                pack(&file_runs, &columns, flow),
+                pack(&runs(&subdirectories, flow), &Slots::Unshared, flow),
+                flow,
+            );
+            let size = framed(arrangement.extent, sizing.label(id));
             measures.arrangements.insert(id.clone(), arrangement);
             size
         }
@@ -371,77 +481,118 @@ fn place(id: &ElementId, origin: Pos2, depth: usize, measures: &Measures, layout
     }
 }
 
-/// A container's children arranged into dependency bands: one band per
-/// layer, bands advance along the frame's flow, and a band with more
-/// members than the wrap limit splits into adjacent runs laid across the
-/// flow. Runs centre on the content's middle, so edges cross the band
-/// gaps squarely.
-struct Bands {
-    /// Where each child sits relative to the content's top left, indexed
-    /// in flattened band order.
-    offsets: Vec<Vec2>,
-    extent: Vec2,
+/// A child of a frame with the size it was measured at.
+struct Member {
+    id: ElementId,
+    size: Vec2,
 }
 
-impl Bands {
-    fn new(bands: &[Vec<Vec2>], flow: Flow) -> Self {
-        let total: usize = bands.iter().map(Vec::len).sum();
-        let limit = wrap_limit(total, flow);
-        // A run is a stretch of at most `limit` members of one band; the
-        // run remembers its band, so the gap to the previous run tells
-        // wrapping apart from layering.
-        let mut runs: Vec<(usize, Vec<(usize, Vec2)>)> = Vec::new();
-        let mut flat = 0;
-        for (band, members) in bands.iter().enumerate() {
-            for chunk in members.chunks(limit) {
-                let mut entries = Vec::with_capacity(chunk.len());
-                for size in chunk {
-                    entries.push((flat, *size));
-                    flat += 1;
-                }
-                runs.push((band, entries));
-            }
-        }
+/// A stretch of at most the wrap limit of one band's members, standing side
+/// by side across the flow. The run remembers its band, so the gap to the
+/// previous run tells wrapping apart from layering.
+struct Run<'a> {
+    band: usize,
+    members: &'a [Member],
+}
 
-        let breadth_of = |entries: &[(usize, Vec2)]| -> f32 {
-            entries
-                .iter()
-                .map(|(_, size)| flow.across(*size) + flow.shoulder_gap())
-                .sum::<f32>()
-                - flow.shoulder_gap()
-        };
-        let breadth = runs
-            .iter()
-            .map(|(_, entries)| breadth_of(entries))
-            .fold(0.0_f32, f32::max);
+/// The bands of one block wrapped into runs, in reading order. The wrap
+/// limit reads only the block's member count and the flow, never a size,
+/// so opening or closing a box never moves another box into another run.
+fn runs(bands: &[Vec<Member>], flow: Flow) -> Vec<Run<'_>> {
+    let limit = wrap_limit(bands.iter().map(Vec::len).sum(), flow);
+    bands
+        .iter()
+        .enumerate()
+        .flat_map(|(band, members)| {
+            members
+                .chunks(limit)
+                .map(move |members| Run { band, members })
+        })
+        .collect()
+}
 
-        let mut offsets = vec![Vec2::ZERO; total];
-        let mut along = 0.0_f32;
-        let mut previous_band = None;
-        for (band, entries) in &runs {
-            if let Some(previous) = previous_band {
-                along += if previous == *band { GAP } else { BAND_GAP };
-            }
-            previous_band = Some(*band);
-            let mut across = (breadth - breadth_of(entries)) / 2.0;
-            for (index, size) in entries {
-                offsets[*index] = flow.compose(along, across);
-                across += flow.across(*size) + flow.shoulder_gap();
-            }
-            along += entries
+/// Where each slot of a run may start across the flow.
+enum Slots {
+    /// Every run shares the slots: slot k starts past the widest closed box
+    /// among the k-th members of all runs. Closed sizes set the columns, so
+    /// an open box pushes only what stands after it in its own run, and
+    /// never shifts a box of another run sideways.
+    Table(Vec<f32>),
+    /// The runs share nothing: each member starts where the one before it
+    /// in its run ends.
+    Unshared,
+}
+
+impl Slots {
+    fn table(runs: &[Run], closed: impl Fn(&ElementId) -> Vec2, flow: Flow) -> Self {
+        let slots = runs.iter().map(|run| run.members.len()).max().unwrap_or(0);
+        let mut starts = Vec::with_capacity(slots);
+        let mut start = 0.0_f32;
+        for slot in 0..slots {
+            starts.push(start);
+            let widest = runs
                 .iter()
-                .map(|(_, size)| flow.along(*size))
+                .filter_map(|run| run.members.get(slot))
+                .map(|member| flow.across(closed(&member.id)))
                 .fold(0.0_f32, f32::max);
+            start += widest + flow.shoulder_gap();
         }
-        Self {
-            offsets,
-            extent: flow.compose(along, breadth),
+        Self::Table(starts)
+    }
+
+    fn start(&self, slot: usize) -> f32 {
+        match self {
+            Self::Table(starts) => starts[slot],
+            Self::Unshared => 0.0,
         }
     }
 }
 
-/// The most members a run inside a frame holds before its band wraps into
-/// an adjacent run: enough that a frame without dependencies still packs
+/// One block of a frame's content, packed: where each member sits relative
+/// to the block's start, and the extent the block covers.
+struct Packed {
+    offsets: Vec<(ElementId, Vec2)>,
+    extent: Vec2,
+}
+
+/// Runs advancing along the flow, [`GAP`] between runs of one band and
+/// [`BAND_GAP`] between bands, each run as deep as its deepest member.
+/// Across the flow every run starts at the block's start, and each member
+/// stands at the later of its slot's start and the end of the member
+/// before it plus the shoulder gap. Nothing is centred, so a box that
+/// grows moves only what stands after it.
+fn pack(runs: &[Run], slots: &Slots, flow: Flow) -> Packed {
+    let mut offsets = Vec::new();
+    let mut along = 0.0_f32;
+    let mut breadth = 0.0_f32;
+    let mut previous_band = None;
+    for run in runs {
+        if let Some(previous) = previous_band {
+            along += if previous == run.band { GAP } else { BAND_GAP };
+        }
+        previous_band = Some(run.band);
+        let mut free = 0.0_f32;
+        for (slot, member) in run.members.iter().enumerate() {
+            let across = slots.start(slot).max(free);
+            offsets.push((member.id.clone(), flow.compose(along, across)));
+            let end = across + flow.across(member.size);
+            breadth = breadth.max(end);
+            free = end + flow.shoulder_gap();
+        }
+        along += run
+            .members
+            .iter()
+            .map(|member| flow.along(member.size))
+            .fold(0.0_f32, f32::max);
+    }
+    Packed {
+        offsets,
+        extent: flow.compose(along, breadth),
+    }
+}
+
+/// The most members a run inside a block holds before its band wraps into
+/// an adjacent run: enough that a block without dependencies still packs
 /// into a block, but never below [`STACK_LIMIT`], so a short list stays
 /// one run. A leaf box is about four times as wide as tall, so a downward
 /// flow, whose runs lay boxes on their wide side, balances at half the
@@ -454,7 +605,7 @@ fn wrap_limit(count: usize, flow: Flow) -> usize {
     balanced.unwrap_or(1).max(STACK_LIMIT)
 }
 
-/// The container box around banded content: room for the header, the
+/// The container box around arranged content: room for the header, the
 /// padding, and at least the container's own label.
 fn framed(content: Vec2, label: f32) -> Vec2 {
     vec2(
@@ -466,7 +617,7 @@ fn framed(content: Vec2, label: f32) -> Vec2 {
 /// Orders every column by the average position of each member's dependency
 /// partners; repeated sweeps let mutually dependent columns settle.
 /// A member without partners keeps its place.
-fn reduce_crossings(columns: &mut [Vec<ElementId>], edges: &[(ElementId, ElementId)]) {
+fn reduce_crossings(columns: &mut [Vec<ElementId>], edges: &Lifted) {
     let mut partners: BTreeMap<ElementId, Vec<ElementId>> = BTreeMap::new();
     for (from, to) in edges {
         partners.entry(from.clone()).or_default().push(to.clone());
@@ -506,132 +657,105 @@ fn reduce_crossings(columns: &mut [Vec<ElementId>], edges: &[(ElementId, Element
     }
 }
 
-/// Reorders every band by where the members' dependency partners landed in
-/// a previous arrangement: a child moves toward the place its partners
-/// occupy, so its edges travel the shortest way. The move stays inside the
-/// child's band: the dependency layering decided the band, and refinement
-/// must never move a child across layers. Members without partners keep
-/// their place.
-fn refine_sibling_orders(
-    orders: &mut BTreeMap<ElementId, Vec<Vec<ElementId>>>,
-    depends: &[(ElementId, ElementId)],
-    flows: &BTreeMap<ElementId, Flow>,
-    previous: &Layout,
-) {
-    let mut partners: BTreeMap<&ElementId, Vec<&ElementId>> = BTreeMap::new();
-    for (from, to) in depends {
-        partners.entry(from).or_default().push(to);
-        partners.entry(to).or_default().push(from);
-    }
+/// A frame's children in the two blocks the frame shows them in, each
+/// split into dependency bands. The files hold everything that is not a
+/// directory: the files of a directory, the declarations of a file or of a
+/// declaration. The subdirectories hold the directories.
+struct Blocks {
+    files: Vec<Vec<ElementId>>,
+    subdirectories: Vec<Vec<ElementId>>,
+}
 
-    let mut keys: BTreeMap<ElementId, Pos2> = BTreeMap::new();
-    for bands in orders.values() {
-        for kid in bands.iter().flatten() {
-            // A container follows its whole subtree's partners: the edges
-            // that matter attach to its descendants.
-            let members = subtree(kid, orders);
-            let centers = members.iter().flat_map(|member| {
-                partners
-                    .get(member)
-                    .into_iter()
-                    .flatten()
-                    .filter(|partner| !members.contains(**partner))
-                    .filter_map(|partner| previous.rects.get(*partner))
-                    .map(Rect::center)
+impl Blocks {
+    /// Every dependency of the view lifts each endpoint to its
+    /// ancestor-or-self among the siblings, exactly as the top level lifts
+    /// to the roots, so an edge between deeply nested descendants still
+    /// layers the frames that enclose them. Only a pair inside one block
+    /// bands that block; a pair between the blocks decides nothing.
+    fn of(
+        view: &ArchitectureGraph,
+        siblings: &[ElementId],
+        depends: &[(ElementId, ElementId)],
+        parents: &BTreeMap<ElementId, ElementId>,
+    ) -> Self {
+        let set: BTreeSet<ElementId> = siblings.iter().cloned().collect();
+        let lift = |id: &ElementId| -> Option<ElementId> {
+            let mut current = id.clone();
+            loop {
+                if set.contains(&current) {
+                    return Some(current);
+                }
+                current = parents.get(&current)?.clone();
+            }
+        };
+        let lifted: Lifted = depends
+            .iter()
+            .filter_map(|(from, to)| Some((lift(from)?, lift(to)?)))
+            .filter(|(from, to)| from != to)
+            .collect();
+
+        let (subdirectories, files): (BTreeSet<ElementId>, BTreeSet<ElementId>) =
+            set.iter().cloned().partition(|id| {
+                view.element(id)
+                    .expect("every sibling is an element of the view")
+                    .kind()
+                    == ElementKind::Directory
             });
-            let key = centroid(centers).unwrap_or_else(|| previous.rects[kid].center());
-            keys.insert(kid.clone(), key);
-        }
-    }
-    // The sort is stable, so children whose partners pull them to the same
-    // place keep the crossing-reduced order they arrived in.
-    for (parent, bands) in orders.iter_mut() {
-        for band in bands.iter_mut() {
-            band.sort_by(|a, b| in_reading_order(flows[parent], keys[a], keys[b]));
+        Self {
+            files: banded(view, &files, &lifted),
+            subdirectories: banded(view, &subdirectories, &lifted),
         }
     }
 }
 
-/// Which of two points comes first when a frame flowing this way is read:
-/// band members stand across the flow, so the one earlier across it, and
-/// among points of one rank the one earlier along it. Positions count in
-/// whole steps of [`GAP`], the closest two boxes ever come on either
-/// axis, so a centroid that misses a line by rounding still ranks with
-/// it.
-fn in_reading_order(flow: Flow, a: Pos2, b: Pos2) -> Ordering {
-    let step = |value: f32| (value / GAP).round();
-    let across = |point: Pos2| step(flow.across(point.to_vec2()));
-    let along = |point: Pos2| step(flow.along(point.to_vec2()));
-    across(a)
-        .partial_cmp(&across(b))
-        .unwrap_or(Ordering::Equal)
-        .then_with(|| along(a).partial_cmp(&along(b)).unwrap_or(Ordering::Equal))
-}
-
-fn subtree(
-    id: &ElementId,
-    orders: &BTreeMap<ElementId, Vec<Vec<ElementId>>>,
-) -> BTreeSet<ElementId> {
-    let mut members = BTreeSet::from([id.clone()]);
-    let mut queue = vec![id.clone()];
-    while let Some(current) = queue.pop() {
-        for child in orders.get(&current).into_iter().flatten().flatten() {
-            if members.insert(child.clone()) {
-                queue.push(child.clone());
-            }
-        }
-    }
-    members
-}
-
-/// Siblings split into dependency bands: every dependency of the view
-/// lifts each endpoint to its ancestor-or-self among the siblings, exactly
-/// as the top level lifts to the roots, so an edge between deeply nested
-/// descendants still layers the frames that enclose them. Longest-path
-/// layers become the bands, and each band orders to reduce crossings.
+/// One block's members split into dependency bands over the lifted pairs
+/// with both ends in the block. Longest-path layers become the bands, and
+/// each band stands in order of its members' names, whatever the case of
+/// their letters. The order reads only the members and the dependencies
+/// lifted to them, so it is the same in every cut that draws them and
+/// differs only in what is open. A box's
+/// own name decides, never a plan's rename for it: renaming a box never
+/// moves it.
 fn banded(
-    siblings: &[ElementId],
-    depends: &[(ElementId, ElementId)],
-    parents: &BTreeMap<ElementId, ElementId>,
+    view: &ArchitectureGraph,
+    members: &BTreeSet<ElementId>,
+    lifted: &Lifted,
 ) -> Vec<Vec<ElementId>> {
-    let set: BTreeSet<&ElementId> = siblings.iter().collect();
-    let lift = |id: &ElementId| -> Option<ElementId> {
-        let mut current = id.clone();
-        loop {
-            if set.contains(&current) {
-                return Some(current);
-            }
-            current = parents.get(&current)?.clone();
-        }
-    };
-    let lifted: Vec<(ElementId, ElementId)> = depends
+    let inside: Lifted = lifted
         .iter()
-        .filter_map(|(from, to)| Some((lift(from)?, lift(to)?)))
-        .filter(|(from, to)| from != to)
+        .filter(|(from, to)| members.contains(from) && members.contains(to))
+        .cloned()
         .collect();
-
-    let layer = layers(siblings, &lifted);
+    let layer = layers(members, &inside);
     let mut grouped: BTreeMap<usize, Vec<ElementId>> = BTreeMap::new();
-    for sibling in siblings {
+    for member in members {
         grouped
-            .entry(layer[sibling])
+            .entry(layer[member])
             .or_default()
-            .push(sibling.clone());
+            .push(member.clone());
     }
+    let name_of = |id: &ElementId| -> String {
+        view.element(id)
+            .expect("every sibling is an element of the view")
+            .name()
+            .as_str()
+            .to_lowercase()
+    };
     let mut bands: Vec<Vec<ElementId>> = grouped.into_values().collect();
     for band in &mut bands {
-        band.sort();
+        band.sort_by_cached_key(|id| (name_of(id), id.clone()));
     }
-    reduce_crossings(&mut bands, &lifted);
     bands
 }
 
 /// Longest-path layering: an element sits one layer past everything that
-/// depends on it. Cycles cut at the revisit.
-fn layers(nodes: &[ElementId], edges: &[(ElementId, ElementId)]) -> BTreeMap<ElementId, usize> {
+/// depends on it. A cycle cuts at the revisit; the walk visits nodes and
+/// their dependents in order of id, so a cycle always cuts at the same
+/// place.
+fn layers(nodes: &BTreeSet<ElementId>, edges: &Lifted) -> BTreeMap<ElementId, usize> {
     fn visit(
         node: &ElementId,
-        incoming: &BTreeMap<&ElementId, Vec<&ElementId>>,
+        incoming: &BTreeMap<&ElementId, BTreeSet<&ElementId>>,
         memo: &mut BTreeMap<ElementId, usize>,
         visiting: &mut BTreeSet<ElementId>,
     ) -> usize {
@@ -653,9 +777,9 @@ fn layers(nodes: &[ElementId], edges: &[(ElementId, ElementId)]) -> BTreeMap<Ele
         layer
     }
 
-    let mut incoming: BTreeMap<&ElementId, Vec<&ElementId>> = BTreeMap::new();
+    let mut incoming: BTreeMap<&ElementId, BTreeSet<&ElementId>> = BTreeMap::new();
     for (from, to) in edges {
-        incoming.entry(to).or_default().push(from);
+        incoming.entry(to).or_default().insert(from);
     }
     let mut memo = BTreeMap::new();
     let mut visiting = BTreeSet::new();
@@ -663,16 +787,6 @@ fn layers(nodes: &[ElementId], edges: &[(ElementId, ElementId)]) -> BTreeMap<Ele
         visit(node, &incoming, &mut memo, &mut visiting);
     }
     memo
-}
-
-fn centroid(points: impl Iterator<Item = Pos2>) -> Option<Pos2> {
-    let mut sum = Vec2::ZERO;
-    let mut count = 0.0_f32;
-    for point in points {
-        sum += point.to_vec2();
-        count += 1.0;
-    }
-    (count > 0.0).then(|| (sum / count).to_pos2())
 }
 
 fn average(values: impl Iterator<Item = f32>) -> Option<f32> {
@@ -694,10 +808,19 @@ fn growth_of(weight: usize) -> f32 {
 }
 
 /// The width a box offers what it writes along its top: its name, glyph
-/// included, and beside the name the row of its mark labels, so the canvas
-/// never has to write a label over the name.
+/// included, after the name its file count, and after that the row of its
+/// mark labels, so the canvas never has to write one over another.
 fn label_extent(label: &Label) -> f32 {
-    label_width(&label.text()) + marks_width(&label.marks)
+    label_width(&label.text()) + count_width(label.aside.count()) + marks_width(&label.marks)
+}
+
+/// The width a file count claims after a name: the clearance that keeps it
+/// off the name, and its words at [`FILE_COUNT_SIZE`]. A label without a count
+/// claims nothing.
+fn count_width(count: Option<FileCount>) -> f32 {
+    count.map_or(0.0, |count| {
+        FILE_COUNT_CLEARANCE + characters(&count.words()) * ADVANCE * FILE_COUNT_SIZE / LABEL_SIZE
+    })
 }
 
 fn label_width(name: &str) -> f32 {
@@ -733,9 +856,11 @@ mod tests {
     use super::*;
     use crate::fixture::{add, contain, id};
     use crate::glyph;
+    use crate::label::Aside;
     use cutaway_architecture::{
         AnalyzerName, Colour, Element, ElementName, Mark, MarkLabel, PackageName, Relation,
     };
+    use cutaway_lenses::{Cut, boundary_view};
 
     /// An element of the kind its id names, standing on its own.
     fn add_top(graph: &mut ArchitectureGraph, text: &str) -> ElementId {
@@ -771,7 +896,12 @@ mod tests {
         let dependency = add_top(&mut graph, "domain");
         depend(&mut graph, &dependent, &dependency);
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         assert!(layout.rects[&dependent].max.x < layout.rects[&dependency].min.x);
     }
 
@@ -786,7 +916,12 @@ mod tests {
         depend(&mut graph, &left_a, &right_a);
         depend(&mut graph, &left_b, &right_a);
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         let separate = [
             (&left, &right),
             (&left_a, &left_b),
@@ -810,7 +945,12 @@ mod tests {
         let light = add_top(&mut graph, "omega");
 
         let weights = BTreeMap::from([(heavy.clone(), 49), (light.clone(), 0)]);
-        let layout = compute(&graph, &weights, &Renames::default());
+        let layout = compute(
+            &graph,
+            &weights,
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         assert!(layout.rects[&heavy].area() > layout.rects[&light].area());
     }
 
@@ -820,14 +960,20 @@ mod tests {
         let directory = add_top(&mut graph, "crowded");
         for index in 0..16 {
             add_inside(&mut graph, &directory, &format!("crowded/m{index:02}.rs"));
+            add_inside(&mut graph, &directory, &format!("crowded/d{index:02}"));
         }
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         let box_of = layout.rects[&directory];
         let aspect = box_of.width() / box_of.height();
         assert!(
             (0.34..=3.0).contains(&aspect),
-            "a container of 16 children reads at {aspect}:1"
+            "a container of 16 files and 16 subdirectories reads at {aspect}:1"
         );
     }
 
@@ -837,22 +983,33 @@ mod tests {
         let directory = add_top(&mut graph, "mixed");
         let mut children = Vec::new();
         for index in 0..12 {
-            let child = add_inside(&mut graph, &directory, &format!("mixed/m{index:02}.rs"));
-            // Every third child holds two of its own, so rows meet boxes of
-            // very different heights.
+            let file = add_inside(&mut graph, &directory, &format!("mixed/m{index:02}.rs"));
+            let subdirectory = add_inside(&mut graph, &directory, &format!("mixed/d{index:02}"));
+            // Every third file and subdirectory holds two of its own, so runs
+            // meet boxes of very different sizes in both blocks.
             if index % 3 == 0 {
                 for inner in 0..2 {
                     add_inside(
                         &mut graph,
-                        &child,
-                        &format!("mixed/m{index:02}/i{inner}.rs"),
+                        &file,
+                        &format!("mixed/m{index:02}.rs#function:inner_{inner}"),
+                    );
+                    add_inside(
+                        &mut graph,
+                        &subdirectory,
+                        &format!("mixed/d{index:02}/i{inner}.rs"),
                     );
                 }
             }
-            children.push(child);
+            children.extend([file, subdirectory]);
         }
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         for (index, a) in children.iter().enumerate() {
             assert!(
                 layout.rects[&directory].contains_rect(layout.rects[a]),
@@ -873,13 +1030,18 @@ mod tests {
     fn a_siblings_dependency_sits_in_a_band_beneath_it() {
         let mut graph = ArchitectureGraph::new();
         let directory = add_top(&mut graph, "pkg");
-        // The dependent sorts after its dependency by id, so only the
+        // The dependent sorts after its dependency by name, so only the
         // layering can put it first along the flow.
         let dependent = add_inside(&mut graph, &directory, "pkg/z-app.rs");
         let dependency = add_inside(&mut graph, &directory, "pkg/a-domain.rs");
         depend(&mut graph, &dependent, &dependency);
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         assert!(layout.rects[&dependent].max.y < layout.rects[&dependency].min.y);
     }
 
@@ -895,7 +1057,12 @@ mod tests {
         let dependency = add_inside(&mut graph, &dependency_frame, "pkg/a-used/inner.rs");
         depend(&mut graph, &dependent, &dependency);
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         assert!(layout.rects[&dependent_frame].max.y < layout.rects[&dependency_frame].min.y);
     }
 
@@ -903,7 +1070,7 @@ mod tests {
     fn the_flow_turns_at_each_nesting_level() {
         let mut graph = ArchitectureGraph::new();
         let directory = add_top(&mut graph, "pkg");
-        // Every dependent sorts after its dependency by id, so only the
+        // Every dependent sorts after its dependency by name, so only the
         // layering can put it first along each level's flow.
         let outer_dependent = add_inside(&mut graph, &directory, "pkg/z-user");
         let outer_dependency = add_inside(&mut graph, &directory, "pkg/a-used");
@@ -920,7 +1087,12 @@ mod tests {
         depend(&mut graph, &inner_dependent, &inner_dependency);
         depend(&mut graph, &deep_dependent, &deep_dependency);
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         assert!(
             layout.rects[&outer_dependent].max.y < layout.rects[&outer_dependency].min.y,
             "a top-level frame's contents flow downward"
@@ -946,22 +1118,29 @@ mod tests {
         for caller in &callers {
             depend(&mut graph, caller, &sink);
         }
+        // Enough subdirectories that a limit counted over the whole frame
+        // would let a run of files hold four.
+        for index in 0..30 {
+            add_inside(&mut graph, &directory, &format!("hub/d{index:02}"));
+        }
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
-        let mut runs: BTreeMap<u32, usize> = BTreeMap::new();
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         for caller in &callers {
             assert!(
                 layout.rects[caller].max.y < layout.rects[&sink].min.y,
                 "{caller} does not read before its dependency"
             );
-            *runs
-                .entry(layout.rects[caller].min.y.to_bits())
-                .or_default() += 1;
         }
+        let runs = runs_in(&layout, &directory, &callers);
         assert!(runs.len() > 1, "ten callers line up into one run");
         assert!(
-            runs.values().all(|members| *members <= 3),
-            "a wrapped run outgrows the wrap limit"
+            runs.iter().all(|run| run.len() <= 3),
+            "a run of files outgrows the wrap limit of the files alone"
         );
     }
 
@@ -969,24 +1148,32 @@ mod tests {
     fn independent_children_spread_into_several_runs() {
         let mut graph = ArchitectureGraph::new();
         let directory = add_top(&mut graph, "flat");
-        let children: Vec<ElementId> = (0..12)
+        let files: Vec<ElementId> = (0..12)
             .map(|index| add_inside(&mut graph, &directory, &format!("flat/m{index:02}.rs")))
             .collect();
-
-        let layout = compute(&graph, &no_weights(), &Renames::default());
-        let runs: BTreeSet<u32> = children
-            .iter()
-            .map(|child| layout.rects[child].min.y.to_bits())
+        let subdirectories: Vec<ElementId> = (0..12)
+            .map(|index| add_inside(&mut graph, &directory, &format!("flat/d{index:02}")))
             .collect();
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         assert!(
-            runs.len() > 1,
-            "twelve independent children form one long line"
+            runs_in(&layout, &directory, &files).len() > 1,
+            "twelve independent files form one long line"
+        );
+        assert!(
+            runs_in(&layout, &directory, &subdirectories).len() > 1,
+            "twelve independent subdirectories form one long line"
         );
         let box_of = layout.rects[&directory];
         let aspect = box_of.width() / box_of.height();
         assert!(
             (0.34..=3.0).contains(&aspect),
-            "twelve independent children read at {aspect}:1"
+            "twelve independent files and twelve subdirectories read at {aspect}:1"
         );
     }
 
@@ -994,16 +1181,29 @@ mod tests {
     fn three_or_fewer_children_line_up_in_one_run() {
         let mut graph = ArchitectureGraph::new();
         let directory = add_top(&mut graph, "small");
-        let children: Vec<ElementId> = (0..3)
+        let files: Vec<ElementId> = (0..3)
             .map(|index| add_inside(&mut graph, &directory, &format!("small/m{index}.rs")))
             .collect();
-
-        let layout = compute(&graph, &no_weights(), &Renames::default());
-        let runs: BTreeSet<u32> = children
-            .iter()
-            .map(|child| layout.rects[child].min.y.to_bits())
+        let subdirectories: Vec<ElementId> = (0..3)
+            .map(|index| add_inside(&mut graph, &directory, &format!("small/d{index}")))
             .collect();
-        assert_eq!(runs.len(), 1, "three children wrap into several runs");
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        assert_eq!(
+            runs_in(&layout, &directory, &files).len(),
+            1,
+            "three files wrap into several runs"
+        );
+        assert_eq!(
+            runs_in(&layout, &directory, &subdirectories).len(),
+            1,
+            "three subdirectories wrap into several runs"
+        );
     }
 
     #[test]
@@ -1016,8 +1216,18 @@ mod tests {
             depend(&mut graph, &module, &sink);
         }
 
-        let first = compute(&graph, &no_weights(), &Renames::default());
-        let second = compute(&graph, &no_weights(), &Renames::default());
+        let first = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        let second = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         assert_eq!(first.rects, second.rects);
     }
 
@@ -1025,25 +1235,37 @@ mod tests {
     fn packing_keeps_the_dependency_reading_order() {
         let mut graph = ArchitectureGraph::new();
         let directory = add_top(&mut graph, "chain");
-        let chain: Vec<ElementId> = (0..9)
+        // Each chain runs against the order of the names, so only the
+        // dependencies can set it.
+        let files: Vec<ElementId> = (0..9)
+            .rev()
             .map(|index| add_inside(&mut graph, &directory, &format!("chain/m{index}.rs")))
             .collect();
-        for pair in chain.windows(2) {
-            depend(&mut graph, &pair[0], &pair[1]);
+        let subdirectories: Vec<ElementId> = (0..9)
+            .rev()
+            .map(|index| add_inside(&mut graph, &directory, &format!("chain/d{index}")))
+            .collect();
+        for chain in [&files, &subdirectories] {
+            for pair in chain.windows(2) {
+                depend(&mut graph, &pair[0], &pair[1]);
+            }
         }
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
-        for pair in chain.windows(2) {
-            let (dependent, dependency) = (layout.rects[&pair[0]], layout.rects[&pair[1]]);
-            let reads_first = dependent.center().y < dependency.center().y
-                || (dependent.center().y - dependency.center().y).abs() < 1.0
-                    && dependent.center().x < dependency.center().x;
-            assert!(
-                reads_first,
-                "{} does not read before {}",
-                pair[0].as_str(),
-                pair[1].as_str()
-            );
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        for chain in [&files, &subdirectories] {
+            for pair in chain.windows(2) {
+                assert!(
+                    reads_before(&layout, &directory, &pair[0], &pair[1]),
+                    "{} does not read before {}",
+                    pair[0],
+                    pair[1]
+                );
+            }
         }
     }
 
@@ -1055,7 +1277,12 @@ mod tests {
         let plain_frame = add_top(&mut graph, "beta.rs#type:Beta");
         let plain = add_inside(&mut graph, &plain_frame, "beta.rs#function:y");
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         let difference = (layout.rects[&nested].width() - layout.rects[&plain].width()).abs();
         assert!(
             difference < 1.0,
@@ -1066,12 +1293,112 @@ mod tests {
     #[test]
     fn a_box_leaves_room_for_the_kind_glyph_beside_the_name() {
         let mut graph = ArchitectureGraph::new();
-        let directory = add_top(&mut graph, "app");
+        let file = add_top(&mut graph, "app.rs");
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
-        assert!(
-            layout.rects[&directory].width() >= label_width(&format!("{} app", glyph::DIRECTORY))
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
         );
+        assert!(layout.rects[&file].width() >= label_width(&format!("{} app.rs", glyph::FILE)));
+    }
+
+    /// A directory `app` holding a file with a declaration in it, a
+    /// subdirectory two levels deep with a file on each level, and an
+    /// empty subdirectory.
+    fn nested_files() -> ArchitectureGraph {
+        crate::fixture::graph_of(
+            &[
+                "app",
+                "app/main.rs",
+                "app/main.rs#type:Main",
+                "app/core",
+                "app/core/lib.rs",
+                "app/core/deep",
+                "app/core/deep/leaf.rs",
+                "app/empty",
+            ],
+            &[
+                ("app", "app/main.rs"),
+                ("app/main.rs", "app/main.rs#type:Main"),
+                ("app", "app/core"),
+                ("app/core", "app/core/lib.rs"),
+                ("app/core", "app/core/deep"),
+                ("app/core/deep", "app/core/deep/leaf.rs"),
+                ("app", "app/empty"),
+            ],
+            &[],
+        )
+    }
+
+    #[test]
+    fn a_directory_counts_every_file_beneath_it_at_any_depth() {
+        let counts = FileCounts::of(&nested_files());
+        assert_eq!(counts.beneath(&id("app")), Some(3));
+        assert_eq!(counts.beneath(&id("app/core")), Some(2));
+        assert_eq!(counts.beneath(&id("app/core/deep")), Some(1));
+        assert_eq!(
+            counts.beneath(&id("app/empty")),
+            Some(0),
+            "a directory holding no files counts zero"
+        );
+        assert_eq!(
+            counts.beneath(&id("app/main.rs")),
+            Some(0),
+            "a declaration inside a file is no file"
+        );
+    }
+
+    #[test]
+    fn a_closed_directory_has_room_for_its_name_and_its_count() {
+        let graph = nested_files();
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+        let counts = FileCounts::of(&graph);
+        let app = id("app");
+
+        let layout = compute(&view.graph, &no_weights(), &counts, &Renames::default());
+
+        let label = Labels::of(&view.graph).counting(&counts).label(&app);
+        assert_eq!(
+            label.aside,
+            Aside::Count(FileCount(3)),
+            "a closed directory carries its count and no glyph"
+        );
+        let room = count_width(label.aside.count());
+        assert!(room > 0.0);
+        assert!(
+            layout.rects[&app].width() >= label_width(&label.text()) + room,
+            "the box fits the name, the clearance and the count's words"
+        );
+    }
+
+    #[test]
+    fn a_folded_box_writes_the_count_of_the_files_beneath_it() {
+        let graph = crate::fixture::graph_of(
+            &[
+                ".",
+                "crates",
+                "crates/app",
+                "crates/app/main.rs",
+                "README.md",
+            ],
+            &[
+                (".", "crates"),
+                (".", "README.md"),
+                ("crates", "crates/app"),
+                ("crates/app", "crates/app/main.rs"),
+            ],
+            &[],
+        );
+        let view = boundary_view(&graph, &Cut::whole()).unwrap();
+        let counts = FileCounts::of(&graph);
+
+        let label = Labels::of(&view.graph)
+            .counting(&counts)
+            .label(&id("crates/app"));
+        assert_eq!(label.name, "crates/app/", "the chain folds into one box");
+        assert_eq!(label.aside, Aside::Count(FileCount(1)));
     }
 
     /// A lone directory `engine` carrying a mark of each of these labels.
@@ -1101,14 +1428,23 @@ mod tests {
     }
 
     fn width_of_engine(graph: &ArchitectureGraph) -> f32 {
-        compute(graph, &no_weights(), &Renames::default()).rects[&id("engine")].width()
+        compute(
+            graph,
+            &no_weights(),
+            &FileCounts::of(graph),
+            &Renames::default(),
+        )
+        .rects[&id("engine")]
+            .width()
     }
 
     #[test]
     fn a_box_without_marks_reserves_nothing_beside_its_name() {
         let graph = marked(&[]);
-        let name = Labels::of(&graph).label(&id("engine")).text();
-        assert!((width_of_engine(&graph) - label_width(&name)).abs() < 0.01);
+        let counts = FileCounts::of(&graph);
+        let label = Labels::of(&graph).counting(&counts).label(&id("engine"));
+        let written = label_width(&label.text()) + count_width(label.aside.count());
+        assert!((width_of_engine(&graph) - written).abs() < 0.01);
     }
 
     #[test]
@@ -1146,6 +1482,260 @@ mod tests {
         );
     }
 
+    /// Whether `a` reads before `b` inside the frame `parent` holding both:
+    /// earlier along the frame's flow, and at one place along it, earlier
+    /// across it.
+    fn reads_before(layout: &Layout, parent: &ElementId, a: &ElementId, b: &ElementId) -> bool {
+        let flow = flow_inside(layout, parent);
+        let (a, b) = (layout.rects[a].min.to_vec2(), layout.rects[b].min.to_vec2());
+        let along = flow.along(a) - flow.along(b);
+        if along.abs() >= 0.5 {
+            return along < 0.0;
+        }
+        flow.across(a) < flow.across(b)
+    }
+
+    /// The flow inside a frame drawn in the layout.
+    fn flow_inside(layout: &Layout, frame: &ElementId) -> Flow {
+        let depth = layout
+            .containers
+            .iter()
+            .find(|nested| &nested.id == frame)
+            .map(|nested| nested.depth)
+            .expect("the frame is drawn as a frame");
+        Flow::at(depth)
+    }
+
+    /// Some children of `frame` grouped into the runs they stand in: runs in
+    /// order along the frame's flow, each run's members in order across it.
+    fn runs_in(layout: &Layout, frame: &ElementId, children: &[ElementId]) -> Vec<Vec<ElementId>> {
+        let flow = flow_inside(layout, frame);
+        let corner = |id: &ElementId| layout.rects[id].min.to_vec2();
+        let mut ordered: Vec<&ElementId> = children.iter().collect();
+        ordered.sort_by(|a, b| {
+            let (a, b) = (corner(a), corner(b));
+            flow.along(a)
+                .total_cmp(&flow.along(b))
+                .then(flow.across(a).total_cmp(&flow.across(b)))
+        });
+        let mut runs: Vec<Vec<ElementId>> = Vec::new();
+        let mut run_along = None;
+        for id in ordered {
+            let along = flow.along(corner(id));
+            match (runs.last_mut(), run_along) {
+                (Some(run), Some(start)) if along - start < 0.5 => run.push(id.clone()),
+                _ => {
+                    runs.push(vec![id.clone()]);
+                    run_along = Some(along);
+                }
+            }
+        }
+        runs
+    }
+
+    /// Where the content of `frame` starts across the frame's flow.
+    fn content_start_across(layout: &Layout, frame: &ElementId) -> f32 {
+        let content = layout.rects[frame].min + vec2(PADDING, HEADER + PADDING);
+        flow_inside(layout, frame).across(content.to_vec2())
+    }
+
+    /// The children of every frame of a view, keyed by the frame.
+    fn frames_of(view: &ArchitectureGraph) -> BTreeMap<ElementId, Vec<ElementId>> {
+        let mut frames: BTreeMap<ElementId, Vec<ElementId>> = BTreeMap::new();
+        for relation in view.relations() {
+            if relation.kind == RelationKind::Contains {
+                frames
+                    .entry(relation.from.clone())
+                    .or_default()
+                    .push(relation.to.clone());
+            }
+        }
+        frames
+    }
+
+    /// Asserts that every two siblings drawn in both cuts read in the same
+    /// order in both.
+    fn assert_sibling_order_holds(graph: &ArchitectureGraph, before: &Cut, after: &Cut) {
+        let weights = concept_weights(graph);
+        let draw = |cut: &Cut| {
+            let view = boundary_view(graph, cut).unwrap();
+            let layout = compute(
+                &view.graph,
+                &weights,
+                &FileCounts::of(&view.graph),
+                &Renames::default(),
+            );
+            (frames_of(&view.graph), layout)
+        };
+        let (frames, first) = draw(before);
+        let (later_frames, second) = draw(after);
+        for (parent, children) in &frames {
+            let Some(later_children) = later_frames.get(parent) else {
+                continue;
+            };
+            let shared: Vec<&ElementId> = children
+                .iter()
+                .filter(|child| later_children.contains(child))
+                .collect();
+            for (index, a) in shared.iter().enumerate() {
+                for b in &shared[index + 1..] {
+                    assert_eq!(
+                        reads_before(&first, parent, a, b),
+                        reads_before(&second, parent, a, b),
+                        "{a} and {b} inside {parent} swap places between {:?} and {:?}",
+                        before.open,
+                        after.open,
+                    );
+                }
+            }
+        }
+    }
+
+    /// A project several levels deep, under the root `.`; every path sits
+    /// inside the path before its last `/`.
+    ///
+    /// - `engine/core` and `engine/core-io` depend on each other only
+    ///   through their descendants, and both on `engine/base`. Opening
+    ///   `core` turns its edges from `core`'s into its children's, which
+    ///   sort after `core-io`'s: the cycle's edges change in order and in
+    ///   number.
+    /// - `kit/alpha`'s files depend on `kit/zeta.rs` twice and on
+    ///   `kit/xeno.rs` once, so opening it multiplies the edges it carries.
+    /// - `app` and `engine` depend on each other, and `util`'s files are
+    ///   depended on from far away.
+    fn layered_project() -> ArchitectureGraph {
+        let paths = [
+            "README.md",
+            "app",
+            "app/main.rs",
+            "app/ui",
+            "app/ui/view.rs",
+            "app/ui/input.rs",
+            "app/cli",
+            "app/cli/args.rs",
+            "app/cli/run.rs",
+            "engine",
+            "engine/base",
+            "engine/base/model.rs",
+            "engine/base/store.rs",
+            "engine/core",
+            "engine/core/lib.rs",
+            "engine/core/wire.rs",
+            "engine/core/run",
+            "engine/core/run/a.rs",
+            "engine/core/run/b.rs",
+            "engine/core-io",
+            "engine/core-io/read.rs",
+            "engine/core-io/write.rs",
+            "kit",
+            "kit/alpha",
+            "kit/alpha/one.rs",
+            "kit/alpha/two.rs",
+            "kit/alpha/three.rs",
+            "kit/beta.rs",
+            "kit/xeno.rs",
+            "kit/yarn.rs",
+            "kit/zeta.rs",
+            "util",
+            "util/fmt.rs",
+            "util/log.rs",
+            "util/time.rs",
+        ];
+        let contains: Vec<(&str, &str)> = paths
+            .iter()
+            .map(|path| {
+                (
+                    path.rsplit_once('/').map_or(".", |(parent, _)| parent),
+                    *path,
+                )
+            })
+            .collect();
+        let elements: Vec<&str> = std::iter::once(".").chain(paths).collect();
+        crate::fixture::graph_of(
+            &elements,
+            &contains,
+            &[
+                ("engine/core/run/a.rs", "engine/core-io/read.rs"),
+                ("engine/core-io/write.rs", "engine/core/wire.rs"),
+                ("engine/core/lib.rs", "engine/base/model.rs"),
+                ("engine/core-io/read.rs", "engine/base/store.rs"),
+                ("engine/core/run/b.rs", "engine/core/lib.rs"),
+                ("kit/alpha/one.rs", "kit/zeta.rs"),
+                ("kit/alpha/two.rs", "kit/zeta.rs"),
+                ("kit/alpha/three.rs", "kit/xeno.rs"),
+                ("kit/beta.rs", "kit/yarn.rs"),
+                ("kit/alpha/one.rs", "engine/core/lib.rs"),
+                ("app/cli/run.rs", "app/ui/view.rs"),
+                ("app/ui/view.rs", "engine/core/wire.rs"),
+                ("app/cli/run.rs", "engine/core-io/write.rs"),
+                ("engine/base/store.rs", "app/ui/input.rs"),
+                ("app/main.rs", "util/log.rs"),
+                ("app/ui/view.rs", "util/time.rs"),
+                ("kit/beta.rs", "util/fmt.rs"),
+                ("README.md", "util/fmt.rs"),
+            ],
+        )
+    }
+
+    #[test]
+    fn opening_a_box_never_changes_the_order_of_its_siblings() {
+        let graph = layered_project();
+        let start = Cut::whole();
+        let start_view = boundary_view(&graph, &start).unwrap();
+        for boundary in &start_view.openable {
+            let mut opened = start.clone();
+            assert!(opened.expand(&start_view, boundary));
+            assert_sibling_order_holds(&graph, &start, &opened);
+        }
+
+        // Open one box at a time, down to the deepest frame.
+        let mut cut = start;
+        loop {
+            let view = boundary_view(&graph, &cut).unwrap();
+            let Some(next) = view.openable.iter().next() else {
+                break;
+            };
+            let mut opened = cut.clone();
+            assert!(opened.expand(&view, next));
+            assert_sibling_order_holds(&graph, &cut, &opened);
+            cut = opened;
+        }
+    }
+
+    #[test]
+    fn boxes_without_dependencies_stand_in_order_of_name_ignoring_case() {
+        let mut graph = ArchitectureGraph::new();
+        let directory = add_top(&mut graph, "project");
+        let cargo = add_inside(&mut graph, &directory, "project/Cargo.toml");
+        let claude = add_inside(&mut graph, &directory, "project/CLAUDE.md");
+        let flake = add_inside(&mut graph, &directory, "project/flake.nix");
+        let license = id("project/LICENSE");
+        graph
+            .add_element(Element::file(
+                license.clone(),
+                ElementName::new("LICENSE").unwrap(),
+                None,
+            ))
+            .unwrap();
+        crate::fixture::contain(&mut graph, "project", "project/LICENSE");
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        let expected = [&cargo, &claude, &flake, &license];
+        for pair in expected.windows(2) {
+            assert!(
+                reads_before(&layout, &directory, pair[0], pair[1]),
+                "{} does not read before {}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
+
     #[test]
     fn columns_reorder_so_that_edges_do_not_cross() {
         let mut graph = ArchitectureGraph::new();
@@ -1157,9 +1747,354 @@ mod tests {
         depend(&mut graph, &upper, &straight);
         depend(&mut graph, &lower, &crossed);
 
-        let layout = compute(&graph, &no_weights(), &Renames::default());
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
         let above =
             |a: &ElementId, b: &ElementId| layout.rects[a].center().y < layout.rects[b].center().y;
         assert_eq!(above(&upper, &lower), above(&straight, &crossed));
+    }
+
+    #[test]
+    fn the_files_of_a_frame_stand_before_its_subdirectories() {
+        let mut graph = ArchitectureGraph::new();
+        let directory = add_top(&mut graph, "pkg");
+        // Every file sorts after every subdirectory by name, so only the
+        // split into files and subdirectories can put the files first.
+        let files = [
+            add_inside(&mut graph, &directory, "pkg/z1.rs"),
+            add_inside(&mut graph, &directory, "pkg/z2.rs"),
+        ];
+        let inner = add_inside(&mut graph, &directory, "pkg/a");
+        let subdirectories = [inner.clone(), add_inside(&mut graph, &directory, "pkg/b")];
+        let inner_file = add_inside(&mut graph, &inner, "pkg/a/z.rs");
+        let inner_subdirectory = add_inside(&mut graph, &inner, "pkg/a/a");
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        for file in &files {
+            for subdirectory in &subdirectories {
+                assert!(
+                    layout.rects[file].max.y < layout.rects[subdirectory].min.y,
+                    "{file} does not stand above {subdirectory} in a downward frame"
+                );
+            }
+        }
+        assert!(
+            layout.rects[&inner_file].max.x < layout.rects[&inner_subdirectory].min.x,
+            "{inner_file} does not stand left of {inner_subdirectory} in a rightward frame"
+        );
+    }
+
+    #[test]
+    fn the_files_of_a_frame_stand_in_a_table() {
+        let mut graph = ArchitectureGraph::new();
+        let directory = add_top(&mut graph, "pkg");
+        let names = [
+            "a.rs",
+            "bbbbbbbbbbbbbbbb.rs",
+            "cc.rs",
+            "dddddddddd.rs",
+            "e.rs",
+            "ffff.rs",
+            "ggggggggggggggggggggg.rs",
+            "x.rs",
+            "yyyyyyyyyyy.rs",
+        ];
+        let files: Vec<ElementId> = names
+            .iter()
+            .map(|name| add_inside(&mut graph, &directory, &format!("pkg/{name}")))
+            .collect();
+        // A second band, so the table spans the runs of both.
+        depend(&mut graph, &files[0], &files[7]);
+        depend(&mut graph, &files[0], &files[8]);
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        let runs = runs_in(&layout, &directory, &files);
+        assert!(runs.len() > 2, "nine files form only {} runs", runs.len());
+        let slots = runs.iter().map(Vec::len).max().unwrap();
+        for slot in 0..slots {
+            let starts: BTreeSet<u32> = runs
+                .iter()
+                .filter_map(|run| run.get(slot))
+                .map(|file| layout.rects[file].min.x.to_bits())
+                .collect();
+            assert_eq!(starts.len(), 1, "slot {slot} starts at {starts:?}");
+        }
+    }
+
+    /// A directory of nine files in three runs of three, the fifth file
+    /// holding two declarations that are drawn only when `open`.
+    fn table_with_one_file(open: bool) -> ArchitectureGraph {
+        let mut graph = ArchitectureGraph::new();
+        let directory = add_top(&mut graph, "pkg");
+        for index in 1..=9 {
+            add_inside(&mut graph, &directory, &format!("pkg/f{index}.rs"));
+        }
+        if open {
+            let file = id("pkg/f5.rs");
+            add_inside(
+                &mut graph,
+                &file,
+                "pkg/f5.rs#function:a_function_with_a_long_name",
+            );
+            add_inside(&mut graph, &file, "pkg/f5.rs#type:AnotherLongTypeName");
+        }
+        graph
+    }
+
+    #[test]
+    fn table_columns_follow_closed_sizes_so_an_open_file_moves_only_what_follows_it() {
+        let open_graph = table_with_one_file(true);
+        let weights = concept_weights(&open_graph);
+        let closed_graph = table_with_one_file(false);
+        let closed = compute(
+            &closed_graph,
+            &weights,
+            &FileCounts::of(&closed_graph),
+            &Renames::default(),
+        );
+        let open = compute(
+            &open_graph,
+            &weights,
+            &FileCounts::of(&open_graph),
+            &Renames::default(),
+        );
+        let file = |index: usize| id(&format!("pkg/f{index}.rs"));
+        let opened = file(5);
+        assert!(
+            open.rects[&opened].width() > closed.rects[&opened].width(),
+            "the open file is no wider than the closed one"
+        );
+
+        for before in [1, 2, 3, 4].map(file) {
+            assert_eq!(
+                closed.rects[&before].min, open.rects[&before].min,
+                "{before} stands before the open file and moves"
+            );
+        }
+        assert!(
+            open.rects[&file(6)].min.x > closed.rects[&file(6)].min.x,
+            "the file after the open one in its run is not pushed aside"
+        );
+        for later in [7, 8, 9].map(file) {
+            assert_eq!(
+                closed.rects[&later].min.x.to_bits(),
+                open.rects[&later].min.x.to_bits(),
+                "{later} in a later run moves sideways"
+            );
+            assert!(
+                open.rects[&later].min.y > closed.rects[&later].min.y,
+                "{later} in a later run is not pushed down"
+            );
+        }
+    }
+
+    #[test]
+    fn a_dependency_between_two_subdirectories_still_orders_them() {
+        let mut graph = ArchitectureGraph::new();
+        let directory = add_top(&mut graph, "pkg");
+        add_inside(&mut graph, &directory, "pkg/lib.rs");
+        // The dependent sorts after its dependency by name, so only the
+        // layering can put it first along the flow.
+        let dependent = add_inside(&mut graph, &directory, "pkg/z-user");
+        let dependency = add_inside(&mut graph, &directory, "pkg/a-used");
+        depend(&mut graph, &dependent, &dependency);
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        assert!(layout.rects[&dependent].max.y < layout.rects[&dependency].min.y);
+    }
+
+    #[test]
+    fn a_dependency_between_a_file_and_a_subdirectory_does_not_move_either_block() {
+        let build = |wired: bool| {
+            let mut graph = ArchitectureGraph::new();
+            let directory = add_top(&mut graph, "pkg");
+            let first = add_inside(&mut graph, &directory, "pkg/a.rs");
+            let second = add_inside(&mut graph, &directory, "pkg/b.rs");
+            let left = add_inside(&mut graph, &directory, "pkg/x");
+            let right = add_inside(&mut graph, &directory, "pkg/y");
+            let inner = add_inside(&mut graph, &left, "pkg/x/inner.rs");
+            if wired {
+                depend(&mut graph, &right, &first);
+                depend(&mut graph, &inner, &second);
+                depend(&mut graph, &second, &right);
+            }
+            compute(
+                &graph,
+                &no_weights(),
+                &FileCounts::of(&graph),
+                &Renames::default(),
+            )
+        };
+        assert_eq!(build(false).rects, build(true).rects);
+    }
+
+    /// Asserts that opening one box between two cuts leaves in place every
+    /// box standing before it: before it in its own frame, or before one of
+    /// its enclosing frames in that frame's parent, and everything inside
+    /// those. Returns how many boxes it checked.
+    fn assert_everything_before_stays(
+        graph: &ArchitectureGraph,
+        before: &Cut,
+        after: &Cut,
+        opened: &ElementId,
+    ) -> usize {
+        let weights = concept_weights(graph);
+        let view = boundary_view(graph, before).unwrap();
+        let first = compute(
+            &view.graph,
+            &weights,
+            &FileCounts::of(&view.graph),
+            &Renames::default(),
+        );
+        let later_view = boundary_view(graph, after).unwrap();
+        let second = compute(
+            &later_view.graph,
+            &weights,
+            &FileCounts::of(&later_view.graph),
+            &Renames::default(),
+        );
+        let frames = frames_of(&view.graph);
+        let parent_of: BTreeMap<&ElementId, &ElementId> = frames
+            .iter()
+            .flat_map(|(frame, children)| children.iter().map(move |child| (child, frame)))
+            .collect();
+
+        let mut pending: Vec<&ElementId> = Vec::new();
+        let mut current = opened;
+        while let Some(frame) = parent_of.get(current) {
+            pending.extend(
+                frames[*frame]
+                    .iter()
+                    .filter(|sibling| reads_before(&first, frame, sibling, current)),
+            );
+            current = frame;
+        }
+        let mut checked = 0;
+        while let Some(id) = pending.pop() {
+            pending.extend(frames.get(id).into_iter().flatten());
+            let stayed = second
+                .rects
+                .get(id)
+                .unwrap_or_else(|| panic!("{id} is drawn only before {opened} opens"));
+            assert_eq!(
+                first.rects[id].min, stayed.min,
+                "{id} stands before {opened} and moves when it opens"
+            );
+            checked += 1;
+        }
+        checked
+    }
+
+    #[test]
+    fn opening_a_box_leaves_everything_before_it_in_place() {
+        let graph = layered_project();
+        let start = Cut::whole();
+        let start_view = boundary_view(&graph, &start).unwrap();
+        let mut checked = 0;
+        for boundary in &start_view.openable {
+            let mut opened = start.clone();
+            assert!(opened.expand(&start_view, boundary));
+            checked += assert_everything_before_stays(&graph, &start, &opened, boundary);
+        }
+
+        // Open one box at a time, down to the deepest frame.
+        let mut cut = start;
+        loop {
+            let view = boundary_view(&graph, &cut).unwrap();
+            let Some(next) = view.openable.iter().next() else {
+                break;
+            };
+            let mut opened = cut.clone();
+            assert!(opened.expand(&view, next));
+            checked += assert_everything_before_stays(&graph, &cut, &opened, next);
+            cut = opened;
+        }
+        assert!(checked > 0, "no box stands before any opened box");
+    }
+
+    #[test]
+    fn nothing_in_a_frame_is_centred() {
+        let mut graph = ArchitectureGraph::new();
+        let directory = add_top(&mut graph, "pkg");
+        let mut frames = vec![directory.clone()];
+        let mut children = BTreeMap::new();
+        let mut inside = |graph: &mut ArchitectureGraph, frame: &ElementId, text: &str| {
+            let child = add_inside(graph, frame, text);
+            children
+                .entry(frame.clone())
+                .or_insert_with(Vec::new)
+                .push(child.clone());
+            child
+        };
+        // Four files of different widths wrap into a full run and a short
+        // one; the subdirectories differ in size, and one of them holds a
+        // frame of its own whose runs differ too.
+        for name in ["a.rs", "a-much-longer-name.rs", "b.rs", "c.rs"] {
+            inside(&mut graph, &directory, &format!("pkg/{name}"));
+        }
+        for name in ["d1", "d2", "d3"] {
+            inside(&mut graph, &directory, &format!("pkg/{name}"));
+        }
+        let nested = inside(&mut graph, &directory, "pkg/nested");
+        frames.push(nested.clone());
+        for name in ["x.rs", "a-long-file-name.rs", "y.rs", "z.rs", "sub"] {
+            inside(&mut graph, &nested, &format!("pkg/nested/{name}"));
+        }
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        assert_eq!(layout.rects[&directory].min, Pos2::ZERO);
+        for frame in &frames {
+            let flow = flow_inside(&layout, frame);
+            let start = content_start_across(&layout, frame);
+            for run in runs_in(&layout, frame, &children[frame]) {
+                let first = flow.across(layout.rects[&run[0]].min.to_vec2());
+                assert!(
+                    (first - start).abs() < 0.01,
+                    "the run of {} inside {frame} starts at {first}, not at {start}",
+                    run[0]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_lone_top_level_box_stands_at_the_origin() {
+        let mut graph = ArchitectureGraph::new();
+        let directory = add_top(&mut graph, "pkg");
+        for index in 0..5 {
+            add_inside(&mut graph, &directory, &format!("pkg/m{index}.rs"));
+        }
+
+        let layout = compute(
+            &graph,
+            &no_weights(),
+            &FileCounts::of(&graph),
+            &Renames::default(),
+        );
+        assert_eq!(layout.rects[&directory].min, Pos2::ZERO);
     }
 }

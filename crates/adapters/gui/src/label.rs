@@ -6,7 +6,10 @@
 //! it. A directory's name ends in a slash, so a directory reads as one
 //! wherever its name is written, in a box, a panel or a search result. A kind glyph in front of a leaf says what the element is, so a
 //! function never reads like a type; a frame needs no glyph, because its
-//! form already says that it holds other boxes.
+//! form already says that it holds other boxes. A closed directory is drawn
+//! as a small open one and carries no glyph either: it writes after its
+//! name the number of files opening it would reveal, at any depth, so the
+//! reader sees where there is much to explore before opening anything.
 //!
 //! A declaration inside a declaration drops the part of its name the frame
 //! around it already spells, so the method `Config::new` inside the type
@@ -37,12 +40,13 @@ use eframe::egui::Color32;
 
 use crate::focus::Containment;
 use crate::glyph;
+use crate::layout::FileCounts;
 
-/// The text of one box: the name, the kind glyph in front of it when the
-/// glyph tells the reader something, and the marks the box carries.
+/// The text of one box: the name, what the box writes beside it, and the
+/// marks the box carries.
 pub(crate) struct Label {
-    pub(crate) glyph: Option<&'static str>,
     pub(crate) name: String,
+    pub(crate) aside: Aside,
     /// The labels of the box's marks, in the order their row reads from
     /// left to right. Empty for a box without marks.
     pub(crate) marks: Vec<MarkTag>,
@@ -66,10 +70,55 @@ impl MarkTag {
     }
 }
 
+/// What a box writes beside its name besides the name itself: a kind glyph
+/// in front of it, or a file count after it, never both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Aside {
+    /// A frame, whose form already says what it is, and a closed directory
+    /// of labels built without counts.
+    Nothing,
+    /// The kind glyph in front of the name of a closed box that is no
+    /// directory.
+    Glyph(&'static str),
+    /// The files opening a closed directory would reveal, after its name.
+    Count(FileCount),
+}
+
+impl Aside {
+    pub(crate) fn glyph(self) -> Option<&'static str> {
+        match self {
+            Self::Glyph(glyph) => Some(glyph),
+            Self::Nothing | Self::Count(_) => None,
+        }
+    }
+
+    pub(crate) fn count(self) -> Option<FileCount> {
+        match self {
+            Self::Count(count) => Some(count),
+            Self::Nothing | Self::Glyph(_) => None,
+        }
+    }
+}
+
+/// The number of files beneath a closed directory, at any depth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileCount(pub(crate) usize);
+
+impl FileCount {
+    /// The count as a box writes it: "0 files", "1 file", "214 files".
+    pub(crate) fn words(self) -> String {
+        match self.0 {
+            1 => "1 file".to_owned(),
+            count => format!("{count} files"),
+        }
+    }
+}
+
 impl Label {
-    /// Glyph and name as one string: the extent a box must offer its label.
+    /// Glyph and name as one string: the text a frame header or a summary
+    /// writes, which leaves out the file count.
     pub(crate) fn text(&self) -> String {
-        match self.glyph {
+        match self.aside.glyph() {
             Some(glyph) => format!("{glyph} {}", self.name),
             None => self.name.clone(),
         }
@@ -121,6 +170,10 @@ pub(crate) struct Labels<'a> {
     graph: &'a ArchitectureGraph,
     containment: Cow<'a, Containment>,
     renames: &'a Renames,
+    /// The files beneath each element, for the picture's closed
+    /// directories. A text beside the picture writes no count and leaves
+    /// this empty.
+    counts: Option<&'a FileCounts>,
 }
 
 impl<'a> Labels<'a> {
@@ -135,6 +188,7 @@ impl<'a> Labels<'a> {
             graph,
             containment: Cow::Owned(Containment::of(graph)),
             renames,
+            counts: None,
         }
     }
 
@@ -151,15 +205,61 @@ impl<'a> Labels<'a> {
             graph,
             containment: Cow::Borrowed(containment),
             renames,
+            counts: None,
         }
     }
 
+    /// The same labels with the files beneath each element written on the
+    /// closed directories. The counts must come from a graph that holds
+    /// every element these labels name.
+    pub(crate) fn counting(self, counts: &'a FileCounts) -> Self {
+        Self {
+            counts: Some(counts),
+            ..self
+        }
+    }
+
+    /// The label of a box as it is drawn: a frame writes its name alone,
+    /// because the box around its children already says what it is; a leaf
+    /// writes its closed label.
     pub(crate) fn label(&self, id: &ElementId) -> Label {
+        if self.containment.is_frame(id) {
+            return Label {
+                name: self.name(id),
+                aside: Aside::Nothing,
+                marks: self.marks(id),
+            };
+        }
+        self.closed(id)
+    }
+
+    /// The label of a box drawn closed, whether or not it is open now. A
+    /// directory writes the number of files opening it would reveal, and
+    /// no glyph: a closed directory is drawn as a small open one, and its
+    /// name stands where it stays when the directory opens. Every other
+    /// kind writes its glyph in front of its name.
+    pub(crate) fn closed(&self, id: &ElementId) -> Label {
+        let aside = match self.graph.element(id).map(Element::kind) {
+            Some(ElementKind::Directory) => self.count(id).map_or(Aside::Nothing, Aside::Count),
+            Some(kind) => Aside::Glyph(kind_symbol(kind)),
+            None => Aside::Nothing,
+        };
         Label {
-            glyph: self.glyph(id),
             name: self.name(id),
+            aside,
             marks: self.marks(id),
         }
+    }
+
+    /// The files beneath an element, where these labels were given counts.
+    fn count(&self, id: &ElementId) -> Option<FileCount> {
+        self.counts.map(|counts| {
+            FileCount(
+                counts.beneath(id).expect(
+                    "the counts come from a graph that holds every element these labels name",
+                ),
+            )
+        })
     }
 
     /// The marks a box writes, in the order the element holds them, which
@@ -235,17 +335,6 @@ impl<'a> Labels<'a> {
             name: self.qualified(id),
             joint,
         }
-    }
-
-    /// The kind glyph a box carries. A frame carries none: the box around
-    /// its children already says what it is.
-    fn glyph(&self, id: &ElementId) -> Option<&'static str> {
-        if self.containment.is_frame(id) {
-            return None;
-        }
-        self.graph
-            .element(id)
-            .map(|element| kind_symbol(element.kind()))
     }
 
     /// The name a box paints: a declaration inside a declaration drops the
@@ -631,11 +720,11 @@ mod tests {
         assert_eq!(
             labels
                 .label(&id("core/ports.rs#function:Analyzer::analyze"))
-                .glyph,
-            Some(kind_symbol(ElementKind::Function))
+                .aside,
+            Aside::Glyph(kind_symbol(ElementKind::Function))
         );
-        assert_eq!(labels.label(&id("core/ports.rs")).glyph, None);
-        assert_eq!(labels.label(&id("core")).glyph, None);
+        assert_eq!(labels.label(&id("core/ports.rs")).aside, Aside::Nothing);
+        assert_eq!(labels.label(&id("core")).aside, Aside::Nothing);
     }
 
     fn renaming(subject: &str, to: &str) -> Renames {
@@ -788,6 +877,48 @@ mod tests {
         let labels = Labels::of(&view);
         let leaf = labels.label(&id("core/ports.rs#function:Analyzer::analyze"));
         assert_eq!(leaf.text(), format!("{} analyze", glyph::FUNCTION));
+    }
+
+    #[test]
+    fn a_count_reads_in_words() {
+        assert_eq!(FileCount(0).words(), "0 files");
+        assert_eq!(FileCount(1).words(), "1 file");
+        assert_eq!(FileCount(2).words(), "2 files");
+    }
+
+    #[test]
+    fn labels_built_without_counts_write_none() {
+        let view = graph_of(&["core"], &[], &[]);
+        assert_eq!(Labels::of(&view).label(&id("core")).aside, Aside::Nothing);
+        assert_eq!(Labels::of(&view).closed(&id("core")).aside, Aside::Nothing);
+    }
+
+    #[test]
+    fn a_closed_directory_writes_its_count_and_no_glyph_and_its_text_leaves_the_count_out() {
+        let view = graph_of(&["core"], &[], &[]);
+        let counts = FileCounts::of(&graph_of(
+            &["core", "core/ports.rs"],
+            &[("core", "core/ports.rs")],
+            &[],
+        ));
+        let label = Labels::of(&view).counting(&counts).label(&id("core"));
+        assert_eq!(label.aside, Aside::Count(FileCount(1)));
+        assert_eq!(label.text(), "core/");
+    }
+
+    #[test]
+    fn a_box_reads_its_closed_label_whether_or_not_it_is_open_and_a_frame_writes_no_count() {
+        let view = view();
+        let counts = FileCounts::of(&view);
+        let labels = Labels::of(&view).counting(&counts);
+
+        assert_eq!(labels.label(&id("core")).aside, Aside::Nothing);
+        assert_eq!(labels.closed(&id("core")).aside, Aside::Count(FileCount(1)));
+        assert_eq!(
+            labels.closed(&id("core/ports.rs")).aside,
+            Aside::Glyph(glyph::FILE),
+            "a closed file writes its glyph and no count"
+        );
     }
 
     fn mark(by: &str, label: &str, package: &str, red: u8) -> Mark {

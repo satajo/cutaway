@@ -20,11 +20,12 @@ macro_rules! glyphs {
 }
 
 glyphs! {
-    /// One directory of the source tree. Shaded rather than solid, so it
-    /// reads apart from the inline module at the size a box gives them.
+    /// One directory of the source tree, written in text beside the
+    /// picture: search results and inspector headings. Shaded rather than
+    /// solid, so it reads apart from the inline module at text size.
     DIRECTORY = "▓";
     /// One module written inline in a file. Denser than the directory, so
-    /// the two read apart at the size a box gives them.
+    /// the two read apart wherever both are written.
     MODULE = "■";
     /// One file of the source tree. The pilcrow says plain text rather than
     /// code, and the mark is letterlike rather than square because the

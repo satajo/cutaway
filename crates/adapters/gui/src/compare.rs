@@ -28,6 +28,7 @@ use crate::camera::{self, Camera};
 use crate::canvas::{self, CanvasAction, Content, EdgeStatus, EdgeVisual, NodeStatus};
 use crate::focus::Containment;
 use crate::label::{Labels, Renames};
+use crate::layout::FileCounts;
 use crate::palette::Palette;
 use crate::{
     InspectVersionError, Scene, Selection, VersionInspector, glyph, inspector, layout, palette,
@@ -82,6 +83,10 @@ pub(crate) struct CompareSession {
     strokes: canvas::Strokes,
     /// Contained-concept counts from the union; they size the boxes.
     weights: BTreeMap<ElementId, usize>,
+    /// The files beneath every element of the union, so the files of both
+    /// versions count and a moved file counts twice, as the picture draws
+    /// it; a closed directory writes its count.
+    counts: FileCounts,
     /// A comparison renames nothing: renaming is a plan's act, and the plan
     /// stays out of this picture. The labels and the layout still ask for
     /// renames, so the empty set stands here.
@@ -116,6 +121,7 @@ impl CompareSession {
             generation: 0,
             strokes: canvas::Strokes::default(),
             weights: BTreeMap::new(),
+            counts: FileCounts::default(),
             renames: Renames::default(),
             camera: Camera::default(),
             viewport: Rect::NOTHING,
@@ -156,6 +162,7 @@ impl CompareSession {
         self.comparison =
             Comparison::between(&self.readings[&before].graph, &self.readings[&after].graph);
         self.weights = layout::concept_weights(self.comparison.union());
+        self.counts = FileCounts::of(self.comparison.union());
         self.board = Switchboard::of(self.comparison.union());
         // The pair was named to see what changed between it, so the
         // boundaries hiding a change open by themselves. The reader closes
@@ -215,11 +222,12 @@ impl CompareSession {
         let generation = self.generation;
         let comparison = &self.comparison;
         let weights = &self.weights;
+        let counts = &self.counts;
         let renames = &self.renames;
         self.scene = boundary_view(comparison.union(), &self.cut)
             .map_err(|error| error.to_string())
             .map(|view| {
-                let layout = layout::compute(&view.graph, weights, renames);
+                let layout = layout::compute(&view.graph, weights, counts, renames);
                 Scene {
                     generation,
                     containment: Containment::of(&view.graph),
@@ -293,7 +301,7 @@ impl CompareSession {
             return;
         };
         if self.cut.expand(&scene.view, id) {
-            self.repaint();
+            self.repaint_holding(id);
         }
     }
 
@@ -322,8 +330,24 @@ impl CompareSession {
             .cut
             .expand_fully(&scene.view, self.comparison.union(), id)
         {
-            self.repaint();
+            self.repaint_holding(id);
         }
+    }
+
+    /// Paints the union anew with one box held where it stood on the
+    /// screen, the rest of the picture taking its new place around it at
+    /// once.
+    fn repaint_holding(&mut self, id: &ElementId) {
+        let before = self.box_of(id);
+        self.repaint();
+        if let (Some(before), Some(after)) = (before, self.box_of(id)) {
+            self.camera.keep_in_place(before, after);
+        }
+    }
+
+    /// Where the picture draws one box, in world coordinates.
+    fn box_of(&self, id: &ElementId) -> Option<Rect> {
+        self.scene.as_ref().ok()?.layout.rects.get(id).copied()
     }
 
     /// Travels until the whole subject of a selection stands in front of
@@ -817,6 +841,7 @@ pub(crate) fn picture(ui: &mut egui::Ui, session: &mut CompareSession) {
             edges: &scene.edges,
             nodes: &scene.nodes,
             renames: &session.renames,
+            counts: &session.counts,
             selected_edge,
             selected_node,
             // Nothing is drawn in a comparison; there is no source to pick.
@@ -869,8 +894,12 @@ mod tests {
     use cutaway_inspection::ports::source_analyzer::GapReason;
     use cutaway_inspection::ports::source_tree::SourcePath;
 
+    use eframe::egui::emath::TSTransform;
+    use eframe::egui::vec2;
+
     use super::*;
-    use crate::fixture::{analyzer, graph_of as wired};
+    use crate::fixture::{analyzer, graph_of as wired, id};
+    use crate::label::{Aside, FileCount};
 
     fn opened(before: &ArchitectureGraph, after: &ArchitectureGraph) -> BTreeSet<ElementId> {
         boundaries_hiding_changes(&Comparison::between(before, after))
@@ -1205,5 +1234,82 @@ mod tests {
     #[test]
     fn a_boundary_that_changes_inside_paints_as_a_modification() {
         assert_eq!(paint_of(ElementChange::Modified), NodeStatus::Modified);
+    }
+
+    #[test]
+    fn opening_a_box_leaves_its_corner_where_it_stood_on_the_screen() {
+        let history = History::new(
+            vec![version("newer"), version("older")],
+            Box::new(|_: &VersionId| {
+                Ok(Inspection {
+                    graph: wired(
+                        &["a", "b", "a/one.rs", "a/two.rs", "b/one.rs"],
+                        &[("a", "a/one.rs"), ("a", "a/two.rs"), ("b", "b/one.rs")],
+                        &[("a/one.rs", "b/one.rs"), ("a/two.rs", "b/one.rs")],
+                    ),
+                    gaps: Vec::new(),
+                })
+            }),
+        );
+        let mut session = CompareSession::build(&history).expect("the history lists a version");
+        let camera = session
+            .camera
+            .hold(TSTransform::new(vec2(-40.0, 25.0), 0.6));
+        let before = session.box_of(&id("b")).expect("the picture draws the box");
+
+        session.expand(&id("b"));
+
+        let after = session
+            .box_of(&id("b"))
+            .expect("the picture still draws the box");
+        assert_ne!(
+            before.min, after.min,
+            "the new layout moves the box in the world"
+        );
+        let held = session.camera.now().expect("the camera still stands");
+        assert!(
+            (held.scaling - camera.scaling).abs() < f32::EPSILON,
+            "the magnification stays"
+        );
+        let (old, new) = (camera.mul_pos(before.min), held.mul_pos(after.min));
+        assert!(
+            (old - new).length() < 0.01,
+            "the opened box stays under the reader's eye: {old:?} against {new:?}"
+        );
+    }
+
+    #[test]
+    fn a_file_moved_between_versions_counts_twice_in_its_closed_parent() {
+        let history = History::new(
+            vec![version("newer"), version("older")],
+            Box::new(|version: &VersionId| {
+                let folder = if version.as_str() == "older" {
+                    "x"
+                } else {
+                    "y"
+                };
+                let file = format!("a/{folder}/one.rs");
+                let directory = format!("a/{folder}");
+                Ok(Inspection {
+                    graph: wired(
+                        &["a", &directory, &file],
+                        &[("a", &directory), (&directory, &file)],
+                        &[],
+                    ),
+                    gaps: Vec::new(),
+                })
+            }),
+        );
+        let session = CompareSession::build(&history).expect("the history lists a version");
+
+        let label = Labels::of(session.comparison.union())
+            .counting(&session.counts)
+            .closed(&id("a"));
+
+        assert_eq!(
+            label.aside,
+            Aside::Count(FileCount(2)),
+            "one removal and one addition, as the picture draws the move"
+        );
     }
 }

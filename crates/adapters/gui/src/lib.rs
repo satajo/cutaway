@@ -83,7 +83,7 @@ use crate::canvas::{CanvasAction, Content, EdgeStatus, EdgeVisual, NodeStatus};
 use crate::continuity::Piece;
 use crate::focus::Containment;
 use crate::label::{Labels, Renames};
-use crate::layout::Layout;
+use crate::layout::{FileCounts, Layout};
 use crate::palette::Palette;
 
 /// Everything the GUI needs about one opened project. The composition root
@@ -353,6 +353,9 @@ struct Session {
     strokes: canvas::Strokes,
     /// Contained-concept counts from the full graph; they size the boxes.
     weights: BTreeMap<ElementId, usize>,
+    /// The files beneath every element of the viewed architecture, the
+    /// plan's planned files included; a closed directory writes its count.
+    counts: FileCounts,
     /// Where the picture stands in front of the reader, and where it is
     /// travelling.
     camera: Camera,
@@ -443,6 +446,7 @@ impl Session {
             generation: 0,
             strokes: canvas::Strokes::default(),
             weights,
+            counts: FileCounts::default(),
             camera: Camera::default(),
             viewport: Rect::NOTHING,
             selection: None,
@@ -460,9 +464,8 @@ impl Session {
         session
     }
 
-    /// Paints the cut anew, leaving the camera where it is: opening or
-    /// closing one boundary changes what the picture holds, not what the
-    /// reader looks at. Whatever the new cut no longer shows is dropped.
+    /// Paints the cut anew, leaving the camera where it is. Whatever the new
+    /// cut no longer shows is dropped.
     ///
     /// The lens views the architecture with the plan's own additions drawn
     /// in - planned elements, their containment, and drawn dependencies - so
@@ -472,6 +475,7 @@ impl Session {
     /// lens pure and this shell thin.
     fn rebuild_view(&mut self) {
         self.viewed = self.plan.viewed_architecture(&self.graph);
+        self.counts = FileCounts::of(&self.viewed);
         // A renamed box says what it becomes, so the arrangement must give
         // it room for the longer text: the renames resolve before the
         // layout that measures them.
@@ -481,11 +485,12 @@ impl Session {
         let plan = &self.plan;
         let viewed = &self.viewed;
         let weights = &self.weights;
+        let counts = &self.counts;
         let renames = &self.renames;
         self.scene = boundary_view(&self.viewed, &self.cut)
             .map_err(|error| error.to_string())
             .map(|view| {
-                let layout = layout::compute(&view.graph, weights, renames);
+                let layout = layout::compute(&view.graph, weights, counts, renames);
                 Scene {
                     generation,
                     containment: Containment::of(&view.graph),
@@ -520,8 +525,8 @@ impl Session {
     ///
     /// Element ids hold across cuts, so whatever stood selected reappears as
     /// another box or another connection, and the camera travels to where it
-    /// reappeared. Nothing selected leaves the camera where it is, unless
-    /// the new picture no longer meets it at all.
+    /// reappeared. When no selection carries across, nothing is selected
+    /// and the camera fits the whole new picture.
     ///
     /// A connection can reappear as several, and then the selection follows
     /// the largest piece alone; the toolbar says so, because the reader
@@ -556,9 +561,10 @@ impl Session {
             self.select(Some(selection.clone()));
             self.reveal(&selection);
         } else {
-            // Every cut lays the picture out anew, so the old camera
-            // coordinates point at arbitrary new content: without a subject
-            // to follow, only a fresh fit shows something meaningful.
+            // A cut that changes many boxes at once names no box to hold,
+            // and the old camera coordinates point at arbitrary new content:
+            // without a subject to follow, only a fresh fit shows something
+            // meaningful.
             self.select(None);
             self.camera.forget();
         }
@@ -615,7 +621,7 @@ impl Session {
             return;
         };
         if self.cut.expand_fully(&scene.view, &self.viewed, id) {
-            self.rebuild_view();
+            self.rebuild_holding(id);
         }
     }
 
@@ -624,8 +630,23 @@ impl Session {
             return;
         };
         if step(&mut self.cut, &scene.view, id) {
-            self.rebuild_view();
+            self.rebuild_holding(id);
         }
+    }
+
+    /// Paints the cut anew with one box held where it stood on the screen,
+    /// the rest of the picture taking its new place around it at once.
+    fn rebuild_holding(&mut self, id: &ElementId) {
+        let before = self.box_of(id);
+        self.rebuild_view();
+        if let (Some(before), Some(after)) = (before, self.box_of(id)) {
+            self.camera.keep_in_place(before, after);
+        }
+    }
+
+    /// Where the picture draws one box, in world coordinates.
+    fn box_of(&self, id: &ElementId) -> Option<Rect> {
+        self.scene.as_ref().ok()?.layout.rects.get(id).copied()
     }
 
     /// Scopes the picture to one boundary: it becomes the whole picture, its
@@ -1926,6 +1947,7 @@ fn picture(ui: &mut egui::Ui, session: &mut Session) {
             edges: &scene.edges,
             nodes: &scene.nodes,
             renames: &session.renames,
+            counts: &session.counts,
             selected_edge,
             selected_node,
             draw_source: session.draw_source.as_ref(),
@@ -1943,12 +1965,14 @@ mod tests {
     use cutaway_inspection::ports::source_analyzer::GapReason;
     use cutaway_inspection::ports::source_tree::SourceTreeError;
     use cutaway_planning::ports::plan_store::PlanStoreError;
+    use eframe::egui::emath::TSTransform;
     use eframe::egui::{pos2, vec2};
 
     use cutaway_architecture::{AnalyzerName, DeclarationKind, Element};
 
     use super::*;
     use crate::fixture::{depends, graph_of, id};
+    use crate::label::{Aside, FileCount};
     use crate::layout::Nested;
 
     /// Whatever an adapter puts behind a step of the opening, however deep
@@ -2589,6 +2613,31 @@ mod tests {
         );
     }
 
+    /// What the picture writes beside the name of a box of the session's scene.
+    fn aside_on(session: &Session, box_id: &str) -> Aside {
+        let scene = scene(session);
+        Labels::over(&scene.view.graph, &scene.containment, &session.renames)
+            .counting(&session.counts)
+            .label(&id(box_id))
+            .aside
+    }
+
+    #[test]
+    fn a_file_the_plan_adds_counts_in_its_closed_directory() {
+        let mut session = session();
+        assert_eq!(aside_on(&session, "a"), Aside::Count(FileCount(2)));
+        session.addition.name = "three.rs".to_owned();
+
+        session.add_element(&id("a"), PlannedKind::File);
+
+        assert_eq!(session.addition.refused, None);
+        assert_eq!(
+            aside_on(&session, "a"),
+            Aside::Count(FileCount(3)),
+            "the planned file counts beside the two the sources hold"
+        );
+    }
+
     #[test]
     fn a_refused_addition_reads_beside_the_field_and_plans_nothing() {
         let mut session = opened_on(repository());
@@ -2639,6 +2688,35 @@ mod tests {
                 .provenance
                 .contains_key(&depends("app/manifest.toml", "app")),
             "the picture is laid out with the edge from the inner box to its frame"
+        );
+    }
+
+    #[test]
+    fn opening_a_box_leaves_its_corner_where_it_stood_on_the_screen() {
+        let mut session = session();
+        let camera = session
+            .camera
+            .hold(TSTransform::new(vec2(-40.0, 25.0), 0.6));
+        let before = session.box_of(&id("b")).expect("the picture draws the box");
+
+        session.expand(&id("b"));
+
+        let after = session
+            .box_of(&id("b"))
+            .expect("the picture still draws the box");
+        assert_ne!(
+            before.min, after.min,
+            "the new layout moves the box in the world"
+        );
+        let held = session.camera.now().expect("the camera still stands");
+        assert!(
+            (held.scaling - camera.scaling).abs() < f32::EPSILON,
+            "the magnification stays"
+        );
+        let (old, new) = (camera.mul_pos(before.min), held.mul_pos(after.min));
+        assert!(
+            (old - new).length() < 0.01,
+            "the opened box stays under the reader's eye: {old:?} against {new:?}"
         );
     }
 }

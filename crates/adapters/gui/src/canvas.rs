@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, Relation};
+use cutaway_architecture::{ArchitectureGraph, Element, ElementId, ElementKind, Relation};
 use eframe::egui::emath::TSTransform;
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, FontId, Galley, Pos2, Rect, Sense, Shape,
@@ -22,7 +22,7 @@ use crate::camera::{self, Camera};
 use crate::focus::{Containment, Direction, Focus, Selected, Strength, focus_of};
 use crate::glyph;
 use crate::label::{Label, Labels, MarkTag, Renames};
-use crate::layout::{HEADER, Layout};
+use crate::layout::{FileCounts, HEADER, Layout};
 use crate::minimap::Minimap;
 use crate::routing::{self, Path, Route, Scope};
 use crate::summary::{Block, Summary, summarize};
@@ -97,6 +97,9 @@ pub struct Content<'a> {
     /// The new names the plan gives boxes, so a renamed one says what it
     /// becomes.
     pub renames: &'a Renames,
+    /// The files beneath every box of the view, which a closed directory
+    /// writes beside its name.
+    pub counts: &'a FileCounts,
     pub selected_edge: Option<&'a Relation>,
     pub selected_node: Option<&'a ElementId>,
     pub draw_source: Option<&'a ElementId>,
@@ -134,6 +137,13 @@ pub(crate) const NAME_INSET: Vec2 = Vec2::new(10.0, 6.0);
 /// and never as its name, and it stops reading before the name does as the
 /// camera pulls back.
 pub(crate) const MARK_SIZE: f32 = 8.0;
+/// The size a closed directory's file count paints at while the camera
+/// stands at 1:1: the size of a mark label, because the count too is a
+/// remark about the box beside its name.
+pub(crate) const FILE_COUNT_SIZE: f32 = MARK_SIZE;
+/// The space a closed directory keeps free between its name and its file
+/// count, while the camera stands at 1:1.
+pub(crate) const FILE_COUNT_CLEARANCE: f32 = 8.0;
 /// The space between two mark labels of one row, at [`MARK_SIZE`].
 pub(crate) const MARK_SPACING: f32 = 6.0;
 /// The space a box keeps free between its name and the row of its mark
@@ -156,6 +166,21 @@ const CONTEXT: f32 = 0.55;
 const FRAME_BORDER: f32 = 0.6;
 /// Color strength of a kind glyph beside the name it marks.
 const GLYPH: f32 = 0.55;
+/// Color strength of a closed directory's file count beside its name: a
+/// remark about the box, a step behind the name.
+const FILE_COUNT_INK: f32 = 0.5;
+/// Color strength of the border of a file or a declaration box.
+const LEAF_BORDER: f32 = 0.8;
+/// The most of its ink a plain file chip's border keeps at rest, before
+/// the leaf border's own step: a file is drawn quieter than a directory, so
+/// the directories carry the outline of the picture.
+const CHIP_BORDER: f32 = 0.45;
+/// The most of its ink a plain file chip's name and glyph keep at rest.
+const CHIP_NAME: f32 = 0.75;
+/// How far a file chip's fill steps from the frame it stands in toward the
+/// fill of a solid box: enough to lift the chip off the frame, little
+/// enough that it reads as part of it.
+const CHIP_FILL: f32 = 0.35;
 /// The gap between a kind glyph and its name, in font sizes.
 const GLYPH_GAP: f32 = 0.3;
 /// How far a frame's interior steps from the backdrop toward the tint of its
@@ -279,7 +304,8 @@ pub fn show(
     };
     // One reading of the labels answers the whole frame: the tooltip over a
     // stroke and every box of the picture name the same boundaries.
-    let labels = Labels::over(content.view, content.containment, content.renames);
+    let labels =
+        Labels::over(content.view, content.containment, content.renames).counting(content.counts);
     if let Some(index) = hovered_edge {
         ui.ctx()
             .output_mut(|output| output.cursor_icon = CursorIcon::PointingHand);
@@ -714,9 +740,12 @@ impl Paint<'_> {
             .and_then(|focus| focus.direction(relation))
     }
 
-    /// The ink a frame at this nesting depth tints its interior toward.
-    fn wash(&self, depth: usize) -> Color32 {
-        self.washes[depth % 2]
+    fn tones(&self) -> Tones {
+        Tones {
+            background: self.background,
+            fill: self.fill,
+            washes: self.washes,
+        }
     }
 }
 
@@ -942,52 +971,252 @@ fn paint_containers(
             Some(block) => block.strength(|inside| paint.element(inside)),
             None => paint.element(id),
         };
-        let selected = content.selected_node == Some(id) || content.draw_source == Some(id);
-        let width = if selected {
+        let attention = Attention::of(content, id, hovered);
+        let ink = node_ink(paint.base, content.nodes.get(id));
+        let frame_look = frame_look(&paint.tones(), frame.depth, ink, strength);
+        if let Some(block) = block {
+            let look = BoxLook {
+                fill: toward(paint.background, paint.base, BLOCK * share_of(strength)),
+                ..frame_look
+            };
+            paint_box(paint, rect, &look, attention);
+            paint_block_text(paint, rect, id, block, strength, ink);
+            continue;
+        }
+        paint_box(paint, rect, &frame_look, attention);
+        let label = paint.labels.label(id);
+        if let Some(name) = paint_frame_name(paint, rect, &label, &frame_look) {
+            paint_marks_beside(paint, rect, name, &label.marks, strength);
+        }
+    }
+}
+
+/// How the reader's pointer and selection single out one box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Attention {
+    /// The box is selected, or a connection being drawn starts from it.
+    selected: bool,
+    hovered: bool,
+}
+
+impl Attention {
+    const RESTING: Self = Self {
+        selected: false,
+        hovered: false,
+    };
+
+    fn of(content: &Content<'_>, id: &ElementId, hovered: Option<&ElementId>) -> Self {
+        Self {
+            selected: content.selected_node == Some(id) || content.draw_source == Some(id),
+            hovered: hovered == Some(id),
+        }
+    }
+
+    /// The width of the box's border while the camera stands at 1:1.
+    fn width(self) -> f32 {
+        if self.selected {
             2.5
-        } else if hovered == Some(id) {
+        } else if self.hovered {
             1.8
         } else {
             1.0
-        };
-        let ink = node_ink(paint.base, content.nodes.get(id));
-        let border = Stroke::new(
-            paint.stroke_width(width),
-            toward(paint.background, ink, FRAME_BORDER * share_of(strength)),
-        );
-        // A frame's interior lies on the backdrop and on the frames that
-        // hold it, never on a box or an edge - containers paint before
-        // both. Nothing is meant to read through it, so it paints flat:
-        // translucent tints would add wherever nesting stacks them, and the
-        // deepest frame would glow instead of receding.
-        let (tint, presence) = match block {
-            Some(_) => (paint.base, BLOCK),
-            None => (paint.wash(frame.depth), WASH),
-        };
-        paint.painter.rect(
-            rect,
-            CornerRadius::same(6),
-            toward(paint.background, tint, presence * share_of(strength)),
-            border,
-            StrokeKind::Middle,
-        );
-        match block {
-            Some(block) => paint_block_text(paint, rect, id, block, strength, ink),
-            None => {
-                if let Some(font) = paint.font() {
-                    let label = paint.labels.label(id);
-                    let name = paint.painter.text(
-                        rect.min + NAME_INSET * paint.camera.scaling,
-                        Align2::LEFT_TOP,
-                        label.text(),
-                        font,
-                        shade(paint.background, ink, strength),
-                    );
-                    paint_marks_beside(paint, rect, name, &label.marks, strength);
-                }
-            }
         }
     }
+}
+
+/// The colours of the theme every box blends between.
+struct Tones {
+    /// The surface the whole picture lies on.
+    background: Color32,
+    /// The ink a solid box fills toward.
+    fill: Color32,
+    /// The inks frames tint their interiors with, by nesting depth parity.
+    washes: [Color32; 2],
+}
+
+impl Tones {
+    /// The ink a frame at this nesting depth tints its interior toward.
+    fn wash(&self, depth: usize) -> Color32 {
+        self.washes[depth % 2]
+    }
+
+    /// The colour, at full strength, of what a box at this depth stands on:
+    /// the interior of the frame one level up, or the backdrop for a
+    /// top-level box.
+    fn ground(&self, depth: usize) -> Color32 {
+        match depth.checked_sub(1) {
+            Some(frame) => toward(self.background, self.wash(frame), WASH),
+            None => self.background,
+        }
+    }
+}
+
+/// How a closed box paints, by the kind of element it stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeafForm {
+    /// A closed directory: a small open one, shaded as a frame at its depth.
+    Directory,
+    /// A file: a flat chip, quieter than a directory, close to the frame it
+    /// stands in.
+    File,
+    /// A module, a type or a function: a solid box.
+    Declaration,
+}
+
+impl LeafForm {
+    fn of(kind: ElementKind) -> Self {
+        match kind {
+            ElementKind::Directory => Self::Directory,
+            ElementKind::File => Self::File,
+            ElementKind::Module | ElementKind::Type | ElementKind::Function => Self::Declaration,
+        }
+    }
+}
+
+/// The colours and the corner one box paints in. Every colour is a flat
+/// step from the backdrop and therefore opaque.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BoxLook {
+    fill: Color32,
+    /// The border of a box neither selected nor hovered.
+    resting_border: Color32,
+    /// The border of a selected or hovered box.
+    lit_border: Color32,
+    corner: u8,
+    name: Color32,
+    /// The ink of what the box writes beside its name: a kind glyph or a
+    /// file count.
+    aside: Color32,
+}
+
+impl BoxLook {
+    fn border(&self, attention: Attention) -> Color32 {
+        if attention == Attention::RESTING {
+            self.resting_border
+        } else {
+            self.lit_border
+        }
+    }
+}
+
+/// The look of a frame at this nesting depth. Its interior lies on the
+/// backdrop and on the frames that hold it, and nothing is meant to read
+/// through it, so it paints flat: translucent tints would add wherever
+/// nesting stacks them, and the deepest frame would glow instead of
+/// receding. A frame is the room its parts sit in, so its border stays a
+/// step behind its name, under the pointer as well.
+fn frame_look(tones: &Tones, depth: usize, ink: Color32, strength: Strength) -> BoxLook {
+    let share = share_of(strength);
+    let border = toward(tones.background, ink, FRAME_BORDER * share);
+    BoxLook {
+        fill: toward(tones.background, tones.wash(depth), WASH * share),
+        resting_border: border,
+        lit_border: border,
+        corner: 6,
+        name: toward(tones.background, ink, share),
+        aside: toward(tones.background, ink, FILE_COUNT_INK * share),
+    }
+}
+
+/// The look of a closed box at this depth, by the kind of element it
+/// stands for, in the ink its status gives it.
+///
+/// A plain file chip is quieter than a declaration box at rest. Selected
+/// or hovered, or carrying a status, it takes a declaration box's border
+/// and name, so it stands out as clearly as one. The chip's quiet and the
+/// focus's fade each cap the ink the chip keeps, and the lower cap holds:
+/// they never multiply, so a faded chip reads as a faded declaration does.
+fn leaf_look(
+    kind: ElementKind,
+    tones: &Tones,
+    depth: usize,
+    base: Color32,
+    status: Option<&NodeStatus>,
+    strength: Strength,
+    attention: Attention,
+) -> BoxLook {
+    let form = LeafForm::of(kind);
+    let ink = node_ink(base, status);
+    let share = share_of(strength);
+    let quiet = form == LeafForm::File && status.is_none();
+    let kept = |chip: f32| if quiet { chip.min(share) } else { share };
+    let named = if attention == Attention::RESTING {
+        kept(CHIP_NAME)
+    } else {
+        share
+    };
+    let leaf = |fill: Color32| BoxLook {
+        fill,
+        resting_border: toward(tones.background, ink, LEAF_BORDER * kept(CHIP_BORDER)),
+        lit_border: toward(
+            tones.background,
+            ink,
+            if attention.hovered { 1.0 } else { LEAF_BORDER } * share,
+        ),
+        corner: 5,
+        name: toward(tones.background, ink, named),
+        aside: toward(tones.background, ink, GLYPH * named),
+    };
+    match form {
+        LeafForm::Directory => frame_look(tones, depth, ink, strength),
+        LeafForm::Declaration => leaf(shade(tones.background, tones.fill, strength)),
+        LeafForm::File => leaf(toward(
+            tones.background,
+            toward(tones.ground(depth), tones.fill, CHIP_FILL),
+            share,
+        )),
+    }
+}
+
+/// Paints a box's body: its fill, and its border at the width and in the
+/// colour the reader's attention gives it.
+fn paint_box(paint: &Paint<'_>, rect: Rect, look: &BoxLook, attention: Attention) {
+    paint.painter.rect(
+        rect,
+        CornerRadius::same(look.corner),
+        look.fill,
+        Stroke::new(
+            paint.stroke_width(attention.width()),
+            look.border(attention),
+        ),
+        StrokeKind::Middle,
+    );
+}
+
+/// Writes a frame's name in its top left corner and answers with the
+/// rectangle it covers; None while the name is too small to read.
+fn paint_frame_name(paint: &Paint<'_>, rect: Rect, label: &Label, look: &BoxLook) -> Option<Rect> {
+    let font = paint.font()?;
+    Some(paint.painter.text(
+        rect.min + NAME_INSET * paint.camera.scaling,
+        Align2::LEFT_TOP,
+        label.text(),
+        font,
+        look.name,
+    ))
+}
+
+/// Writes a closed directory's file count after its name, centred on the
+/// name's line, and answers with the rectangle name and count cover
+/// together. A label without a count, or a count too small to read, writes
+/// nothing and answers the name alone.
+fn paint_file_count(paint: &Paint<'_>, name: Rect, label: &Label, look: &BoxLook) -> Rect {
+    let (Some(count), Some(font)) = (
+        label.aside.count(),
+        legible(FILE_COUNT_SIZE * paint.camera.scaling),
+    ) else {
+        return name;
+    };
+    let words = paint
+        .painter
+        .layout_no_wrap(count.words(), font, look.aside);
+    let size = words.size();
+    let at = pos2(
+        name.max.x + FILE_COUNT_CLEARANCE * paint.camera.scaling,
+        name.center().y - size.y / 2.0,
+    );
+    paint.painter.galley(at, words, look.aside);
+    name.union(Rect::from_min_size(at, size))
 }
 
 /// What a summary block says: the frame's name across the middle, under it
@@ -1365,7 +1594,9 @@ fn paint_leaves(
     summary: &Summary,
     hovered: Option<&ElementId>,
 ) {
-    for id in content.layout.leaves.iter().map(|leaf| &leaf.id) {
+    let tones = paint.tones();
+    for leaf in &content.layout.leaves {
+        let id = &leaf.id;
         if summary.hides(id) {
             continue;
         }
@@ -1373,54 +1604,55 @@ fn paint_leaves(
         if !on_screen(rect, paint.viewport) {
             continue;
         }
+        let kind = content
+            .view
+            .element(id)
+            .map(Element::kind)
+            .expect("every leaf is an element of the view");
         let strength = paint.element(id);
-        let selected = content.selected_node == Some(id) || content.draw_source == Some(id);
-        let hover = hovered == Some(id);
-        let width = if selected {
-            2.5
-        } else if hover {
-            1.8
-        } else {
-            1.0
-        };
-        let ink = node_ink(paint.base, content.nodes.get(id));
-        let presence = if hover { 1.0 } else { 0.8 };
-        // A leaf's box is solid where the reader looks, and a faded one is
-        // not a window: an edge that runs under it stays under it either
-        // way. So the fill steps toward the backdrop instead of thinning,
-        // and a stroke beneath a faded box no longer half-shows through it.
-        paint.painter.rect(
-            rect,
-            CornerRadius::same(5),
-            shade(paint.background, paint.fill, strength),
-            Stroke::new(
-                paint.stroke_width(width),
-                toward(paint.background, ink, presence * share_of(strength)),
-            ),
-            StrokeKind::Middle,
+        let attention = Attention::of(content, id, hovered);
+        let look = leaf_look(
+            kind,
+            &tones,
+            leaf.depth,
+            paint.base,
+            content.nodes.get(id),
+            strength,
+            attention,
         );
-        if let Some(font) = paint.font() {
-            let named = share_of(strength);
-            let label = paint.labels.label(id);
-            // A closed box without marks names itself across its middle; one
-            // with marks names itself in its top left corner, as a frame
-            // does, so the row of labels has the line beside the name.
-            let scaling = paint.camera.scaling;
-            let name = paint_leaf_label(
-                &paint.painter,
-                |line| {
-                    if label.marks.is_empty() {
-                        rect.center() - line / 2.0
-                    } else {
-                        rect.min + NAME_INSET * scaling
-                    }
-                },
-                &label,
-                &font,
-                toward(paint.background, ink, named),
-                toward(paint.background, ink, named * GLYPH),
-            );
-            paint_marks_beside(paint, rect, name, &label.marks, strength);
+        // Leaves paint after the edges that run under them. Every look is
+        // opaque, a faded one included, so such an edge stays hidden under
+        // the box instead of half-showing through it.
+        paint_box(paint, rect, &look, attention);
+        let label = paint.labels.label(id);
+        // A closed directory names itself in its top left corner, where its
+        // name stays when it opens, and writes its file count after the
+        // name. A file or a declaration without marks names itself across
+        // its middle; one with marks names itself in its top left corner, so
+        // the row of mark labels has the line beside the name.
+        let written = match LeafForm::of(kind) {
+            LeafForm::Directory => paint_frame_name(paint, rect, &label, &look)
+                .map(|name| paint_file_count(paint, name, &label, &look)),
+            LeafForm::File | LeafForm::Declaration => paint.font().map(|font| {
+                let scaling = paint.camera.scaling;
+                paint_leaf_label(
+                    &paint.painter,
+                    |line| {
+                        if label.marks.is_empty() {
+                            rect.center() - line / 2.0
+                        } else {
+                            rect.min + NAME_INSET * scaling
+                        }
+                    },
+                    &label,
+                    &font,
+                    look.name,
+                    look.aside,
+                )
+            }),
+        };
+        if let Some(written) = written {
+            paint_marks_beside(paint, rect, written, &label.marks, strength);
         }
     }
 }
@@ -1442,7 +1674,8 @@ fn paint_leaf_label(
 ) -> Rect {
     let name = painter.layout_no_wrap(label.name.clone(), font.clone(), named);
     let glyph = label
-        .glyph
+        .aside
+        .glyph()
         .map(|glyph| painter.layout_no_wrap(glyph.to_owned(), font.clone(), glyphed));
     let gap = font.size * GLYPH_GAP;
     let glyph_extent = glyph
@@ -1830,6 +2063,329 @@ mod tests {
         }
     }
 
+    /// The tones of each theme, with the ink its boxes speak in: the dark
+    /// canvas fills toward its deepest background, the light one toward
+    /// white.
+    fn toned() -> [(Tones, Color32); 2] {
+        let dark_fill = Color32::from_rgb(10, 10, 10);
+        [
+            (
+                Tones {
+                    background: BACKDROP,
+                    fill: dark_fill,
+                    washes: [INK, dark_fill],
+                },
+                INK,
+            ),
+            (
+                Tones {
+                    background: LIGHT_BACKDROP,
+                    fill: Color32::WHITE,
+                    washes: [LIGHT_INK, Color32::WHITE],
+                },
+                LIGHT_INK,
+            ),
+        ]
+    }
+
+    const STRENGTHS: [Strength; 3] = [Strength::Focused, Strength::Context, Strength::Faded];
+    const KINDS: [ElementKind; 5] = [
+        ElementKind::Directory,
+        ElementKind::File,
+        ElementKind::Module,
+        ElementKind::Type,
+        ElementKind::Function,
+    ];
+    const SELECTED: Attention = Attention {
+        selected: true,
+        hovered: false,
+    };
+    const HOVERED: Attention = Attention {
+        selected: false,
+        hovered: true,
+    };
+    const ATTENTIONS: [Attention; 4] = [
+        Attention::RESTING,
+        SELECTED,
+        HOVERED,
+        Attention {
+            selected: true,
+            hovered: true,
+        },
+    ];
+
+    /// How far a colour stands from the backdrop, in its furthest channel.
+    fn contrast(color: Color32, backdrop: Color32) -> i32 {
+        let channels = |color: Color32| [color.r(), color.g(), color.b()].map(i32::from);
+        channels(color)
+            .into_iter()
+            .zip(channels(backdrop))
+            .map(|(one, other)| (one - other).abs())
+            .max()
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn a_closed_directory_paints_as_an_open_one_at_its_depth() {
+        for (tones, ink) in toned() {
+            for depth in 0..4 {
+                for strength in STRENGTHS {
+                    for attention in ATTENTIONS {
+                        assert_eq!(
+                            leaf_look(
+                                ElementKind::Directory,
+                                &tones,
+                                depth,
+                                ink,
+                                None,
+                                strength,
+                                attention
+                            ),
+                            frame_look(&tones, depth, ink, strength),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_directory_reads_apart_from_the_frame_it_stands_in() {
+        for (tones, ink) in toned() {
+            for depth in 1..4 {
+                let closed = leaf_look(
+                    ElementKind::Directory,
+                    &tones,
+                    depth,
+                    ink,
+                    None,
+                    Strength::Focused,
+                    Attention::RESTING,
+                );
+                let around = frame_look(&tones, depth - 1, ink, Strength::Focused);
+                assert!(apart(closed.fill, around.fill), "at depth {depth}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_directory_writes_its_file_count_dimmer_than_its_name() {
+        for (tones, ink) in toned() {
+            for strength in STRENGTHS {
+                let look = leaf_look(
+                    ElementKind::Directory,
+                    &tones,
+                    1,
+                    ink,
+                    None,
+                    strength,
+                    Attention::RESTING,
+                );
+                assert!(
+                    contrast(look.aside, tones.background) < contrast(look.name, tones.background)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_resting_file_is_quieter_than_a_closed_directory_and_a_declaration() {
+        for (tones, ink) in toned() {
+            let look = |kind| {
+                leaf_look(
+                    kind,
+                    &tones,
+                    1,
+                    ink,
+                    None,
+                    Strength::Focused,
+                    Attention::RESTING,
+                )
+            };
+            let file = look(ElementKind::File);
+            for louder in [ElementKind::Directory, ElementKind::Function] {
+                let louder = look(louder);
+                assert!(
+                    contrast(file.resting_border, tones.background)
+                        < contrast(louder.resting_border, tones.background)
+                );
+            }
+            let declaration = look(ElementKind::Function);
+            assert!(
+                contrast(file.name, tones.background)
+                    < contrast(declaration.name, tones.background)
+            );
+            assert!(
+                contrast(file.aside, tones.background)
+                    < contrast(declaration.aside, tones.background)
+            );
+        }
+    }
+
+    #[test]
+    fn a_selected_or_hovered_file_stands_out_as_a_declaration_does() {
+        for (tones, ink) in toned() {
+            for strength in STRENGTHS {
+                for attention in [SELECTED, HOVERED] {
+                    let look = |kind| leaf_look(kind, &tones, 1, ink, None, strength, attention);
+                    let (file, declaration) =
+                        (look(ElementKind::File), look(ElementKind::Function));
+                    assert_eq!(file.border(attention), declaration.border(attention));
+                    assert_eq!(file.name, declaration.name);
+                    assert_eq!(file.aside, declaration.aside);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_carrying_a_status_writes_it_as_strongly_as_a_declaration_does() {
+        for (tones, ink) in toned() {
+            for status in [NodeStatus::Added, NodeStatus::Removed, NodeStatus::Modified] {
+                for strength in STRENGTHS {
+                    for attention in ATTENTIONS {
+                        let look = |kind| {
+                            leaf_look(kind, &tones, 1, ink, Some(&status), strength, attention)
+                        };
+                        let (file, declaration) =
+                            (look(ElementKind::File), look(ElementKind::Function));
+                        assert_eq!(file.border(attention), declaration.border(attention));
+                        assert_eq!(file.name, declaration.name);
+                        assert_eq!(file.aside, declaration.aside);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_faded_file_reads_at_least_as_strongly_as_a_faded_declaration() {
+        for (tones, ink) in toned() {
+            for attention in ATTENTIONS {
+                let look = |kind| leaf_look(kind, &tones, 1, ink, None, Strength::Faded, attention);
+                let (file, declaration) = (look(ElementKind::File), look(ElementKind::Function));
+                let against = |color| contrast(color, tones.background);
+                assert!(against(file.border(attention)) >= against(declaration.border(attention)));
+                assert!(against(file.name) >= against(declaration.name));
+                assert!(against(file.aside) >= against(declaration.aside));
+            }
+        }
+    }
+
+    #[test]
+    fn every_declaration_kind_paints_alike() {
+        for (tones, ink) in toned() {
+            for strength in STRENGTHS {
+                for attention in ATTENTIONS {
+                    let look = |kind| leaf_look(kind, &tones, 2, ink, None, strength, attention);
+                    let function = look(ElementKind::Function);
+                    assert_eq!(look(ElementKind::Module), function);
+                    assert_eq!(look(ElementKind::Type), function);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_lies_closer_to_the_frame_it_stands_in_than_a_declaration_does() {
+        for (tones, ink) in toned() {
+            for depth in 0..4 {
+                let look = |kind| {
+                    leaf_look(
+                        kind,
+                        &tones,
+                        depth,
+                        ink,
+                        None,
+                        Strength::Focused,
+                        Attention::RESTING,
+                    )
+                };
+                let ground = tones.ground(depth);
+                let file = look(ElementKind::File).fill;
+                assert!(
+                    contrast(file, ground) < contrast(look(ElementKind::Function).fill, ground),
+                    "at depth {depth}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_top_level_file_stands_on_the_backdrop() {
+        for (tones, _) in toned() {
+            assert_eq!(tones.ground(0), tones.background);
+        }
+    }
+
+    #[test]
+    fn a_declaration_paints_as_a_solid_box() {
+        for (tones, ink) in toned() {
+            for strength in STRENGTHS {
+                let share = share_of(strength);
+                let look = |attention| {
+                    leaf_look(
+                        ElementKind::Function,
+                        &tones,
+                        2,
+                        ink,
+                        None,
+                        strength,
+                        attention,
+                    )
+                };
+                let resting = look(Attention::RESTING);
+                assert_eq!(resting.fill, shade(tones.background, tones.fill, strength));
+                assert_eq!(
+                    resting.border(Attention::RESTING),
+                    toward(tones.background, ink, 0.8 * share)
+                );
+                assert_eq!(resting.name, toward(tones.background, ink, share));
+                assert_eq!(look(SELECTED).border(SELECTED), resting.resting_border);
+                assert_eq!(
+                    look(HOVERED).border(HOVERED),
+                    toward(tones.background, ink, share)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_frame_border_holds_its_ink_under_the_pointer_and_the_selection() {
+        for (tones, ink) in toned() {
+            let look = frame_look(&tones, 1, ink, Strength::Focused);
+            for attention in ATTENTIONS {
+                assert_eq!(look.border(attention), look.resting_border);
+            }
+        }
+    }
+
+    #[test]
+    fn the_border_widens_under_the_pointer_and_further_under_the_selection() {
+        assert!(Attention::RESTING.width() < HOVERED.width());
+        assert!(HOVERED.width() < SELECTED.width());
+    }
+
+    #[test]
+    fn every_box_hides_what_runs_under_it() {
+        for (tones, ink) in toned() {
+            for kind in KINDS {
+                for depth in 0..4 {
+                    for strength in STRENGTHS {
+                        for attention in ATTENTIONS {
+                            let look =
+                                leaf_look(kind, &tones, depth, ink, None, strength, attention);
+                            for color in [look.fill, look.border(attention), look.name, look.aside]
+                            {
+                                assert_eq!(color.a(), 255, "{kind:?} at depth {depth}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn depends(from: &str, to: &str) -> Relation {
         Relation {
             from: id(from),
@@ -2042,6 +2598,7 @@ mod tests {
         edges: Vec<EdgeVisual>,
         nodes: BTreeMap<ElementId, NodeStatus>,
         renames: Renames,
+        counts: FileCounts,
     }
 
     impl Picture {
@@ -2132,6 +2689,7 @@ mod tests {
         fn of(graph: ArchitectureGraph, layout: Layout, edges: Vec<Relation>) -> Self {
             Self {
                 containment: Containment::of(&graph),
+                counts: FileCounts::of(&graph),
                 graph,
                 layout,
                 edges: edges
@@ -2160,6 +2718,7 @@ mod tests {
                 edges: &self.edges,
                 nodes: &self.nodes,
                 renames: &self.renames,
+                counts: &self.counts,
                 selected_edge: None,
                 selected_node: selected,
                 draw_source: None,
