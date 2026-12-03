@@ -26,11 +26,12 @@ box. Opening a box reveals one layer of its contents; a file opens to show
 the types, functions and inline modules declared in it. A directory holding
 only one directory folds with it into a single box (`crates/app`).
 
-Analyzers for Rust, Go, and TypeScript/JavaScript add to that tree without
-changing it. A directory whose manifest declares a package carries a small
-label in its top right corner ("rust crate", "go module", "npm package").
+Analyzers for Rust, Go, TypeScript/JavaScript, Python, and Bazel add to that
+tree without changing it. A directory whose manifest or BUILD file declares a
+package carries a small label in its top right corner ("rust crate", "go
+module", "npm package", "python package", "bazel package", "bazel module").
 Imports between files and declarations, and dependencies declared in
-manifests, draw as arrows that attach to the nearest visible box. Switches
+manifests and BUILD files, draw as arrows that attach to the nearest visible box. Switches
 turn each analyzer, and each kind of result (package labels, declared
 dependencies, imports, types, functions, inline modules), on and off; the
 directories and files always stay. Search finds a box by its name or by its

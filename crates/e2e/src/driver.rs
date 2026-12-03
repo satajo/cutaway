@@ -2,7 +2,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use cutaway_analyzer_bazel::BazelSourceAnalyzer;
 use cutaway_analyzer_go::GoSourceAnalyzer;
+use cutaway_analyzer_python::PythonSourceAnalyzer;
 use cutaway_analyzer_rust::RustSourceAnalyzer;
 use cutaway_analyzer_typescript::TypeScriptSourceAnalyzer;
 use cutaway_architecture::{
@@ -78,8 +80,9 @@ pub trait ApplicationDriver {
     /// Opens every box at once, so the whole tree stands in the picture.
     fn open_all_boundaries(&mut self) -> Result<(), String>;
     /// Sets one kind of result of one analyzer, the analyzer named as it
-    /// names itself ("Rust", "Go", "TypeScript"). Fails for a switch the
-    /// analyzer does not offer, because it found nothing of that kind.
+    /// names itself ("Rust", "Go", "TypeScript", "Python", "Bazel"). Fails
+    /// for a switch the analyzer does not offer, because it found nothing of
+    /// that kind.
     fn switch_result(
         &mut self,
         analyzer: &str,
@@ -245,10 +248,12 @@ fn spoken_dependency_kind(kind: DependencyKind) -> &'static str {
 /// Every analyzer the application reads with, in the order the composition
 /// root asks them. Every inspection a scenario triggers reads through this
 /// set.
-const ANALYZERS: [&dyn SourceAnalyzer; 3] = [
+const ANALYZERS: [&dyn SourceAnalyzer; 5] = [
     &RustSourceAnalyzer,
     &GoSourceAnalyzer,
     &TypeScriptSourceAnalyzer,
+    &PythonSourceAnalyzer,
+    &BazelSourceAnalyzer,
 ];
 
 /// Drives the application cores in-process, with the same analyzers the

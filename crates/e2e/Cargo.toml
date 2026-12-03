@@ -17,6 +17,8 @@ cutaway-planning.workspace = true
 cutaway-analyzer-go.workspace = true
 cutaway-analyzer-rust.workspace = true
 cutaway-analyzer-typescript.workspace = true
+cutaway-analyzer-python.workspace = true
+cutaway-analyzer-bazel.workspace = true
 
 [dev-dependencies]
 cucumber.workspace = true

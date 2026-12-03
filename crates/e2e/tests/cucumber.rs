@@ -3,10 +3,10 @@
 // The model the steps speak: the directory tree is the one structure. Every
 // directory and every file of a fixture is a box under its name on disk,
 // nested as on disk, inside one root box drawn with the name of the
-// repository, "fixture". The analyzers "Rust", "Go" and "TypeScript" only
-// add to the tree: marks on directories, declarations inside files, and
-// dependencies, each an import or a declared dependency. "Boundary" is the
-// scenarios' word for a box.
+// repository, "fixture". The analyzers "Rust", "Go", "TypeScript", "Python"
+// and "Bazel" only add to the tree: marks on directories, declarations
+// inside files, and dependencies, each an import or a declared dependency.
+// "Boundary" is the scenarios' word for a box.
 //
 // Naming boxes
 //
@@ -28,7 +28,7 @@
 // Fixtures
 //
 // A directory in a fixture step is a path from the root, the root being ".".
-// Each step writes one manifest:
+// Each step writes one manifest or BUILD file:
 //
 //   a Rust package "N" at "D"       D/Cargo.toml     [package] name = "N"
 //   ... depending on "M" at "E"                      [dependencies]
@@ -37,9 +37,15 @@
 //   ... depending on "M"                             "dependencies": {"M": "*"}
 //   a Go module "N" at "D"          D/go.mod         module N
 //   ... depending on "M"                             require M v0.0.0
+//   a Python package "N" at "D"     D/pyproject.toml [project] name = "N"
+//   ... depending on "M"                             dependencies = ["M"]
+//   a Bazel package at "D"          D/BUILD.bazel    cc_library(name = "lib")
+//   ... depending on "L"                             deps = ["L"]
+//   a Bazel module "N" at "D"       D/MODULE.bazel   module(name = "N")
 //
-// A manifest declares the dependency and nothing more: an import is written
-// as a source file of its own. A source file "P" that is not UTF-8 holds
+// A manifest or BUILD file declares the dependency and nothing more: an
+// import, a .bzl file, and a BUILD file holding more than one rule call are
+// each written as a source file of its own. A source file "P" that is not UTF-8 holds
 // bytes no text decoding accepts. A fixture step starting "in version "V""
 // lays its file down in that version instead of the explored project; a
 // version is an independent tree, and a comparison reads two of them.
@@ -52,6 +58,11 @@
 //   Given an npm package {string} at {string} depending on {string}
 //   Given a Go module {string} at {string}
 //   Given a Go module {string} at {string} depending on {string}
+//   Given a Python package {string} at {string}
+//   Given a Python package {string} at {string} depending on {string}
+//   Given a Bazel package at {string}
+//   Given a Bazel package at {string} depending on {string}
+//   Given a Bazel module {string} at {string}
 //   Given a source file {string} containing: (docstring)
 //   Given a source file {string} that is not UTF-8
 //   Given in version {string} <any of the above>
@@ -281,6 +292,24 @@ fn go_manifest_depending_on(name: &str, on: &str) -> String {
     format!("{}\nrequire {on} v0.0.0\n", go_manifest(name))
 }
 
+fn python_manifest(name: &str) -> String {
+    format!("[project]\nname = \"{name}\"\n")
+}
+
+fn python_manifest_depending_on(name: &str, on: &str) -> String {
+    format!("{}dependencies = [\"{on}\"]\n", python_manifest(name))
+}
+
+const BAZEL_BUILD_FILE: &str = "cc_library(name = \"lib\")\n";
+
+fn bazel_build_file_depending_on(label: &str) -> String {
+    format!("cc_library(\n    name = \"lib\",\n    deps = [\"{label}\"],\n)\n")
+}
+
+fn bazel_module_file(name: &str) -> String {
+    format!("module(name = \"{name}\")\n")
+}
+
 /// The body a docstring step carries.
 fn docstring(step: &Step) -> &str {
     step.docstring
@@ -446,6 +475,122 @@ fn a_go_module_depending_on_in_version(
         &Sources::Version(&version),
         &file_in(&directory, "go.mod"),
         &go_manifest_depending_on(&name, &on),
+    );
+}
+
+#[given(expr = "a Bazel package at {string}")]
+fn a_bazel_package(world: &mut CutawayWorld, directory: String) {
+    world.lay_down(
+        &Sources::Project,
+        &file_in(&directory, "BUILD.bazel"),
+        BAZEL_BUILD_FILE,
+    );
+}
+
+#[given(expr = "in version {string} a Bazel package at {string}")]
+fn a_bazel_package_in_version(world: &mut CutawayWorld, version: String, directory: String) {
+    world.lay_down(
+        &Sources::Version(&version),
+        &file_in(&directory, "BUILD.bazel"),
+        BAZEL_BUILD_FILE,
+    );
+}
+
+#[given(expr = "a Bazel package at {string} depending on {string}")]
+fn a_bazel_package_depending_on(world: &mut CutawayWorld, directory: String, label: String) {
+    world.lay_down(
+        &Sources::Project,
+        &file_in(&directory, "BUILD.bazel"),
+        &bazel_build_file_depending_on(&label),
+    );
+}
+
+#[given(expr = "in version {string} a Bazel package at {string} depending on {string}")]
+fn a_bazel_package_depending_on_in_version(
+    world: &mut CutawayWorld,
+    version: String,
+    directory: String,
+    label: String,
+) {
+    world.lay_down(
+        &Sources::Version(&version),
+        &file_in(&directory, "BUILD.bazel"),
+        &bazel_build_file_depending_on(&label),
+    );
+}
+
+#[given(expr = "a Bazel module {string} at {string}")]
+fn a_bazel_module(world: &mut CutawayWorld, name: String, directory: String) {
+    world.lay_down(
+        &Sources::Project,
+        &file_in(&directory, "MODULE.bazel"),
+        &bazel_module_file(&name),
+    );
+}
+
+#[given(expr = "in version {string} a Bazel module {string} at {string}")]
+fn a_bazel_module_in_version(
+    world: &mut CutawayWorld,
+    version: String,
+    name: String,
+    directory: String,
+) {
+    world.lay_down(
+        &Sources::Version(&version),
+        &file_in(&directory, "MODULE.bazel"),
+        &bazel_module_file(&name),
+    );
+}
+
+#[given(expr = "a Python package {string} at {string}")]
+fn a_python_package(world: &mut CutawayWorld, name: String, directory: String) {
+    world.lay_down(
+        &Sources::Project,
+        &file_in(&directory, "pyproject.toml"),
+        &python_manifest(&name),
+    );
+}
+
+#[given(expr = "in version {string} a Python package {string} at {string}")]
+fn a_python_package_in_version(
+    world: &mut CutawayWorld,
+    version: String,
+    name: String,
+    directory: String,
+) {
+    world.lay_down(
+        &Sources::Version(&version),
+        &file_in(&directory, "pyproject.toml"),
+        &python_manifest(&name),
+    );
+}
+
+#[given(expr = "a Python package {string} at {string} depending on {string}")]
+fn a_python_package_depending_on(
+    world: &mut CutawayWorld,
+    name: String,
+    directory: String,
+    on: String,
+) {
+    world.lay_down(
+        &Sources::Project,
+        &file_in(&directory, "pyproject.toml"),
+        &python_manifest_depending_on(&name, &on),
+    );
+}
+
+#[given(expr = "in version {string} a Python package {string} at {string} depending on {string}")]
+fn a_python_package_depending_on_in_version(
+    world: &mut CutawayWorld,
+    version: String,
+    name: String,
+    directory: String,
+    on: String,
+) {
+    world.lay_down(
+        &Sources::Version(&version),
+        &file_in(&directory, "pyproject.toml"),
+        &python_manifest_depending_on(&name, &on),
     );
 }
 

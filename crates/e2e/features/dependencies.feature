@@ -3,9 +3,10 @@ Feature: Dependencies run between the boxes of the tree
   A dependency is an import, which code in a file writes, or a declared
   dependency, which a manifest states for its package. An import starts at
   the file or the declaration that writes it and ends at the most specific
-  thing it names: a declaration, else a file, else the directory marked as
-  the package it names. A declared dependency runs from the manifest file
-  to the directory marked as the package it names. Only what lies inside
+  thing it names: a declaration, else a file, else the directory it names.
+  A declared dependency runs from the manifest or BUILD file to the
+  directory marked as the package it names, or to the file of that package
+  a label names. Only what lies inside
   the repository is an end. An arrow attaches to the nearest box the
   picture draws, and the dependencies between two closed boxes draw as one
   arrow listing every dependency behind it with its kind.
@@ -169,12 +170,18 @@ Feature: Dependencies run between the boxes of the tree
     And a Go module "example.com/auth" at "services/auth"
     And an npm package "@acme/web" at "packages/web" depending on "@acme/ui"
     And an npm package "@acme/ui" at "packages/ui"
+    And a Python package "acme-reports" at "python/reports" depending on "acme-storage"
+    And a Python package "acme-storage" at "python/storage"
+    And a Bazel package at "bazel/app" depending on "//bazel/lib"
+    And a Bazel package at "bazel/lib"
     When the project is inspected
     And the boundaries are viewed
     And every boundary is opened
     Then the connection from "crates/app/Cargo.toml" to "crates/engine" carries "declared" dependencies
     And the connection from "services/api/go.mod" to "services/auth" carries "declared" dependencies
     And the connection from "packages/web/package.json" to "packages/ui" carries "declared" dependencies
+    And the connection from "python/reports/pyproject.toml" to "python/storage" carries "declared" dependencies
+    And the connection from "bazel/app/BUILD.bazel" to "bazel/lib" carries "declared" dependencies
 
   Scenario: Every section of a Cargo manifest declares a dependency alike
     Given a source file "Cargo.toml" containing:
@@ -430,3 +437,137 @@ Feature: Dependencies run between the boxes of the tree
     And the boundaries are viewed
     And every boundary is opened
     Then the picture draws no connections
+
+  Scenario: A Bazel label naming a file of another package ends at the file
+    Given a Bazel package at "app" depending on "//schemas:order.json"
+    And a Bazel package at "schemas"
+    And a source file "schemas/order.json" containing:
+      """
+      {}
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then a connection goes from "app/BUILD.bazel" to "schemas/order.json"
+    And the connection from "app/BUILD.bazel" to "schemas/order.json" carries "declared" dependencies
+    And no connection goes from "app/BUILD.bazel" to "schemas"
+
+  Scenario: A load in a BUILD file ends at the declaration the loaded .bzl file shows
+    Given a Bazel package at "tools"
+    And a source file "tools/defs.bzl" containing:
+      """
+      def lint(name):
+          native.filegroup(name = name)
+      """
+    And a source file "app/BUILD.bazel" containing:
+      """
+      load("//tools:defs.bzl", "lint")
+
+      lint(name = "check")
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then a connection goes from "app/BUILD.bazel" to "lint in tools/defs.bzl"
+    And the connection from "app/BUILD.bazel" to "lint in tools/defs.bzl" carries "import" dependencies
+    And no connection goes from "app/BUILD.bazel" to "tools/defs.bzl"
+
+  Scenario: A relative Python import resolves from the directory of the importing file
+    Given a source file "shop/cart.py" containing:
+      """
+      from .pricing import total
+      """
+    And a source file "shop/pricing.py" containing:
+      """
+      def total():
+          return 0
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then a connection goes from "shop/cart.py" to "total in shop/pricing.py"
+    And the connection from "shop/cart.py" to "total in shop/pricing.py" carries "import" dependencies
+
+  Scenario: An absolute Python import resolves from the src directory beside a pyproject.toml
+    Given a Python package "acme-billing" at "billing"
+    And a source file "billing/src/acme_billing/cli.py" containing:
+      """
+      from acme_billing.invoices import issue
+      """
+    And a source file "billing/src/acme_billing/invoices.py" containing:
+      """
+      def issue():
+          pass
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then a connection goes from "billing/src/acme_billing/cli.py" to "issue in billing/src/acme_billing/invoices.py"
+
+  Scenario: A Python import a module of its own project answers ends there although another project has one of the same name
+    Given a Python package "alpha" at "alpha"
+    And a source file "alpha/main.py" containing:
+      """
+      from utils import helper
+      """
+    And a source file "alpha/utils.py" containing:
+      """
+      def helper():
+          pass
+      """
+    And a Python package "beta" at "beta"
+    And a source file "beta/utils.py" containing:
+      """
+      def helper():
+          pass
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then a connection goes from "alpha/main.py" to "helper in alpha/utils.py"
+    And no connection goes from "alpha/main.py" to "helper in beta/utils.py"
+    And the reading declares no gaps
+
+  Scenario: A Python import two projects answer alike draws no connection and declares a gap at the importing file
+    Given a Python package "alpha" at "alpha"
+    And a source file "alpha/utils.py" containing:
+      """
+      def helper():
+          pass
+      """
+    And a Python package "beta" at "beta"
+    And a source file "beta/utils.py" containing:
+      """
+      def helper():
+          pass
+      """
+    And a source file "scripts/run.py" containing:
+      """
+      from utils import helper
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then the picture draws no connections
+    And the reading declares a gap in "scripts/run.py"
+
+  Scenario: A Python import through an __init__.py that passes a name on ends at the declaration behind it
+    Given a source file "app.py" containing:
+      """
+      from shop import total
+      """
+    And a source file "shop/__init__.py" containing:
+      """
+      from .pricing import total
+      """
+    And a source file "shop/pricing.py" containing:
+      """
+      def total():
+          return 0
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then a connection goes from "app.py" to "total in shop/pricing.py"
+    And no connection goes from "app.py" to "shop"
+    And no connection goes from "app.py" to "shop/__init__.py"

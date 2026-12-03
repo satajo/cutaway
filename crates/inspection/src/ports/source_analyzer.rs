@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -334,6 +335,13 @@ pub enum GapReason {
         name: PackageName,
         others: OtherManifests,
     },
+    /// An import that could mean more than one place in the tree. Nothing
+    /// tells which of them the language reads, so no dependency is drawn for
+    /// it. The gap stands at the importing file.
+    AmbiguousImport {
+        import: String,
+        candidates: ImportCandidates,
+    },
 }
 
 impl fmt::Display for GapReason {
@@ -375,6 +383,11 @@ impl fmt::Display for GapReason {
                 "the package name {name} is shared with {others}, so no dependency \
                  on that name is drawn"
             ),
+            Self::AmbiguousImport { import, candidates } => write!(
+                f,
+                "the import of {import} could mean {candidates}, so no dependency \
+                 is drawn for it"
+            ),
         }
     }
 }
@@ -408,6 +421,98 @@ impl fmt::Display for OtherManifests {
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 #[error("a shared package name is shared with at least one other manifest")]
 pub struct NoOtherManifest;
+
+/// One place in the tree an ambiguous import could mean.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum ImportCandidate {
+    File(SourcePath),
+    Directory(DirectoryPath),
+}
+
+impl ImportCandidate {
+    fn path_text(&self) -> &str {
+        match self {
+            Self::File(path) => path.as_str(),
+            Self::Directory(path) => path.as_str(),
+        }
+    }
+
+    /// Breaks the tie between a file and a directory of the same path text.
+    fn kind_rank(&self) -> u8 {
+        match self {
+            Self::File(_) => 0,
+            Self::Directory(_) => 1,
+        }
+    }
+}
+
+/// Path order, as a reader scans a list of places: by path text, and a file
+/// before a directory of the same text.
+impl Ord for ImportCandidate {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.path_text()
+            .cmp(other.path_text())
+            .then_with(|| self.kind_rank().cmp(&other.kind_rank()))
+    }
+}
+
+impl PartialOrd for ImportCandidate {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl fmt::Display for ImportCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File(path) => write!(f, "{path}"),
+            Self::Directory(path) if *path == DirectoryPath::root() => {
+                f.write_str("the root directory")
+            }
+            Self::Directory(path) => write!(f, "{path}"),
+        }
+    }
+}
+
+/// The places an ambiguous import could mean: at least two.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportCandidates(BTreeSet<ImportCandidate>);
+
+impl ImportCandidates {
+    pub fn new(
+        candidates: impl IntoIterator<Item = ImportCandidate>,
+    ) -> Result<Self, TooFewCandidates> {
+        let candidates: BTreeSet<ImportCandidate> = candidates.into_iter().collect();
+        if candidates.len() < 2 {
+            return Err(TooFewCandidates);
+        }
+        Ok(Self(candidates))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ImportCandidate> {
+        self.0.iter()
+    }
+}
+
+/// The candidates in path order: "a or b", "a, b or c".
+impl fmt::Display for ImportCandidates {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let last = self.0.len() - 1;
+        for (index, candidate) in self.0.iter().enumerate() {
+            match index {
+                0 => {}
+                _ if index == last => f.write_str(" or ")?,
+                _ => f.write_str(", ")?,
+            }
+            write!(f, "{candidate}")?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+#[error("an ambiguous import could mean at least two places")]
+pub struct TooFewCandidates;
 
 #[cfg(test)]
 mod tests {
@@ -488,6 +593,55 @@ mod tests {
     #[test]
     fn a_shared_package_name_is_shared_with_at_least_one_other_manifest() {
         assert_eq!(OtherManifests::new([]), Err(NoOtherManifest));
+    }
+
+    #[test]
+    fn an_ambiguous_import_reads_with_both_of_its_candidates() {
+        let reason = GapReason::AmbiguousImport {
+            import: "utils".to_owned(),
+            candidates: ImportCandidates::new([
+                ImportCandidate::File(path("b/utils.py")),
+                ImportCandidate::File(path("a/utils.py")),
+            ])
+            .unwrap(),
+        };
+
+        assert_eq!(
+            reason.to_string(),
+            "the import of utils could mean a/utils.py or b/utils.py, \
+             so no dependency is drawn for it"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_import_lists_its_candidates_in_path_order_whether_file_or_directory() {
+        let reason = GapReason::AmbiguousImport {
+            import: "utils".to_owned(),
+            candidates: ImportCandidates::new([
+                ImportCandidate::File(path("c/utils.py")),
+                ImportCandidate::Directory(DirectoryPath::new("b/utils").unwrap()),
+                ImportCandidate::File(path("a/utils.py")),
+            ])
+            .unwrap(),
+        };
+
+        assert_eq!(
+            reason.to_string(),
+            "the import of utils could mean a/utils.py, b/utils or c/utils.py, \
+             so no dependency is drawn for it"
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_import_could_mean_at_least_two_distinct_places() {
+        let candidate = || ImportCandidate::File(path("a/utils.py"));
+
+        assert_eq!(ImportCandidates::new([]), Err(TooFewCandidates));
+        assert_eq!(ImportCandidates::new([candidate()]), Err(TooFewCandidates));
+        assert_eq!(
+            ImportCandidates::new([candidate(), candidate()]),
+            Err(TooFewCandidates)
+        );
     }
 
     #[test]

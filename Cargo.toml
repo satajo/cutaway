@@ -6,7 +6,9 @@ members = [
   "crates/comparison",
   "crates/lenses",
   "crates/planning",
+  "crates/adapters/analyzer-bazel",
   "crates/adapters/analyzer-go",
+  "crates/adapters/analyzer-python",
   "crates/adapters/analyzer-rust",
   "crates/adapters/analyzer-typescript",
   "crates/adapters/gui",
@@ -29,7 +31,9 @@ cutaway-inspection = { path = "crates/inspection" }
 cutaway-comparison = { path = "crates/comparison" }
 cutaway-lenses = { path = "crates/lenses" }
 cutaway-planning = { path = "crates/planning" }
+cutaway-analyzer-bazel = { path = "crates/adapters/analyzer-bazel" }
 cutaway-analyzer-go = { path = "crates/adapters/analyzer-go" }
+cutaway-analyzer-python = { path = "crates/adapters/analyzer-python" }
 cutaway-analyzer-rust = { path = "crates/adapters/analyzer-rust" }
 cutaway-analyzer-typescript = { path = "crates/adapters/analyzer-typescript" }
 cutaway-gui = { path = "crates/adapters/gui" }
@@ -52,7 +56,9 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 toml = "1.1"
 tree-sitter = "0.26"
 tree-sitter-go = "0.25"
+tree-sitter-python = "0.25"
 tree-sitter-rust = "0.24"
+tree-sitter-starlark = "1.3"
 tree-sitter-typescript = "0.23"
 
 [workspace.lints.clippy]

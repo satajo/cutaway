@@ -7,7 +7,9 @@
 
 use std::path::Path;
 
+use cutaway_analyzer_bazel::BazelSourceAnalyzer;
 use cutaway_analyzer_go::GoSourceAnalyzer;
+use cutaway_analyzer_python::PythonSourceAnalyzer;
 use cutaway_analyzer_rust::RustSourceAnalyzer;
 use cutaway_analyzer_typescript::TypeScriptSourceAnalyzer;
 use cutaway_architecture::{
@@ -32,6 +34,8 @@ fn cutaways_own_architecture() -> ArchitectureGraph {
             &RustSourceAnalyzer,
             &GoSourceAnalyzer,
             &TypeScriptSourceAnalyzer,
+            &PythonSourceAnalyzer,
+            &BazelSourceAnalyzer,
         ],
     )
     .unwrap()

@@ -109,3 +109,42 @@ Feature: Marks say which directories are packages
     Then the boundary "tools" is drawn as "tools/lint"
     And the boundary "tools" carries the marks "go module example.com/tools"
     And the boundary "tools/lint" carries the marks "go module example.com/tools"
+
+  Scenario: A Bazel package is marked by its label and a Bazel module by its name
+    Given a Bazel module "acme" at "."
+    And a Bazel package at "."
+    And a Bazel package at "tools/lint"
+    And a Bazel package at "web"
+    When the project is inspected
+    And the boundaries are viewed
+    Then the boundary "." carries the marks "bazel module acme, bazel package //"
+    And the boundary "tools/lint" carries the marks "bazel package //tools/lint"
+    And the boundary "web" carries the marks "bazel package //web"
+
+  Scenario: A Python package marks the directory of its pyproject.toml while a module directory carries no mark
+    Given a Python package "acme-billing" at "billing"
+    And a source file "billing/src/acme_billing/__init__.py" containing:
+      """
+      from .invoices import issue
+      """
+    And a source file "billing/src/acme_billing/invoices.py" containing:
+      """
+      def issue():
+          pass
+      """
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then the boundary "billing" carries the marks "python package acme-billing"
+    And the boundary "billing/src" carries no marks
+    And the boundary "billing/src/acme_billing" carries no marks
+
+  Scenario: A directory that is a Bazel package and a Python package carries both marks
+    Given a Bazel package at "services/api"
+    And a Python package "acme-api" at "services/api"
+    And a Bazel package at "services/auth"
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    Then the boundary "services/api" carries the marks "bazel package //services/api, python package acme-api"
+    And the boundary "services/auth" carries the marks "bazel package //services/auth"

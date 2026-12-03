@@ -348,3 +348,21 @@ Feature: Switching what the analyzers add
     Then the boundaries are "., server, server/go.mod, server/server.go, Server.Serve in server/server.go"
     When the types of "Go" are switched on
     Then the boundaries are "., server, server/go.mod, server/server.go, Server in server/server.go, Server.Serve in server/server.go"
+
+  Scenario: Switching Bazel or Python off takes its marks and connections while the other's stay
+    Given a Bazel package at "app" depending on "//lib"
+    And a Python package "acme-app" at "app" depending on "acme-lib"
+    And a Bazel package at "lib"
+    And a Python package "acme-lib" at "lib"
+    When the project is inspected
+    And the boundaries are viewed
+    And every boundary is opened
+    And the analyzer "Bazel" is switched off
+    Then the boundary "lib" carries the marks "python package acme-lib"
+    And no connection goes from "app/BUILD.bazel" to "lib"
+    And a connection goes from "app/pyproject.toml" to "lib"
+    When the analyzer "Bazel" is switched on
+    And the analyzer "Python" is switched off
+    Then the boundary "lib" carries the marks "bazel package //lib"
+    And a connection goes from "app/BUILD.bazel" to "lib"
+    And no connection goes from "app/pyproject.toml" to "lib"

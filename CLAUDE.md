@@ -76,8 +76,13 @@ crates/
     src/ports/         PlanStore.
   adapters/            Named role-first (<port concept>-<technology>), so the
                        adapters of one port sit together in any sorted listing.
+    analyzer-bazel/    Driven adapter: Bazel ecosystem as a SourceAnalyzer
+                       (BUILD and MODULE.bazel files and Starlark sources via
+                       tree-sitter).
     analyzer-go/       Driven adapter: Go ecosystem as a SourceAnalyzer
                        (go.mod manifests, sources via tree-sitter).
+    analyzer-python/   Driven adapter: Python ecosystem as a SourceAnalyzer
+                       (pyproject.toml via toml, sources via tree-sitter).
     analyzer-rust/     Driven adapter: Rust ecosystem as a SourceAnalyzer
                        (Cargo manifests via toml, sources via tree-sitter).
     analyzer-typescript/ Driven adapter: TypeScript and JavaScript ecosystem as a
@@ -113,8 +118,8 @@ crates/
 - The GUI receives capabilities (`ProjectOpener`, the opened project's
   `PlanStore`) from the composition root; it never constructs adapters
   itself.
-- Only the analyzer crates under `crates/adapters/` know which languages
-  exist, one language each. A new language = a new analyzer crate under
+- Only the analyzer crates under `crates/adapters/` know which ecosystems
+  exist, one ecosystem each. A new ecosystem = a new analyzer crate under
   `crates/adapters/` + wiring in the composition root.
 - An analyzer only adds to the tree. It states what it read in terms of
   paths, declaration kinds and names; it never mints an id and never

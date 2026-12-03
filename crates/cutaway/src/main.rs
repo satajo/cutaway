@@ -1,5 +1,5 @@
 //! Composition root: the only place that knows every adapter. It wires the
-//! driven adapters (git, the language analyzers, the JSON plan store) into
+//! driven adapters (git, the ecosystem analyzers, the JSON plan store) into
 //! the application cores and starts the driving adapter (the GUI).
 
 use std::error::Error;
@@ -7,7 +7,9 @@ use std::num::NonZeroUsize;
 use std::path::Path;
 use std::process::ExitCode;
 
+use cutaway_analyzer_bazel::BazelSourceAnalyzer;
 use cutaway_analyzer_go::GoSourceAnalyzer;
+use cutaway_analyzer_python::PythonSourceAnalyzer;
 use cutaway_analyzer_rust::RustSourceAnalyzer;
 use cutaway_analyzer_typescript::TypeScriptSourceAnalyzer;
 use cutaway_gui::{
@@ -78,12 +80,14 @@ fn reading_the_repository<E: Error + Send + Sync + 'static>(error: E) -> OpenPro
     }
 }
 
-/// Every language Cutaway reads. One inspection of one version asks all of
+/// Every ecosystem Cutaway reads. One inspection of one version asks all of
 /// them, so every version of a project is read through the same set.
-fn analyzers() -> [&'static dyn cutaway_inspection::ports::source_analyzer::SourceAnalyzer; 3] {
+fn analyzers() -> [&'static dyn cutaway_inspection::ports::source_analyzer::SourceAnalyzer; 5] {
     [
         &RustSourceAnalyzer,
         &GoSourceAnalyzer,
         &TypeScriptSourceAnalyzer,
+        &PythonSourceAnalyzer,
+        &BazelSourceAnalyzer,
     ]
 }

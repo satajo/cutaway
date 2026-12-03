@@ -39,6 +39,9 @@ An analyzer reads one ecosystem and adds its results to the tree. It never
 reshapes the tree. Every result belongs to the analyzer that produced it and
 to one of the kinds below.
 
+What an ecosystem's analyzer reads, where that took deciding, has a document
+of its own: [bazel.md](bazel.md), [python.md](python.md).
+
 ### Marks
 
 A mark is a fact about a directory: it is a package that a manifest declares,
@@ -69,7 +72,8 @@ file that says it. A declared dependency starts at the manifest file.
 A dependency ends at the most specific thing it names: a declaration, else a
 file, else the directory that carries the mark of the package it names. An
 import of a Go package ends at that package's directory. A declared dependency
-ends at the directory marked as the package it names.
+ends at the directory marked as the package it names, or at a file where the
+manifest names one.
 
 Only what lies inside the repository is a dependency's end.
 
