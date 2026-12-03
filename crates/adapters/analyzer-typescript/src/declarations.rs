@@ -56,6 +56,16 @@ pub fn nested(
     path: &SourcePath,
     declarations: &[Declaration],
 ) -> Vec<NestedDeclaration> {
+    // When one name declares several exported types, the first in source
+    // order holds the methods.
+    let mut exported_types: BTreeMap<&str, &Declaration> = BTreeMap::new();
+    for declaration in declarations {
+        if declaration.exported && declaration.stated.kind == DeclarationKind::Type {
+            exported_types
+                .entry(declaration.stated.name.as_str())
+                .or_insert(declaration);
+        }
+    }
     let mut found = Vec::new();
     let mut seen = std::collections::BTreeSet::new();
     for class in class_nodes(root) {
@@ -63,11 +73,7 @@ pub fn nested(
             continue;
         };
         let class_name = text_of(name_node, text);
-        let Some(holder) = declarations.iter().find(|declaration| {
-            declaration.exported
-                && declaration.stated.kind == DeclarationKind::Type
-                && declaration.stated.name.as_str() == class_name
-        }) else {
+        let Some(holder) = exported_types.get(class_name.as_str()) else {
             continue;
         };
         let Some(body) = class.child_by_field_name("body") else {
@@ -170,23 +176,33 @@ fn is_private_member(member: tree_sitter::Node<'_>, text: &str) -> bool {
 /// function. Nothing attaches behaviour to a declaration from elsewhere in the
 /// file, so the declaration spans alone answer, and a method's span nests
 /// inside its class's.
+///
+/// The spans nest two deep at most. The top-level declarations stand side by
+/// side: each is a statement of the file or one declarator of it. The
+/// methods stand side by side inside the classes that declare them.
 #[derive(Debug, Default)]
-pub struct Attributions(Vec<(Range<usize>, DeclarationRef)>);
+pub struct Attributions {
+    top_level: SpanLayer,
+    methods: SpanLayer,
+}
 
 impl Attributions {
     pub fn of(declarations: &[Declaration], nested: &[NestedDeclaration]) -> Self {
-        Self(
-            declarations
-                .iter()
-                .filter(|declaration| declaration.exported)
-                .map(|declaration| (declaration.span.clone(), declaration.stated.reference()))
-                .chain(
-                    nested.iter().map(|declaration| {
-                        (declaration.span.clone(), declaration.stated.reference())
-                    }),
-                )
-                .collect(),
-        )
+        Self {
+            top_level: SpanLayer::new(
+                declarations
+                    .iter()
+                    .filter(|declaration| declaration.exported)
+                    .map(|declaration| (declaration.span.clone(), declaration.stated.reference()))
+                    .collect(),
+            ),
+            methods: SpanLayer::new(
+                nested
+                    .iter()
+                    .map(|declaration| (declaration.span.clone(), declaration.stated.reference()))
+                    .collect(),
+            ),
+        }
     }
 
     /// The innermost declaration whose span covers the offset: a public
@@ -195,11 +211,28 @@ impl Attributions {
     /// member writes stays the class's own, since only public methods carry
     /// spans of their own.
     pub fn speaker_at(&self, offset: usize) -> Option<&DeclarationRef> {
-        self.0
-            .iter()
-            .filter(|(span, _)| span.contains(&offset))
-            .min_by_key(|(span, _)| span.end - span.start)
-            .map(|(_, declaration)| declaration)
+        self.methods
+            .covering(offset)
+            .or_else(|| self.top_level.covering(offset))
+    }
+}
+
+/// Spans of a file that never overlap, ordered by where they start.
+#[derive(Debug, Default)]
+struct SpanLayer(Vec<(Range<usize>, DeclarationRef)>);
+
+impl SpanLayer {
+    fn new(mut spans: Vec<(Range<usize>, DeclarationRef)>) -> Self {
+        spans.sort_by_key(|(span, _)| span.start);
+        Self(spans)
+    }
+
+    /// The declaration whose span covers the offset: the last span starting
+    /// at or before it, when that one reaches past it.
+    fn covering(&self, offset: usize) -> Option<&DeclarationRef> {
+        let starting_before = self.0.partition_point(|(span, _)| span.start <= offset);
+        let (span, declaration) = self.0.get(starting_before.checked_sub(1)?)?;
+        span.contains(&offset).then_some(declaration)
     }
 }
 
@@ -217,15 +250,17 @@ pub struct IndexedDeclaration {
 /// declared twice in a file, the first declaration in source order answers.
 #[derive(Debug, Default)]
 pub struct DeclarationIndex {
-    by_name: BTreeMap<(SourcePath, String), IndexedDeclaration>,
+    /// file -> declared name -> the declaration.
+    by_name: BTreeMap<SourcePath, BTreeMap<String, IndexedDeclaration>>,
     defaults: BTreeMap<SourcePath, String>,
 }
 
 impl DeclarationIndex {
     pub fn add(&mut self, path: &SourcePath, surface: &FileSurface) {
+        let by_name = self.by_name.entry(path.clone()).or_default();
         for declaration in &surface.declarations {
-            self.by_name
-                .entry((path.clone(), declaration.stated.name.as_str().to_owned()))
+            by_name
+                .entry(declaration.stated.name.as_str().to_owned())
                 .or_insert_with(|| IndexedDeclaration {
                     reference: declaration.stated.reference(),
                     exported: declaration.exported,
@@ -237,7 +272,7 @@ impl DeclarationIndex {
     }
 
     pub fn declaration(&self, path: &SourcePath, name: &str) -> Option<&IndexedDeclaration> {
-        self.by_name.get(&(path.clone(), name.to_owned()))
+        self.by_name.get(path)?.get(name)
     }
 
     /// The local declaration the file exports as its default.
@@ -275,14 +310,19 @@ pub fn top_level(root: tree_sitter::Node<'_>, text: &str, path: &SourcePath) -> 
                 .extend(declared(node, text, path, false)),
         }
     }
-    for name in exported_names {
-        if let Some(declaration) = surface
-            .declarations
-            .iter_mut()
-            .find(|declaration| declaration.stated.name.as_str() == name)
-        {
-            declaration.exported = true;
-        }
+    // A name exports the first declaration in source order binding it.
+    let mut first_binding: BTreeMap<&str, usize> = BTreeMap::new();
+    for (index, declaration) in surface.declarations.iter().enumerate() {
+        first_binding
+            .entry(declaration.stated.name.as_str())
+            .or_insert(index);
+    }
+    let exported: Vec<usize> = exported_names
+        .iter()
+        .filter_map(|name| first_binding.get(name.as_str()).copied())
+        .collect();
+    for index in exported {
+        surface.declarations[index].exported = true;
     }
     surface
 }

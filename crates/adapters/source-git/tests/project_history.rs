@@ -91,6 +91,71 @@ fn the_sources_at_a_version_are_the_sources_that_version_committed() {
 }
 
 #[test]
+fn the_head_names_the_version_checked_out() {
+    let dir = tempfile::tempdir().unwrap();
+    empty_repository(dir.path());
+    commit(dir.path(), "notes.txt", "one\n", "first");
+    commit(dir.path(), "notes.txt", "two\n", "second");
+    let tree = GitSourceTree::open(dir.path()).unwrap();
+    let versions = tree.recent(NonZeroUsize::new(2).unwrap()).unwrap();
+    assert_eq!(tree.head().unwrap(), versions[0].id);
+
+    git(dir.path(), &["checkout", "--detach", "HEAD~1"]);
+
+    assert_eq!(tree.head().unwrap(), versions[1].id);
+}
+
+#[test]
+fn the_tree_at_the_head_stays_at_that_version_once_the_head_moves_on() {
+    let dir = tempfile::tempdir().unwrap();
+    empty_repository(dir.path());
+    commit(dir.path(), "notes.txt", "one\n", "first");
+    let tree = GitSourceTree::open(dir.path()).unwrap();
+    let pinned = tree.tree_at(&tree.head().unwrap()).unwrap();
+
+    commit(dir.path(), "notes.txt", "two\n", "second");
+
+    assert_eq!(contents_of(pinned.as_ref(), "notes.txt"), "one\n");
+}
+
+#[test]
+fn the_versions_listed_from_the_head_stay_those_of_that_head_once_it_moves_on() {
+    let dir = tempfile::tempdir().unwrap();
+    empty_repository(dir.path());
+    commit(dir.path(), "notes.txt", "one\n", "first");
+    commit(dir.path(), "notes.txt", "two\n", "second");
+    let tree = GitSourceTree::open(dir.path()).unwrap();
+    let head = tree.head().unwrap();
+
+    commit(dir.path(), "notes.txt", "three\n", "third");
+
+    let versions = tree
+        .recent_from(&head, NonZeroUsize::new(10).unwrap())
+        .unwrap();
+    assert_eq!(
+        versions[0].id, head,
+        "the newest version listed is the head"
+    );
+    let summaries: Vec<&str> = versions.iter().map(|v| v.summary.as_str()).collect();
+    assert_eq!(summaries, ["second", "first"]);
+}
+
+#[test]
+fn listing_from_an_unknown_version_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    empty_repository(dir.path());
+    commit(dir.path(), "notes.txt", "one\n", "only");
+
+    let tree = GitSourceTree::open(dir.path()).unwrap();
+    let absent = VersionId::new("0".repeat(40)).unwrap();
+
+    assert!(matches!(
+        tree.recent_from(&absent, NonZeroUsize::new(1).unwrap()),
+        Err(ProjectHistoryError::UnknownVersion { .. })
+    ));
+}
+
+#[test]
 fn an_unknown_version_is_refused() {
     let dir = tempfile::tempdir().unwrap();
     empty_repository(dir.path());

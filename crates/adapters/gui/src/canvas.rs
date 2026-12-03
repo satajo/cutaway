@@ -19,11 +19,11 @@ use eframe::egui::{
 
 use crate::bundle::{self, Bundle};
 use crate::camera::{self, Camera};
-use crate::focus::{Direction, Focus, Selected, Strength, focus_of};
+use crate::focus::{Direction, Focus, Strength};
 use crate::glyph;
 use crate::label::{Label, Labels, MarkTag, Renames};
 use crate::layout::{FileCounts, HEADER, Layout};
-use crate::minimap::Minimap;
+use crate::minimap::{Minimap, Outline};
 use crate::routing::{self, Path, Route, Scope};
 use crate::summary::{Block, Summary, summarize};
 
@@ -100,6 +100,11 @@ pub struct Content<'a> {
     pub counts: &'a FileCounts,
     pub selected_edge: Option<&'a Relation>,
     pub selected_node: Option<&'a ElementId>,
+    /// What the selection puts in focus; None while nothing is selected,
+    /// and then nothing fades.
+    pub focus: Option<&'a Focus>,
+    /// The boxes the corner map draws.
+    pub outline: &'a Outline,
     pub draw_source: Option<&'a ElementId>,
 }
 
@@ -196,6 +201,14 @@ const MAX_EDGE_WIDTH: f32 = 4.0;
 const HOVER_WIDTH: f32 = 0.7;
 /// Width added while an edge is selected.
 const SELECTED_WIDTH: f32 = 1.5;
+/// The dash and the gap of a planned or compared stroke, in world units:
+/// they scale with the camera like the rest of the picture.
+const DASH: f32 = 8.0;
+const DASH_GAP: f32 = 5.0;
+/// The smallest magnification the dash pattern shrinks to. Further out the
+/// pattern keeps its size on screen, so a dashed stroke never thins into a
+/// stipple that reads as a solid one.
+const DASH_FLOOR: f32 = 0.5;
 /// Width and color strength left to an edge that stays inside one top-level
 /// boundary: a boundary's internal wiring is not the picture's subject, and
 /// a dense boundary would otherwise drown the crossings around it.
@@ -261,33 +274,36 @@ pub fn show(
     // picture, so a click on it reaches neither the boxes nor the background
     // beneath it. Travel lands here, before anything else this frame reads
     // the camera.
-    let (camera, map) = {
+    let (camera, map, landing) = {
         let mut current = camera.advance(ui, world, viewport);
         current = camera::steer(ui, &background, viewport, world, camera, current);
         let map = Minimap::of(world, viewport, current);
         if let Some(map) = &map
-            && let Some(travelled) = travel(ui, map, content.layout, viewport, current)
+            && let Some(travelled) = travel(ui, map, content.outline, viewport, current)
         {
             // A grip on the map is the reader's hand on the picture: it
             // must answer under the finger, never travel behind it.
             current = camera.hold(travelled);
         }
-        (current, map)
+        let landing = camera.bound_for().unwrap_or(current);
+        (current, map, landing)
     };
 
     // What the magnification has shrunk past reading decides before anything
     // paints, hit-tests, or routes: the picture that follows is the one that
     // stands, boxes and edges alike. Nothing of it follows the pointer, so
     // it is decided again only where the scene or the magnification moved.
+    // A camera in flight passes through magnifications it never rests at,
+    // so the picture it shows on the way is the one it lands on.
     strokes.refresh(
         content,
         Vantage {
             scene: content.generation,
-            zoom: camera.scaling,
+            zoom: landing.scaling,
         },
     );
-    strokes.project(camera);
-    let touched = interact_nodes(ui, content.layout, &strokes.summary, camera, viewport);
+    strokes.project(camera, viewport);
+    let touched = interact_nodes(ui, &strokes.targets, camera, viewport);
     let hovered_node = touched.hovered;
 
     // The map is opaque to the picture beneath it: an edge that runs under
@@ -319,7 +335,7 @@ pub fn show(
         fill: visuals.extreme_bg_color,
         washes: washes(visuals),
         labels,
-        focus: focus(content),
+        focus: content.focus,
     };
     paint(
         &surface,
@@ -380,7 +396,13 @@ pub struct Strokes {
     /// them.
     vantage: Option<Vantage>,
     summary: Summary,
+    /// What the pointer can touch under the summary, in the order the areas
+    /// register.
+    targets: Vec<(ElementId, Rect)>,
     drawn: Vec<DrawnEdge>,
+    /// The strokes in front of the camera of the current frame, by their
+    /// place in `drawn`, ascending. Only these carry a screen line.
+    shown: Vec<usize>,
 }
 
 impl Strokes {
@@ -402,6 +424,13 @@ impl Strokes {
         if stands {
             return;
         }
+        // Every block stands for at least one child of its frame, so a
+        // summary that stands for the same elements draws the same blocks,
+        // and the pointer finds the same boxes.
+        self.targets = targets(content.layout, &self.summary)
+            .into_iter()
+            .map(|(id, rect)| (id.clone(), rect))
+            .collect();
         // The edges gather into strokes before anything is routed: the
         // routing spreads one anchor per edge along a side, so a pile the
         // picture draws as one line must arrive there as one line.
@@ -426,19 +455,29 @@ impl Strokes {
             .collect();
     }
 
-    /// Places the flattened lines in front of the camera, writing into the
-    /// buffers of the last frame. The camera moves every frame and the lines
-    /// themselves do not, so the run is a scale and a shift per point and
-    /// nothing is allocated after the first frame of a set of strokes.
-    fn project(&mut self, camera: TSTransform) {
-        for stroke in &mut self.drawn {
+    /// Places the flattened lines that reach the viewport in front of the
+    /// camera, writing into the buffers of the last frame. The camera moves
+    /// every frame and the lines themselves do not, so the run is a scale and
+    /// a shift per point and nothing is allocated after the first frame of a
+    /// set of strokes.
+    ///
+    /// A stroke whose box misses the viewport, [`OVERHANG`] included, keeps
+    /// an empty line: it paints nothing, and the pointer, which stands
+    /// inside the viewport, is further than [`EDGE_REACH`] from all of it.
+    fn project(&mut self, camera: TSTransform, viewport: Rect) {
+        self.shown.clear();
+        for (index, stroke) in self.drawn.iter_mut().enumerate() {
             stroke.screen.clear();
             let Some(curve) = &stroke.curve else {
                 continue;
             };
+            if !on_screen(camera.mul_rect(curve.bounds), viewport) {
+                continue;
+            }
             stroke
                 .screen
                 .extend(curve.points.iter().map(|point| camera.mul_pos(*point)));
+            self.shown.push(index);
         }
     }
 }
@@ -549,7 +588,7 @@ fn describe_edge(ui: &Ui, content: &Content<'_>, labels: &Labels<'_>, bundle: &B
 fn travel(
     ui: &Ui,
     map: &Minimap,
-    layout: &Layout,
+    outline: &Outline,
     viewport: Rect,
     camera: TSTransform,
 ) -> Option<TSTransform> {
@@ -565,7 +604,7 @@ fn travel(
             if response.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            paint_map(ui, map, layout, viewport, travelled.unwrap_or(camera));
+            paint_map(ui, map, outline, viewport, travelled.unwrap_or(camera));
         });
     travelled
 }
@@ -574,7 +613,7 @@ fn travel(
 /// edges and no names. At this size a name is a smudge and an edge is a
 /// scribble; the shape of the picture and the place the reader stands in it
 /// are the whole message.
-fn paint_map(ui: &Ui, map: &Minimap, layout: &Layout, viewport: Rect, camera: TSTransform) {
+fn paint_map(ui: &Ui, map: &Minimap, outline: &Outline, viewport: Rect, camera: TSTransform) {
     let visuals = ui.visuals();
     let ink = visuals.text_color();
     let painter = ui.painter();
@@ -585,7 +624,7 @@ fn paint_map(ui: &Ui, map: &Minimap, layout: &Layout, viewport: Rect, camera: TS
         Stroke::new(1.0, ink.gamma_multiply(MAP_BORDER)),
         StrokeKind::Middle,
     );
-    for boundary in map.boxes(layout) {
+    for boundary in map.boxes(outline) {
         painter.rect(
             boundary,
             CornerRadius::ZERO,
@@ -615,20 +654,17 @@ struct Touched {
 /// out of the background's refit.
 fn interact_nodes(
     ui: &mut Ui,
-    layout: &Layout,
-    summary: &Summary,
+    targets: &[(ElementId, Rect)],
     camera: TSTransform,
     viewport: Rect,
 ) -> Touched {
-    let targets = targets(layout, summary);
-
     let mut touched = Touched {
         hovered: None,
         clicked: None,
         double_clicked: None,
     };
     for (id, rect) in targets {
-        let on_screen = camera.mul_rect(rect).intersect(viewport);
+        let on_screen = camera.mul_rect(*rect).intersect(viewport);
         if !on_screen.is_positive() {
             continue;
         }
@@ -699,7 +735,7 @@ struct Paint<'a> {
     /// The inks frames tint their interiors with, by nesting depth parity.
     washes: [Color32; 2],
     labels: Labels<'a>,
-    focus: Option<Focus<'a>>,
+    focus: Option<&'a Focus>,
 }
 
 impl Paint<'_> {
@@ -721,12 +757,6 @@ impl Paint<'_> {
         self.focus
             .as_ref()
             .map_or(Strength::Focused, |focus| focus.element(id))
-    }
-
-    fn edge(&self, relation: &Relation) -> Strength {
-        self.focus
-            .as_ref()
-            .map_or(Strength::Focused, |focus| focus.edge(relation))
     }
 
     /// Which way this edge runs about the selection. Nothing selected is
@@ -854,9 +884,10 @@ fn agreed(directions: impl IntoIterator<Item = Option<Direction>>) -> Option<Dir
     agreed
 }
 
-/// How each stroke of one frame paints: how strongly, and whether it paints
-/// over the boxes or under them. Both answers come from one walk over the
-/// strokes, and both passes of the painting read them.
+/// How each stroke in front of the camera paints this frame: how strongly,
+/// and whether it paints over the boxes or under them. Both answers come
+/// from one walk over the strokes the frame shows, in the order of
+/// [`Strokes::shown`], and both passes of the painting read them.
 struct Emphasis {
     strengths: Vec<Strength>,
     lifted: Vec<bool>,
@@ -864,21 +895,24 @@ struct Emphasis {
 
 impl Emphasis {
     fn of(
-        paint: &Paint<'_>,
+        focus: Option<&Focus>,
         content: &Content<'_>,
         strokes: &Strokes,
         hovered: Option<usize>,
     ) -> Emphasis {
         let strengths: Vec<Strength> = strokes
-            .drawn
+            .shown
             .iter()
-            .map(|stroke| {
-                stroke
-                    .bundle
-                    .strength(|edge| paint.edge(&content.edges[edge].relation))
+            .map(|index| {
+                strokes.drawn[*index].bundle.strength(|edge| {
+                    focus.map_or(Strength::Focused, |focus| {
+                        focus.edge(&content.edges[edge].relation)
+                    })
+                })
             })
             .collect();
-        let lifted = lifted(&strengths, hovered, paint.focus.is_some());
+        let hovered = hovered.and_then(|index| strokes.shown.binary_search(&index).ok());
+        let lifted = lifted(&strengths, hovered, focus.is_some());
         Emphasis { strengths, lifted }
     }
 }
@@ -913,26 +947,11 @@ struct Pointed<'a> {
 }
 
 fn paint(paint: &Paint<'_>, content: &Content<'_>, strokes: &Strokes, pointed: &Pointed<'_>) {
-    let emphasis = Emphasis::of(paint, content, strokes, pointed.edge);
+    let emphasis = Emphasis::of(paint.focus, content, strokes, pointed.edge);
     paint_containers(paint, content, &strokes.summary, pointed.node);
     paint_edges(paint, content, strokes, pointed, &emphasis, false);
     paint_leaves(paint, content, &strokes.summary, pointed.node);
     paint_edges(paint, content, strokes, pointed, &emphasis, true);
-}
-
-/// The selection's neighborhood. None when nothing is selected: then
-/// nothing fades.
-fn focus<'a>(content: &Content<'a>) -> Option<Focus<'a>> {
-    let selected = match (content.selected_node, content.selected_edge) {
-        (Some(id), _) => Selected::Node(id),
-        (None, Some(relation)) => Selected::Edge(relation),
-        (None, None) => return None,
-    };
-    Some(focus_of(
-        content.view,
-        content.edges.iter().map(|edge| &edge.relation),
-        selected,
-    ))
 }
 
 /// Whether a mark that occupies this screen rectangle reaches the canvas at
@@ -1445,16 +1464,14 @@ fn paint_edges(
     emphasis: &Emphasis,
     over: bool,
 ) {
-    for (index, stroke) in strokes.drawn.iter().enumerate() {
-        if emphasis.lifted[index] != over {
+    for (place, &index) in strokes.shown.iter().enumerate() {
+        if emphasis.lifted[place] != over {
             continue;
         }
-        let (Some(route), Some(curve)) = (&stroke.route, &stroke.curve) else {
+        let stroke = &strokes.drawn[index];
+        let Some(route) = &stroke.route else {
             continue;
         };
-        if !on_screen(paint.camera.mul_rect(curve.bounds), paint.viewport) {
-            continue;
-        }
         let points = &stroke.screen;
         let bundle = &stroke.bundle;
         let visual = |edge: usize| &content.edges[edge];
@@ -1476,7 +1493,7 @@ fn paint_edges(
         let share = stroke_share(
             route.scope,
             route.crowd,
-            emphasis.strengths[index],
+            emphasis.strengths[place],
             selected || hovered,
             paint.focus.is_some(),
         );
@@ -1496,10 +1513,18 @@ fn paint_edges(
         ) {
             paint.painter.add(Shape::line(points.clone(), pen));
         } else {
-            let dash = paint.camera.scaling.max(0.5);
-            for shape in Shape::dashed_line(points, pen, 8.0 * dash, 5.0 * dash) {
-                paint.painter.add(shape);
-            }
+            let dash = paint.camera.scaling.max(DASH_FLOOR);
+            let pieces = dashes(
+                points,
+                DASH * dash,
+                DASH_GAP * dash,
+                paint.viewport.expand(OVERHANG),
+            );
+            paint.painter.extend(
+                pieces
+                    .into_iter()
+                    .map(|piece| Shape::line_segment(piece, pen)),
+            );
         }
         arrow_head(&paint.painter, points, color, paint.camera.scaling);
         if matches!(lead.status, EdgeStatus::PartiallySevered { .. }) {
@@ -1695,6 +1720,75 @@ fn paint_leaf_label(
     Rect::from_min_size(corner, line)
 }
 
+/// The pieces of a dashed line that can put ink inside `window`.
+///
+/// The pattern is anchored at the line's start and runs on unbroken across
+/// its corners, as egui's dashed line lays it: a dash of `on` and a gap of
+/// `off`, over and over, and a dash that turns a corner is one piece on each
+/// side of it. Only the stretches of the line inside the window build pieces; the
+/// rest carries the pattern's phase forward and nothing else, so a line far
+/// longer than the screen costs what its visible part costs and the dashes
+/// the reader sees lie exactly where the whole line would put them.
+fn dashes(points: &[Pos2], on: f32, off: f32, window: Rect) -> Vec<[Pos2; 2]> {
+    let period = on + off;
+    let mut pieces = Vec::new();
+    // How far into the pattern the current segment begins.
+    let mut phase = 0.0_f32;
+    for pair in points.windows(2) {
+        let (start, end) = (pair[0], pair[1]);
+        let run = end - start;
+        let length = run.length();
+        if length <= 0.0 {
+            continue;
+        }
+        if let Some((enter, exit)) = crossing(start, end, window) {
+            let (enter, exit) = (enter * length, exit * length);
+            let at = |along: f32| start + run * (along / length);
+            // Along the segment, the dashes begin at a whole number of
+            // periods less the phase. The first one built is the first
+            // that ends past the point where the segment enters the window.
+            let mut begin = (((enter + phase - on) / period).floor() + 1.0) * period - phase;
+            while begin < exit {
+                let (from, to) = (begin.max(0.0), (begin + on).min(length));
+                if to > from {
+                    pieces.push([at(from), at(to)]);
+                }
+                begin += period;
+            }
+        }
+        phase = (phase + length).rem_euclid(period);
+    }
+    pieces
+}
+
+/// The stretch of the segment from `start` to `end` that lies inside
+/// `window`, as shares of the way along it; None where the segment misses
+/// the window.
+fn crossing(start: Pos2, end: Pos2, window: Rect) -> Option<(f32, f32)> {
+    let run = end - start;
+    let mut enter = 0.0_f32;
+    let mut exit = 1.0_f32;
+    // Each side of the window, as how fast the segment heads past it and how
+    // much room the start has before it does.
+    for (heading, room) in [
+        (-run.x, start.x - window.min.x),
+        (run.x, window.max.x - start.x),
+        (-run.y, start.y - window.min.y),
+        (run.y, window.max.y - start.y),
+    ] {
+        if heading == 0.0 {
+            if room < 0.0 {
+                return None;
+            }
+        } else if heading < 0.0 {
+            enter = enter.max(room / heading);
+        } else {
+            exit = exit.min(room / heading);
+        }
+    }
+    (enter <= exit).then_some((enter, exit))
+}
+
 fn arrow_head(painter: &egui::Painter, points: &[Pos2], color: Color32, zoom: f32) {
     let &[.., before, tip] = points else {
         return;
@@ -1767,6 +1861,7 @@ mod tests {
 
     use super::*;
     use crate::fixture::add;
+    use crate::focus::{Selected, focus_of};
     use crate::layout::Nested;
 
     fn id(text: &str) -> ElementId {
@@ -2594,6 +2689,7 @@ mod tests {
         nodes: BTreeMap<ElementId, NodeStatus>,
         renames: Renames,
         counts: FileCounts,
+        outline: Outline,
     }
 
     impl Picture {
@@ -2684,6 +2780,7 @@ mod tests {
         fn of(graph: ArchitectureGraph, layout: Layout, edges: Vec<Relation>) -> Self {
             Self {
                 counts: FileCounts::of(&graph),
+                outline: Outline::of(&layout),
                 graph,
                 layout,
                 edges: edges
@@ -2714,6 +2811,8 @@ mod tests {
                 counts: &self.counts,
                 selected_edge: None,
                 selected_node: selected,
+                focus: None,
+                outline: &self.outline,
                 draw_source: None,
             }
         }
@@ -2741,7 +2840,7 @@ mod tests {
         let picture = Picture::drawing(vec![depends("a/one.rs", "a")]);
         let mut strokes = Strokes::default();
         strokes.refresh(&picture.at(1, None), vantage(1, READS));
-        strokes.project(TSTransform::IDENTITY);
+        strokes.project(TSTransform::IDENTITY, Rect::EVERYTHING);
 
         let line = &strokes.drawn[0].screen;
         let near_the_head = line[line.len() - 3];
@@ -2806,7 +2905,7 @@ mod tests {
             strokes.drawn[0].route.is_none(),
             "the block stands for both ends, so no line points anywhere"
         );
-        strokes.project(TSTransform::IDENTITY);
+        strokes.project(TSTransform::IDENTITY, Rect::EVERYTHING);
         assert_eq!(
             nearest_curve(&strokes.drawn, pos2(10.0, 10.0), TSTransform::IDENTITY),
             None
@@ -2908,7 +3007,7 @@ mod tests {
         let camera =
             TSTransform::from_translation(vec2(30.0, -12.0)) * TSTransform::from_scaling(2.0);
 
-        strokes.project(camera);
+        strokes.project(camera, Rect::EVERYTHING);
 
         let stroke = &strokes.drawn[0];
         let curve = stroke.curve.as_ref().expect("the stroke has a route");
@@ -2923,10 +3022,10 @@ mod tests {
         let picture = Picture::wired();
         let mut strokes = Strokes::default();
         strokes.refresh(&picture.at(1, None), vantage(1, READS));
-        strokes.project(TSTransform::from_scaling(1.0));
+        strokes.project(TSTransform::from_scaling(1.0), Rect::EVERYTHING);
         let buffer = strokes.drawn[0].screen.as_ptr();
 
-        strokes.project(TSTransform::from_scaling(3.0));
+        strokes.project(TSTransform::from_scaling(3.0), Rect::EVERYTHING);
 
         assert_eq!(
             strokes.drawn[0].screen.as_ptr(),
@@ -3038,5 +3137,323 @@ mod tests {
             Rect::from_min_size(pos2(200.0, 900.0), vec2(100.0, 20.0)),
             CANVAS
         ));
+    }
+
+    /// A line that zigzags in and out of [`CANVAS`] across its corners.
+    fn zigzag() -> Vec<Pos2> {
+        vec![
+            pos2(-900.0, 10.0),
+            pos2(50.0, 40.0),
+            pos2(120.0, -300.0),
+            pos2(430.0, 350.0),
+            pos2(790.0, 1200.0),
+            pos2(2600.0, 590.0),
+        ]
+    }
+
+    /// The pieces of a dashed line long enough to see.
+    fn visible(pieces: impl IntoIterator<Item = [Pos2; 2]>) -> Vec<[Pos2; 2]> {
+        pieces
+            .into_iter()
+            .filter(|[from, to]| (*to - *from).length() > 0.001)
+            .collect()
+    }
+
+    #[test]
+    fn a_dashed_stroke_crossing_the_edge_of_the_canvas_keeps_its_dash_phase() {
+        let whole: Vec<[Pos2; 2]> = Shape::dashed_line(&zigzag(), Stroke::new(1.0, INK), 8.0, 5.0)
+            .into_iter()
+            .map(|shape| match shape {
+                Shape::LineSegment { points, .. } => points,
+                other => panic!("a dash is a line segment: {other:?}"),
+            })
+            .filter(|[from, to]| crossing(*from, *to, CANVAS).is_some())
+            .collect();
+
+        let clipped = visible(dashes(&zigzag(), 8.0, 5.0, CANVAS));
+
+        let whole = visible(whole);
+        assert!(whole.len() > 50, "the line dashes across the canvas");
+        assert_eq!(
+            clipped.len(),
+            whole.len(),
+            "every dash on the canvas is built"
+        );
+        for (built, seen) in clipped.iter().zip(&whole) {
+            for (built, seen) in built.iter().zip(seen) {
+                assert!(
+                    (*built - *seen).length() < 0.01,
+                    "a dash lies where the whole line puts it: {built:?} against {seen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_dashed_stroke_builds_no_dash_beside_the_canvas() {
+        let length: f32 = zigzag()
+            .windows(2)
+            .map(|pair| (pair[1] - pair[0]).length())
+            .sum();
+        let inside: f32 = zigzag()
+            .windows(2)
+            .filter_map(|pair| {
+                crossing(pair[0], pair[1], CANVAS)
+                    .map(|(enter, exit)| (exit - enter) * (pair[1] - pair[0]).length())
+            })
+            .sum();
+        assert!(
+            inside * 3.0 < length,
+            "most of the line lies beside the canvas"
+        );
+
+        let built = dashes(&zigzag(), 8.0, 5.0, CANVAS).len();
+
+        // One dash per period of the line on the canvas, and on each segment
+        // at most one more, cut by the canvas edge or by a corner, at each
+        // of its ends.
+        let segments = f32::from(u16::try_from(zigzag().len() - 1).unwrap());
+        let bound = inside / 13.0 + 2.0 * segments + 1.0;
+        assert!(
+            f32::from(u16::try_from(built).unwrap()) < bound,
+            "{built} dashes built for {inside} pixels on the canvas"
+        );
+    }
+
+    #[test]
+    fn a_segment_beside_the_canvas_crosses_none_of_it() {
+        assert_eq!(
+            crossing(pos2(-50.0, -10.0), pos2(900.0, -10.0), CANVAS),
+            None
+        );
+        assert_eq!(
+            crossing(pos2(-100.0, 300.0), pos2(900.0, 300.0), CANVAS),
+            Some((0.1, 0.9))
+        );
+    }
+
+    #[test]
+    fn a_stroke_carries_a_screen_line_only_while_it_reaches_the_canvas() {
+        let picture = Picture::wired();
+        let mut strokes = Strokes::default();
+        strokes.refresh(&picture.at(1, None), vantage(1, READS));
+        let away = TSTransform::from_translation(vec2(-5000.0, 0.0));
+
+        strokes.project(away, CANVAS);
+        assert!(strokes.shown.is_empty());
+        assert!(
+            strokes.drawn.iter().all(|stroke| stroke.screen.is_empty()),
+            "a camera turned away places no line"
+        );
+
+        strokes.project(TSTransform::IDENTITY, CANVAS);
+        assert_eq!(
+            strokes.shown,
+            vec![0, 1, 2],
+            "the camera brings them all back"
+        );
+        assert!(strokes.drawn.iter().all(|stroke| !stroke.screen.is_empty()));
+
+        strokes.project(away, CANVAS);
+        assert!(
+            strokes.drawn.iter().all(|stroke| stroke.screen.is_empty()),
+            "a camera that turns away again leaves no line of the last frame behind"
+        );
+    }
+
+    #[test]
+    fn the_pointer_finds_what_the_magnification_shows_as_it_blurs_and_clears() {
+        let picture = Picture::wired();
+        let mut strokes = Strokes::default();
+        let ids = |strokes: &Strokes| -> Vec<ElementId> {
+            strokes.targets.iter().map(|(id, _)| id.clone()).collect()
+        };
+        strokes.refresh(&picture.at(1, None), vantage(1, READS));
+        assert_eq!(
+            ids(&strokes),
+            vec![id("a"), id("a/one.rs"), id("a/two.rs"), id("b")]
+        );
+
+        strokes.refresh(&picture.at(1, None), vantage(1, BLURS));
+        assert_eq!(
+            ids(&strokes),
+            vec![id("a"), id("b")],
+            "the block alone answers for what it hides"
+        );
+        assert_eq!(strokes.targets[0].1, picture.layout.rects[&id("a")]);
+
+        strokes.refresh(&picture.at(1, None), vantage(1, READS));
+        assert_eq!(
+            ids(&strokes),
+            vec![id("a"), id("a/one.rs"), id("a/two.rs"), id("b")],
+            "closing in again gives the pointer the parts back"
+        );
+        assert_eq!(
+            strokes.targets[0].1,
+            header_of(picture.layout.rects[&id("a")])
+        );
+    }
+
+    #[test]
+    fn the_pointer_finds_the_boxes_of_a_rebuilt_scene() {
+        let before = Picture::wired();
+        let mut after = Picture::wired();
+        after.layout.rects.insert(
+            id("b"),
+            Rect::from_min_size(pos2(600.0, 0.0), vec2(120.0, 60.0)),
+        );
+        let mut strokes = Strokes::default();
+        strokes.refresh(&before.at(1, None), vantage(1, READS));
+
+        strokes.refresh(&after.at(2, None), vantage(2, READS));
+
+        assert_eq!(
+            strokes.targets[3],
+            (id("b"), after.layout.rects[&id("b")]),
+            "the pointer finds a box where the new scene put it"
+        );
+    }
+
+    /// How strongly each stroke of `strokes` paints, by the pair it joins,
+    /// with `hovered` under the pointer.
+    fn emphasis_of(
+        picture: &Picture,
+        strokes: &Strokes,
+        focus: Option<&Focus>,
+        hovered: Option<usize>,
+    ) -> Vec<(ElementId, ElementId, Strength, bool)> {
+        let emphasis = Emphasis::of(focus, &picture.at(1, None), strokes, hovered);
+        strokes
+            .shown
+            .iter()
+            .enumerate()
+            .map(|(place, index)| {
+                let bundle = &strokes.drawn[*index].bundle;
+                (
+                    bundle.from.clone(),
+                    bundle.to.clone(),
+                    emphasis.strengths[place],
+                    emphasis.lifted[place],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_strokes_a_selection_lights_follow_the_selection() {
+        let picture = Picture::wired();
+        let mut strokes = Strokes::default();
+        strokes.refresh(&picture.at(1, None), vantage(1, READS));
+        strokes.project(TSTransform::IDENTITY, CANVAS);
+        let relations: Vec<Relation> = picture
+            .edges
+            .iter()
+            .map(|edge| edge.relation.clone())
+            .collect();
+        let lit = |selected: &str| {
+            let selection = id(selected);
+            let focus = focus_of(&picture.graph, &relations, Selected::Node(&selection));
+            emphasis_of(&picture, &strokes, Some(&focus), None)
+                .into_iter()
+                .filter(|(_, _, strength, lifted)| *strength == Strength::Focused && *lifted)
+                .map(|(from, to, _, _)| (from, to))
+                .collect::<Vec<_>>()
+        };
+
+        assert_eq!(
+            lit("b"),
+            vec![(id("a/one.rs"), id("b")), (id("b"), id("a/two.rs"))]
+        );
+        assert_eq!(
+            lit("a/one.rs"),
+            vec![(id("a/one.rs"), id("b")), (id("a/one.rs"), id("a/two.rs"))],
+            "another selection lights the strokes it reaches instead"
+        );
+        assert!(
+            emphasis_of(&picture, &strokes, None, None)
+                .iter()
+                .all(|(_, _, strength, lifted)| *strength == Strength::Focused && !lifted),
+            "letting go of the selection lowers every stroke back under the boxes"
+        );
+    }
+
+    #[test]
+    fn the_stroke_under_the_pointer_lifts_while_others_lie_beside_the_canvas() {
+        let picture = Picture::wired();
+        let mut strokes = Strokes::default();
+        strokes.refresh(&picture.at(1, None), vantage(1, READS));
+        strokes.project(
+            TSTransform::IDENTITY,
+            Rect::from_min_max(pos2(380.0, 0.0), pos2(1200.0, 600.0)),
+        );
+        assert_eq!(
+            strokes.shown,
+            vec![0, 1],
+            "the stroke inside the frame lies beside this canvas"
+        );
+        let relations: Vec<Relation> = picture
+            .edges
+            .iter()
+            .map(|edge| edge.relation.clone())
+            .collect();
+        let selection = id("a/two.rs");
+        let focus = focus_of(&picture.graph, &relations, Selected::Node(&selection));
+
+        let lifted: Vec<bool> = emphasis_of(&picture, &strokes, Some(&focus), Some(0))
+            .into_iter()
+            .map(|(_, _, _, lifted)| lifted)
+            .collect();
+
+        assert_eq!(
+            lifted,
+            vec![true, true],
+            "the faded stroke under the pointer lifts beside the lit one"
+        );
+    }
+
+    /// Runs one frame of the canvas over `picture` at `time` seconds.
+    fn frame(
+        context: &egui::Context,
+        picture: &Picture,
+        camera: &mut Camera,
+        strokes: &mut Strokes,
+        time: f64,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(CANVAS),
+            time: Some(time),
+            ..Default::default()
+        };
+        let _ = context.run_ui(input, |ui| {
+            show(ui, &picture.at(1, None), camera, strokes);
+        });
+    }
+
+    #[test]
+    fn a_camera_in_flight_shows_the_picture_it_lands_on() {
+        let picture = Picture::wired();
+        let context = egui::Context::default();
+        let mut camera = Camera::default();
+        let mut strokes = Strokes::default();
+        frame(&context, &picture, &mut camera, &mut strokes, 0.0);
+        assert!(strokes.summary.block(&id("a")).is_none());
+        let start = camera.now().expect("the first frame fits the picture");
+
+        camera.fly(TSTransform::from_scaling(BLURS));
+        frame(&context, &picture, &mut camera, &mut strokes, 0.1);
+
+        assert_eq!(
+            camera.now(),
+            Some(start),
+            "the journey has only begun, at the magnification it left"
+        );
+        assert!(
+            strokes.summary.block(&id("a")).is_some(),
+            "the frame blurs as it will once the camera lands"
+        );
+
+        frame(&context, &picture, &mut camera, &mut strokes, 2.0);
+        assert_eq!(camera.now(), Some(TSTransform::from_scaling(BLURS)));
+        assert!(strokes.summary.block(&id("a")).is_some());
     }
 }

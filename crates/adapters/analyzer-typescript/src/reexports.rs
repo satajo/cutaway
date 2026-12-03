@@ -26,7 +26,8 @@ pub struct Forwarded {
 /// order answers.
 #[derive(Debug, Default)]
 pub struct ReexportTable {
-    named: BTreeMap<(SourcePath, String), Forwarded>,
+    /// file -> re-exported name -> where it leads.
+    named: BTreeMap<SourcePath, BTreeMap<String, Forwarded>>,
     wildcards: BTreeMap<SourcePath, Vec<String>>,
 }
 
@@ -35,7 +36,9 @@ impl ReexportTable {
         for import in imports {
             for reexport in &import.reexports {
                 self.named
-                    .entry((path.clone(), reexport.name.clone()))
+                    .entry(path.clone())
+                    .or_default()
+                    .entry(reexport.name.clone())
                     .or_insert_with(|| Forwarded {
                         specifier: import.specifier.clone(),
                         name: reexport.from.clone(),
@@ -53,7 +56,7 @@ impl ReexportTable {
     /// Where the module at `path` forwards `name`, written from that module's
     /// own perspective.
     pub fn forwarded(&self, path: &SourcePath, name: &str) -> Option<&Forwarded> {
-        self.named.get(&(path.clone(), name.to_owned()))
+        self.named.get(path)?.get(name)
     }
 
     /// The specifiers of the `export * from ...` statements of the module at

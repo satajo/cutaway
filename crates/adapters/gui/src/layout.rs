@@ -30,7 +30,7 @@
 //! inside it, so a busy boundary reads as a big one.
 
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cutaway_architecture::{ArchitectureGraph, Element, ElementId, ElementKind, RelationKind};
 use eframe::egui::{Pos2, Rect, Vec2, pos2, vec2};
@@ -212,12 +212,6 @@ pub fn compute(
     counts: &FileCounts,
     renames: &Renames,
 ) -> Layout {
-    let depends: Vec<(ElementId, ElementId)> = view
-        .relations()
-        .filter(|r| r.kind == RelationKind::DependsOn)
-        .map(|r| (r.from.clone(), r.to.clone()))
-        .collect();
-
     let roots: BTreeSet<ElementId> = view
         .elements()
         .map(|e| e.id.clone())
@@ -227,7 +221,7 @@ pub fn compute(
     let LiftedDependencies {
         roots: root_edges,
         mut inside,
-    } = LiftedDependencies::of(&depends, view);
+    } = LiftedDependencies::of(view);
     let root_layers = layers(&roots, &root_edges);
 
     let mut grouped: BTreeMap<usize, Vec<ElementId>> = BTreeMap::new();
@@ -281,39 +275,189 @@ struct LiftedDependencies {
 }
 
 impl LiftedDependencies {
-    fn of(depends: &[(ElementId, ElementId)], view: &ArchitectureGraph) -> Self {
+    fn of(view: &ArchitectureGraph) -> Self {
+        let nesting = Nesting::of(view);
+        let place = |id: &ElementId| {
+            nesting
+                .place(id)
+                .expect("every dependency of the view joins two of its elements")
+        };
+        // Places order as their ids, so the partings sort into the order of
+        // the sets they fill, each set's pairs together and in id order.
+        let mut partings: Vec<Parting> = view
+            .relations()
+            .filter(|relation| relation.kind == RelationKind::DependsOn)
+            .filter_map(|relation| nesting.parting(place(&relation.from), place(&relation.to)))
+            .collect();
+        partings.sort_unstable();
+        partings.dedup();
+
+        let pairs = |partings: &[Parting]| -> Lifted {
+            partings
+                .iter()
+                .map(|parting| {
+                    (
+                        nesting.id(parting.from).clone(),
+                        nesting.id(parting.to).clone(),
+                    )
+                })
+                .collect()
+        };
         let mut lifted = Self {
             roots: Lifted::new(),
             inside: BTreeMap::new(),
         };
-        for (from, to) in depends {
-            let from_line = ancestry(from, view);
-            let to_line = ancestry(to, view);
-            let shared = from_line
-                .iter()
-                .zip(&to_line)
-                .take_while(|(a, b)| a == b)
-                .count();
-            let (Some(&from_sibling), Some(&to_sibling)) =
-                (from_line.get(shared), to_line.get(shared))
-            else {
-                continue;
-            };
-            let pair = (from_sibling.clone(), to_sibling.clone());
-            match shared.checked_sub(1).map(|frame| from_line[frame]) {
-                None => lifted.roots.insert(pair),
-                Some(frame) => lifted.inside.entry(frame.clone()).or_default().insert(pair),
-            };
+        for group in partings.chunk_by(|a, b| a.frame == b.frame) {
+            match group[0].frame {
+                None => lifted.roots = pairs(group),
+                Some(frame) => {
+                    lifted
+                        .inside
+                        .insert(nesting.id(frame).clone(), pairs(group));
+                }
+            }
         }
         lifted
     }
 }
 
-/// An element and every frame containing it, outermost first.
-fn ancestry<'a>(id: &'a ElementId, view: &'a ArchitectureGraph) -> Vec<&'a ElementId> {
-    let mut line: Vec<&ElementId> = std::iter::once(id).chain(view.ancestors_of(id)).collect();
-    line.reverse();
-    line
+/// Where every element of a view stands among the frames around it: its
+/// container, how deep it nests and the outermost frame around it. One walk
+/// over the view answers for every element, so a question about the frames
+/// of two elements climbs a table of places instead of the view.
+pub(crate) struct Nesting<'a> {
+    /// Every element of the view in id order; an element's place is its
+    /// index here.
+    ids: Vec<&'a ElementId>,
+    places: HashMap<&'a ElementId, Place>,
+    /// The frame directly around each place.
+    containers: Vec<Option<Place>>,
+    /// How many frames hold each place.
+    depths: Vec<usize>,
+    /// The outermost frame around each place, the place itself while nothing
+    /// holds it.
+    roots: Vec<Place>,
+}
+
+/// One element's place in a [`Nesting`]. Places order as the ids of their
+/// elements do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Place(usize);
+
+/// Two elements apart, neither holding the other, seen from the deepest
+/// frame holding both: the two children of that frame that hold one each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Parting {
+    /// The deepest frame holding both, or None when no frame does and the
+    /// two children are roots of the view.
+    frame: Option<Place>,
+    from: Place,
+    to: Place,
+}
+
+impl<'a> Nesting<'a> {
+    pub(crate) fn of(view: &'a ArchitectureGraph) -> Self {
+        let ids: Vec<&ElementId> = view.elements().map(|element| &element.id).collect();
+        let places: HashMap<&ElementId, Place> = ids
+            .iter()
+            .enumerate()
+            .map(|(index, id)| (*id, Place(index)))
+            .collect();
+        let containers: Vec<Option<Place>> = ids
+            .iter()
+            .map(|id| view.container_of(id).map(|container| places[container]))
+            .collect();
+
+        // Each element climbs only until it meets an element already
+        // reckoned, so every element is climbed through once.
+        let mut reckoned: Vec<Option<(usize, Place)>> = vec![None; ids.len()];
+        let mut climbed: Vec<Place> = Vec::new();
+        for start in 0..ids.len() {
+            let mut at = Some(Place(start));
+            let mut known = None;
+            while let Some(place) = at {
+                if let Some(depth_and_root) = reckoned[place.0] {
+                    known = Some(depth_and_root);
+                    break;
+                }
+                climbed.push(place);
+                at = containers[place.0];
+            }
+            let (mut depth, root) = match known {
+                Some((depth, root)) => (depth + 1, root),
+                None => (0, *climbed.last().expect("the walk starts at an element")),
+            };
+            for place in climbed.drain(..).rev() {
+                reckoned[place.0] = Some((depth, root));
+                depth += 1;
+            }
+        }
+        let (depths, roots) = reckoned
+            .into_iter()
+            .map(|depth_and_root| depth_and_root.expect("every element is reckoned"))
+            .unzip();
+
+        Self {
+            ids,
+            places,
+            containers,
+            depths,
+            roots,
+        }
+    }
+
+    /// The place of an element of the view; None for an element the view
+    /// does not hold.
+    pub(crate) fn place(&self, id: &ElementId) -> Option<Place> {
+        self.places.get(id).copied()
+    }
+
+    pub(crate) fn id(&self, place: Place) -> &'a ElementId {
+        self.ids[place.0]
+    }
+
+    /// The outermost frame around the element, which is the element itself
+    /// while nothing holds it.
+    pub(crate) fn root(&self, place: Place) -> Place {
+        self.roots[place.0]
+    }
+
+    /// Whether `outer` holds `inner`, directly or at any depth.
+    pub(crate) fn encloses(&self, outer: Place, inner: Place) -> bool {
+        let (outer_depth, inner_depth) = (self.depths[outer.0], self.depths[inner.0]);
+        outer_depth < inner_depth && self.climb(inner, inner_depth - outer_depth) == outer
+    }
+
+    /// Where two elements part, or None when they are one element or one
+    /// holds the other.
+    fn parting(&self, from: Place, to: Place) -> Option<Parting> {
+        let (from_depth, to_depth) = (self.depths[from.0], self.depths[to.0]);
+        let mut from = self.climb(from, from_depth.saturating_sub(to_depth));
+        let mut to = self.climb(to, to_depth.saturating_sub(from_depth));
+        if from == to {
+            return None;
+        }
+        // At equal depth the two lines reach the roots together: while their
+        // frames differ, each of them still has one.
+        while self.containers[from.0] != self.containers[to.0] {
+            from = self.climb(from, 1);
+            to = self.climb(to, 1);
+        }
+        Some(Parting {
+            frame: self.containers[from.0],
+            from,
+            to,
+        })
+    }
+
+    /// The frame `steps` levels out from the element.
+    fn climb(&self, mut place: Place, steps: usize) -> Place {
+        for _ in 0..steps {
+            place =
+                self.containers[place.0].expect("an element nests at least as deep as it climbs");
+        }
+        place
+    }
 }
 
 /// What the size of a box rests on: the label the canvas writes on it and

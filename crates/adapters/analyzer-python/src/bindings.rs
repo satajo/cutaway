@@ -62,7 +62,8 @@ fn locate(
 /// The top-level import bindings of every file.
 #[derive(Debug, Default)]
 pub struct Bindings {
-    named: BTreeMap<(SourcePath, Identifier), Bound>,
+    /// file -> bound name -> what it leads to.
+    named: BTreeMap<SourcePath, BTreeMap<Identifier, Bound>>,
     /// The modules of each file's star imports, in source order. A star
     /// import of a module the repository does not hold brings in nothing.
     stars: BTreeMap<SourcePath, Vec<ResolvedModule>>,
@@ -86,7 +87,9 @@ impl Bindings {
             }
             for (local, binding) in import.form.bindings() {
                 self.named
-                    .entry((path.clone(), local))
+                    .entry(path.clone())
+                    .or_default()
+                    .entry(local)
                     .or_insert_with(|| resolve(path, &binding, catalogue));
             }
         }
@@ -95,7 +98,7 @@ impl Bindings {
     /// What the file at `path` binds under `name` by name, not counting its
     /// star imports.
     pub fn bound(&self, path: &SourcePath, name: &Identifier) -> Option<&Bound> {
-        self.named.get(&(path.clone(), name.clone()))
+        self.named.get(path)?.get(name)
     }
 
     /// The modules the star imports of the file at `path` name, in source

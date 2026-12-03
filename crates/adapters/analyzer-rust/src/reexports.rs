@@ -18,7 +18,8 @@ use crate::imports::Import;
 /// source order answers.
 #[derive(Debug, Default)]
 pub struct ReexportTable {
-    named: BTreeMap<(SourcePath, String), Vec<String>>,
+    /// file -> re-exported name -> the path it forwards to.
+    named: BTreeMap<SourcePath, BTreeMap<String, Vec<String>>>,
     wildcards: BTreeMap<SourcePath, Vec<Vec<String>>>,
 }
 
@@ -28,7 +29,9 @@ impl ReexportTable {
             match &import.binding {
                 Some(name) => {
                     self.named
-                        .entry((path.clone(), name.clone()))
+                        .entry(path.clone())
+                        .or_default()
+                        .entry(name.clone())
                         .or_insert_with(|| import.path.clone());
                 }
                 None => self
@@ -43,9 +46,7 @@ impl ReexportTable {
     /// The path the module at `path` forwards `name` to, written from that
     /// module's own perspective.
     pub fn forwarded(&self, path: &SourcePath, name: &str) -> Option<&[String]> {
-        self.named
-            .get(&(path.clone(), name.to_owned()))
-            .map(Vec::as_slice)
+        self.named.get(path)?.get(name).map(Vec::as_slice)
     }
 
     /// The targets of the `pub use ...::*` declarations of the module at

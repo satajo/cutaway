@@ -6,10 +6,10 @@
 //! unread, so a require whose module is replaced still names the module of
 //! the repository that declares its path, and only that one.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use cutaway_architecture::{Colour, MarkLabel, PackageName};
+use cutaway_architecture::{Colour, MarkLabel, PackageName, PathSegment};
 use cutaway_inspection::ports::source_analyzer::{
     AnalysisGap, DirectoryMark, GapReason, OtherManifests,
 };
@@ -53,7 +53,14 @@ impl DiscoveredModule {
 /// Every module of the repository, ordered by module path and then by
 /// manifest, so each run reads them alike.
 #[derive(Debug, Default)]
-pub struct Modules(Vec<DiscoveredModule>);
+pub struct Modules {
+    discovered: Vec<DiscoveredModule>,
+    /// The segments of each module's directory -> the module. A directory
+    /// holds one go.mod at most.
+    by_directory: BTreeMap<Vec<PathSegment>, usize>,
+    /// Module path -> every module declaring it, in module order.
+    by_path: BTreeMap<String, Vec<usize>>,
+}
 
 /// Which module an import path leads into.
 #[derive(Debug, PartialEq, Eq)]
@@ -82,78 +89,80 @@ pub enum RequiredModule {
 }
 
 impl Modules {
+    /// Orders the modules by module path and then by manifest.
+    fn new(mut modules: Vec<DiscoveredModule>) -> Self {
+        modules.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.manifest.cmp(&b.manifest))
+        });
+        let mut by_directory = BTreeMap::new();
+        let mut by_path: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (index, module) in modules.iter().enumerate() {
+            by_directory.insert(module.directory().segments().to_vec(), index);
+            by_path
+                .entry(module.path.as_str().to_owned())
+                .or_default()
+                .push(index);
+        }
+        Self {
+            discovered: modules,
+            by_directory,
+            by_path,
+        }
+    }
+
     pub fn get(&self, index: usize) -> &DiscoveredModule {
-        &self.0[index]
+        &self.discovered[index]
     }
 
     pub fn iter(&self) -> impl Iterator<Item = &DiscoveredModule> {
-        self.0.iter()
+        self.discovered.iter()
     }
 
     /// The marks every go.mod puts on its directory.
     pub fn marks(&self) -> Vec<DirectoryMark> {
-        self.0.iter().map(DiscoveredModule::mark).collect()
+        self.discovered.iter().map(DiscoveredModule::mark).collect()
     }
 
     /// The module whose directory holds `directory`, preferring the most
     /// deeply nested one: a nested go.mod carves its subtree out of the
     /// enclosing module.
     pub fn owning(&self, directory: &DirectoryPath) -> Option<usize> {
-        self.0
-            .iter()
-            .enumerate()
-            .filter(|(_, module)| {
-                directory
-                    .segments()
-                    .starts_with(module.directory().segments())
-            })
-            .max_by_key(|(_, module)| module.directory().segments().len())
-            .map(|(index, _)| index)
+        let segments = directory.segments();
+        (0..=segments.len())
+            .rev()
+            .find_map(|depth| self.by_directory.get(&segments[..depth]).copied())
     }
 
     /// The module an import path leads into. Nested modules carve their own
-    /// subtree out, so the longest module path the import starts with wins.
+    /// subtree out, so the longest module path the import starts with wins:
+    /// the whole import path, else the part before one of its slashes.
     pub fn leading<'a>(&'a self, import_path: &'a str) -> ModuleMatch<'a> {
-        let candidates: Vec<(usize, &str)> = self
-            .0
-            .iter()
-            .enumerate()
-            .filter_map(|(index, module)| {
-                let path = module.path.as_str();
-                if import_path == path {
-                    Some((index, ""))
-                } else {
-                    import_path
-                        .strip_prefix(path)
-                        .and_then(|rest| rest.strip_prefix('/'))
-                        .map(|rest| (index, rest))
-                }
-            })
-            .collect();
-        let length = |index: usize| self.0[index].path.as_str().len();
-        let longest = candidates.iter().map(|(index, _)| length(*index)).max();
-        let mut widest = candidates
-            .into_iter()
-            .filter(|(index, _)| Some(length(*index)) == longest);
-        match (widest.next(), widest.next()) {
-            (None, _) => ModuleMatch::Outside,
-            (Some((module, remainder)), None) => ModuleMatch::Unique { module, remainder },
-            (Some((module, _)), Some(_)) => ModuleMatch::Shared(&self.0[module].path),
+        let boundaries = import_path.match_indices('/').map(|(slash, _)| slash).rev();
+        let widest = std::iter::once(import_path.len())
+            .chain(boundaries)
+            .find_map(|length| {
+                let declaring = self.by_path.get(&import_path[..length])?;
+                Some((length, declaring.as_slice()))
+            });
+        match widest {
+            None => ModuleMatch::Outside,
+            Some((length, [module])) => ModuleMatch::Unique {
+                module: *module,
+                remainder: import_path.get(length + 1..).unwrap_or(""),
+            },
+            Some((_, declaring)) => ModuleMatch::Shared(&self.discovered[declaring[0]].path),
         }
     }
 
     /// The module a require names. A module path is the module's identity,
     /// so a require names exactly the module declaring that very path.
     pub fn required(&self, module_path: &PackageName) -> RequiredModule {
-        let mut declaring = self
-            .0
-            .iter()
-            .enumerate()
-            .filter(|(_, module)| module.path == *module_path);
-        match (declaring.next(), declaring.next()) {
-            (None, _) => RequiredModule::Outside,
-            (Some((index, _)), None) => RequiredModule::Unique(index),
-            (Some(_), Some(_)) => RequiredModule::Shared,
+        match self.by_path.get(module_path.as_str()).map(Vec::as_slice) {
+            None => RequiredModule::Outside,
+            Some([index]) => RequiredModule::Unique(*index),
+            Some(_) => RequiredModule::Shared,
         }
     }
 
@@ -162,12 +171,12 @@ impl Modules {
     /// too.
     pub fn shared_path_gaps(&self, named: &BTreeSet<PackageName>) -> Vec<AnalysisGap> {
         let mut gaps = Vec::new();
-        for module in &self.0 {
+        for module in &self.discovered {
             if !named.contains(&module.path) {
                 continue;
             }
             let others = OtherManifests::new(
-                self.0
+                self.discovered
                     .iter()
                     .filter(|other| other.path == module.path && other.manifest != module.manifest)
                     .map(|other| other.manifest.clone()),
@@ -236,12 +245,7 @@ pub fn discover_modules(files: &[SourceFile]) -> (Modules, Vec<AnalysisGap>) {
             requires: requires.modules,
         });
     }
-    modules.sort_by(|a, b| {
-        a.path
-            .cmp(&b.path)
-            .then_with(|| a.manifest.cmp(&b.manifest))
-    });
-    (Modules(modules), gaps)
+    (Modules::new(modules), gaps)
 }
 
 /// Why a go.mod yields no module path. Lines count from one.

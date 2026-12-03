@@ -45,12 +45,12 @@
 //! The whole computation is pure geometry and containment over the laid-out
 //! view, so it is unit-testable without a screen.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use cutaway_architecture::{ArchitectureGraph, ElementId, Relation};
 use eframe::egui::{Pos2, Rect, Vec2, pos2};
 
-use crate::layout::{HEADER, Layout};
+use crate::layout::{HEADER, Layout, Nesting};
 
 /// How much of the picture one edge crosses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,7 +149,7 @@ pub(crate) fn routes<'a>(
 }
 
 /// The side of a box an edge attaches to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Side {
     Left,
     Right,
@@ -298,6 +298,28 @@ struct Anchor {
     crowd: usize,
 }
 
+/// The anchors of one edge, one per end; an end has none while no claim of
+/// it was placed.
+#[derive(Debug, Clone, Copy, Default)]
+struct Ends {
+    from: Option<Anchor>,
+    to: Option<Anchor>,
+}
+
+impl Ends {
+    fn set(&mut self, end: End, anchor: Anchor) {
+        match end {
+            End::From => self.from = Some(anchor),
+            End::To => self.to = Some(anchor),
+        }
+    }
+
+    /// The anchors of both ends, or None while either end has none.
+    fn both(self) -> Option<(Anchor, Anchor)> {
+        Some((self.from?, self.to?))
+    }
+}
+
 fn paths<'a>(
     layout: &Layout,
     stands_for: &'a BTreeMap<ElementId, ElementId>,
@@ -310,7 +332,7 @@ fn paths<'a>(
         .iter()
         .map(|edge| plan(layout, stands_for, roots, edge))
         .collect();
-    let mut claims: BTreeMap<(&'a ElementId, Side), Vec<Slot>> = BTreeMap::new();
+    let mut claims: HashMap<(&'a ElementId, Side), Vec<Slot>> = HashMap::new();
     for (index, plan) in plans.iter().enumerate() {
         let claimed = plan.as_ref().and_then(|plan| plan.claims(index));
         for (id, side, slot) in claimed.into_iter().flatten() {
@@ -318,7 +340,7 @@ fn paths<'a>(
         }
     }
 
-    let anchors = spread(layout, claims);
+    let anchors = spread(layout, claims, edges.len());
     plans
         .into_iter()
         .enumerate()
@@ -331,8 +353,7 @@ fn paths<'a>(
                     crowd: 1,
                 }),
                 Plan::Sided { sides, tail, head } => {
-                    let start = *anchors.get(&(index, End::From))?;
-                    let end = *anchors.get(&(index, End::To))?;
+                    let (start, end) = anchors[index].both()?;
                     let path = match scope {
                         // An edge inside one boundary runs between siblings
                         // of one frame: it is short, it stays on its own
@@ -356,8 +377,7 @@ fn paths<'a>(
                 Plan::Enclosed {
                     wall, frame_end, ..
                 } => {
-                    let start = *anchors.get(&(index, End::From))?;
-                    let end = *anchors.get(&(index, End::To))?;
+                    let (start, end) = anchors[index].both()?;
                     let heading = match frame_end {
                         End::To => travel(wall),
                         End::From => -travel(wall),
@@ -388,11 +408,10 @@ fn plan<'a>(
     if tail == head {
         return None;
     }
-    if roots.encloses(head, tail) {
-        return enclosed(tail, from, head, to, End::To);
-    }
-    if roots.encloses(tail, head) {
-        return enclosed(head, to, tail, from, End::From);
+    match roots.frame_end(tail, head) {
+        Some(End::To) => return enclosed(tail, from, head, to, End::To),
+        Some(End::From) => return enclosed(head, to, tail, from, End::From),
+        None => {}
     }
     Some(match facing_sides(from, to) {
         Some(sides) => Plan::Sided { sides, tail, head },
@@ -471,11 +490,15 @@ fn attachment<'a>(
 /// itself nor depends on the order the edges arrived in; a single claim
 /// lands in the middle of the side. Every anchor carries the size of the
 /// group it was placed with, which is what the canvas reads as the crowd.
+///
+/// Each side spreads on its own, so the order the sides come in decides
+/// nothing. The anchors come back per edge, in the order the edges arrive.
 fn spread(
     layout: &Layout,
-    claims: BTreeMap<(&ElementId, Side), Vec<Slot>>,
-) -> BTreeMap<(usize, End), Anchor> {
-    let mut anchors = BTreeMap::new();
+    claims: HashMap<(&ElementId, Side), Vec<Slot>>,
+    edges: usize,
+) -> Vec<Ends> {
+    let mut anchors = vec![Ends::default(); edges];
     for ((id, side), mut slots) in claims {
         let Some(rect) = layout.rects.get(id) else {
             continue;
@@ -490,8 +513,8 @@ fn spread(
         let steps = count(slots.len() + 1);
         for (position, slot) in slots.iter().enumerate() {
             let share = count(position + 1) / steps;
-            anchors.insert(
-                (slot.edge, slot.end),
+            anchors[slot.edge].set(
+                slot.end,
                 Anchor {
                     at: attach(*rect, side, low + (high - low) * share, slot.face),
                     crowd: slots.len(),
@@ -831,24 +854,39 @@ fn at(c: [Pos2; 4], t: f32) -> Pos2 {
 
 /// The frame around every element of a view: which boundary holds which, and
 /// the top-level boundary each belongs to.
+///
+/// An element the view does not hold stands alone: nothing contains it and
+/// it contains nothing.
 struct Roots<'a> {
-    view: &'a ArchitectureGraph,
+    nesting: Nesting<'a>,
 }
 
 impl<'a> Roots<'a> {
     fn of(view: &'a ArchitectureGraph) -> Self {
-        Self { view }
+        Self {
+            nesting: Nesting::of(view),
+        }
     }
 
     /// The outermost boundary around an element, which is the element itself
     /// while nothing contains it.
     fn root_of<'b>(&'b self, id: &'b ElementId) -> &'b ElementId {
-        self.view.ancestors_of(id).last().unwrap_or(id)
+        self.nesting
+            .place(id)
+            .map_or(id, |place| self.nesting.id(self.nesting.root(place)))
     }
 
-    /// Whether `outer` holds `inner`, directly or at any depth.
-    fn encloses(&self, outer: &ElementId, inner: &ElementId) -> bool {
-        self.view.ancestors_of(inner).any(|frame| frame == outer)
+    /// Which end of an edge between two boxes is a frame holding the other,
+    /// directly or at any depth; None while neither holds the other.
+    fn frame_end(&self, tail: &ElementId, head: &ElementId) -> Option<End> {
+        let (tail, head) = (self.nesting.place(tail)?, self.nesting.place(head)?);
+        if self.nesting.encloses(head, tail) {
+            Some(End::To)
+        } else if self.nesting.encloses(tail, head) {
+            Some(End::From)
+        } else {
+            None
+        }
     }
 }
 

@@ -15,7 +15,7 @@ use cutaway_architecture::ElementId;
 use eframe::egui::emath::TSTransform;
 use eframe::egui::{Pos2, Rect, Vec2, vec2};
 
-use crate::layout::Layout;
+use crate::layout::{Layout, Nested};
 
 /// The largest box the map ever fills, before the canvas and the world cut
 /// it down.
@@ -74,12 +74,9 @@ impl Minimap {
     }
 
     /// The boxes the map draws, in screen coordinates, outermost first.
-    pub(crate) fn boxes(&self, layout: &Layout) -> Vec<Rect> {
-        shown(layout)
-            .into_iter()
-            .filter_map(|id| layout.rects.get(id))
-            .map(|rect| self.transform.mul_rect(*rect))
-            .collect()
+    pub(crate) fn boxes<'a>(&self, outline: &'a Outline) -> impl Iterator<Item = Rect> + use<'a> {
+        let transform = self.transform;
+        outline.0.iter().map(move |rect| transform.mul_rect(*rect))
     }
 
     /// The part of the world the camera shows, drawn on the map and cut to
@@ -108,32 +105,29 @@ fn looked_at(viewport: Rect, camera: TSTransform) -> Rect {
     camera.inverse().mul_rect(viewport)
 }
 
+/// The boxes the map draws, in world coordinates, outermost first. They
+/// follow from the layout alone, so they are worked out once per layout
+/// and every frame the map shows only places them.
+pub(crate) struct Outline(Vec<Rect>);
+
+impl Outline {
+    pub(crate) fn of(layout: &Layout) -> Self {
+        Self(
+            shown(layout)
+                .into_iter()
+                .filter_map(|id| layout.rects.get(id).copied())
+                .collect(),
+        )
+    }
+}
+
 /// The boundaries the map draws: the frames of the outer levels, and every
-/// leaf that no deeper frame holds.
-///
-/// A leaf carries no nesting depth of its own, and the layout packs every
-/// child inside the box of the frame that holds it, so the boxes say what
-/// the depth would: a leaf sitting inside a frame past the outer levels is a
-/// leaf the map leaves out.
+/// leaf no frame past them holds.
 fn shown(layout: &Layout) -> Vec<&ElementId> {
-    let buried: Vec<Rect> = layout
-        .containers
-        .iter()
-        .filter(|frame| frame.depth >= OUTER_LEVELS - 1)
-        .filter_map(|frame| layout.rects.get(&frame.id).copied())
-        .collect();
-    let frames = layout
-        .containers
-        .iter()
-        .filter(|frame| frame.depth < OUTER_LEVELS)
-        .map(|frame| &frame.id);
-    let leaves = layout.leaves.iter().map(|leaf| &leaf.id).filter(|id| {
-        layout
-            .rects
-            .get(*id)
-            .is_some_and(|rect| !buried.iter().any(|frame| frame.contains(rect.center())))
-    });
-    frames.chain(leaves).collect()
+    let outer = |nested: &&Nested| nested.depth < OUTER_LEVELS;
+    let frames = layout.containers.iter().filter(outer);
+    let leaves = layout.leaves.iter().filter(outer);
+    frames.chain(leaves).map(|nested| &nested.id).collect()
 }
 
 #[cfg(test)]
@@ -356,7 +350,7 @@ mod tests {
         let layout = nested();
         let map = map();
 
-        for boundary in map.boxes(&layout) {
+        for boundary in map.boxes(&Outline::of(&layout)) {
             assert!(map.rect.contains_rect(boundary));
         }
     }

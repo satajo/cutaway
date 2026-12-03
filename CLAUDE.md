@@ -20,6 +20,7 @@ make check             # verify the entire project; must pass before commit
 | `make lint`      | Clippy with warnings denied (pedantic enabled).  |
 | `make test`      | All workspace tests, e2e included.               |
 | `make e2e`       | Only the Cucumber e2e suite.                     |
+| `make bench`     | Release build; times the actions on an open project against a generated reference graph and reports each against the 0.5 s budget. Run by hand, not part of `make check`; fails when an action is over budget. |
 | `make run`       | Start the application.                           |
 
 For ad-hoc tools not in the shell: `nix shell nixpkgs#<pkg> --command <cmd>`.
@@ -36,6 +37,8 @@ documents bind the code:
 - `comparison.md` - what reads as a change between two versions, and what
   does not.
 - `plans.md` - what a plan can add, and how it refers to elements.
+- `responsiveness.md` - reading a version happens in the background on
+  every core, and work on an open project answers at once, within a budget.
 
 Strict hexagonal architecture, one crate per concern, named after the domain
 concept it serves (screaming architecture):
@@ -48,15 +51,23 @@ crates/
                        file carries a fingerprint of its contents. Analyzers
                        add marks on directories, declarations inside files,
                        and dependencies (imports and declared dependencies),
-                       each addition naming the analyzer that made it.
+                       each addition naming the analyzer that made it. The
+                       graph enforces containment as a forest (at most one
+                       container per element, no element inside itself) and
+                       answers container, contents and ancestors by lookup.
   inspection/          Application core: builds the model from sources. The
                        core builds the tree from the files alone, adds what
                        each analyzer read, mints every id, and stamps the
-                       analyzer's name on every result. Inspection is total:
-                       what an analyzer cannot read is a declared gap carried
-                       beside the graph as `Inspection { graph, gaps }`.
-    src/ports/         SourceTree, SourceAnalyzer, ProjectHistory. One file
-                       per port.
+                       analyzer's name on every result. An analyzer states
+                       its parts (survey, per-file read, index, per-file
+                       witness, resolve); the core runs the per-file parts on
+                       every core, merges them in file order so the result
+                       equals a one-worker run, and reports its progress
+                       through a port. Inspection is total: what an analyzer
+                       cannot read is a declared gap carried beside the graph
+                       as `Inspection { graph, gaps }`.
+    src/ports/         SourceTree, SourceAnalyzer, ProjectHistory,
+                       ProgressObserver. One file per port.
   lenses/              Domain: the boundary lens - the tree as nested boxes
                        along a Cut, which holds the frontier of open
                        boundaries, the switches that are off, and an optional
@@ -101,6 +112,9 @@ crates/
                        annotate one architecture) and Compare (two versions
                        against each other, the plan staying out). A switch
                        panel turns analyzers and kinds of result on and off.
+                       Opening a repository and reading the versions of a
+                       comparison run in the background behind a loader.
+                       Holds the bench `make bench` runs.
   cutaway/             Composition root: wires adapters to the cores, starts the GUI.
   e2e/                 Cucumber suite + the ApplicationDriver port it drives.
 ```
@@ -124,6 +138,8 @@ crates/
 - An analyzer only adds to the tree. It states what it read in terms of
   paths, declaration kinds and names; it never mints an id and never
   reshapes the tree.
+- An analyzer states its parts and the inspection core runs them. An
+  analyzer holds no threading and no progress code.
 - The GUI names no ecosystem. The label and colour of a mark and the name
   of an analyzer are data the analyzer supplies; the GUI paints them.
 - Element ids are deterministic and derive only from paths, declaration

@@ -15,6 +15,7 @@ mod containment;
 mod element;
 mod modification;
 mod normalize;
+mod ordered;
 mod plan;
 pub mod ports;
 

@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::analyzer::AnalyzerName;
 use crate::mark::Mark;
@@ -22,8 +23,13 @@ use crate::mark::Mark;
 ///   `Config.load` ([`ElementId::declaration`]).
 ///
 /// Consumers only compare ids and never read them apart.
+///
+/// The text is shared: cloning an id does not copy it. Ids order, compare
+/// and hash as their text.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct ElementId(String);
+pub struct ElementId(Arc<str>);
+
+const ROOT: &str = ".";
 
 impl ElementId {
     /// Takes an id minted before, whole: one read back from storage or
@@ -33,22 +39,22 @@ impl ElementId {
         if id.is_empty() {
             return Err(InvalidElementId::Empty);
         }
-        Ok(Self(id))
+        Ok(Self(id.into()))
     }
 
     /// The root of the source tree.
     #[must_use]
     pub fn root() -> Self {
-        Self(".".to_owned())
+        Self(Arc::from(ROOT))
     }
 
     /// The entry named `segment` in the directory identified by `directory`.
     #[must_use]
     pub fn child(directory: &ElementId, segment: &PathSegment) -> Self {
-        if *directory == Self::root() {
-            Self(segment.as_str().to_owned())
+        if directory.as_str() == ROOT {
+            Self(Arc::from(segment.as_str()))
         } else {
-            Self(format!("{directory}/{segment}"))
+            Self(format!("{directory}/{segment}").into())
         }
     }
 
@@ -57,7 +63,7 @@ impl ElementId {
     /// different namespaces of one file, apart.
     #[must_use]
     pub fn declaration(file: &ElementId, kind: DeclarationKind, name: &ElementName) -> Self {
-        Self(format!("{file}#{}:{name}", kind.tag()))
+        Self(format!("{file}#{}:{name}", kind.tag()).into())
     }
 
     #[must_use]
@@ -131,7 +137,7 @@ non_empty_text!(
 
 impl From<PathSegment> for ElementName {
     fn from(segment: PathSegment) -> Self {
-        Self(segment.0)
+        Self(segment.0.into())
     }
 }
 

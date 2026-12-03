@@ -223,16 +223,6 @@ enum StarlarkContent {
     Bzl { names: FileNames, uses: Vec<Use> },
 }
 
-/// What one file contributes once every file is read.
-struct ParsedFile {
-    path: SourcePath,
-    loads: Vec<ResolvedLoad>,
-    /// The bare names its code uses. Only a `.bzl` file's are read: in a
-    /// `BUILD` file every use starts at the file, which its `load()`
-    /// statements already draw.
-    uses: Vec<Use>,
-}
-
 /// One use of a bare name, with what speaks for it.
 struct Use {
     from: DependencyStart,
@@ -249,6 +239,9 @@ impl SourceAnalyzer for BazelSourceAnalyzer {
     type Survey = Survey;
     /// Nothing for a file that is not UTF-8.
     type Reading = Option<StarlarkReading>;
+    type Index = NameIndex;
+    /// The imports one file's `load()` statements and uses draw.
+    type Witness = BTreeSet<Dependency>;
 
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Bazel").expect("the analyzer name is not empty")
@@ -321,7 +314,42 @@ impl SourceAnalyzer for BazelSourceAnalyzer {
         }
     }
 
-    fn resolve(&self, survey: Survey, readings: Vec<Option<StarlarkReading>>) -> SourceStructure {
+    /// A loaded name resolves against what every `.bzl` file binds, so every
+    /// file is indexed before any load resolves.
+    fn index(&self, _survey: &Survey, readings: &[Option<StarlarkReading>]) -> NameIndex {
+        let mut index = NameIndex::default();
+        for reading in readings.iter().flatten() {
+            if let StarlarkContent::Bzl { names, .. } = &reading.content {
+                index.add(reading.path.clone(), names.clone());
+            }
+        }
+        index
+    }
+
+    fn witness(
+        &self,
+        _survey: &Survey,
+        names: &NameIndex,
+        reading: &Option<StarlarkReading>,
+    ) -> BTreeSet<Dependency> {
+        let Some(file) = reading else {
+            return BTreeSet::new();
+        };
+        let mut imports = BTreeSet::new();
+        witness_loads(file, names, &mut imports);
+        if let StarlarkContent::Bzl { uses, .. } = &file.content {
+            witness_uses(&file.path, uses, names, &mut imports);
+        }
+        imports
+    }
+
+    fn resolve(
+        &self,
+        survey: Survey,
+        _names: NameIndex,
+        readings: Vec<Option<StarlarkReading>>,
+        witnesses: Vec<BTreeSet<Dependency>>,
+    ) -> SourceStructure {
         let Survey { catalogue } = survey;
         let mut dependencies: BTreeSet<Dependency> = catalogue
             .module_dependencies()
@@ -331,40 +359,18 @@ impl SourceAnalyzer for BazelSourceAnalyzer {
             })
             .collect();
 
-        // A loaded name resolves against what every `.bzl` file binds, so
-        // every file is indexed before any load resolves.
-        let mut parsed = Vec::new();
-        let mut names = NameIndex::default();
         let mut declarations = Vec::new();
         for reading in readings.into_iter().flatten() {
-            let StarlarkReading {
-                path,
-                loads,
-                content,
-            } = reading;
-            let uses = match content {
+            match reading.content {
                 StarlarkContent::Build {
                     dependencies: declared,
-                } => {
-                    dependencies.extend(declared);
-                    Vec::new()
+                } => dependencies.extend(declared),
+                StarlarkContent::Bzl { names, .. } => {
+                    declarations.extend(names.top_level.declarations(&reading.path));
                 }
-                StarlarkContent::Bzl {
-                    names: file_names,
-                    uses,
-                } => {
-                    declarations.extend(file_names.top_level.declarations(&path));
-                    names.add(path.clone(), file_names);
-                    uses
-                }
-            };
-            parsed.push(ParsedFile { path, loads, uses });
+            }
         }
-
-        for file in &parsed {
-            witness_loads(file, &names, &mut dependencies);
-            witness_uses(file, &names, &mut dependencies);
-        }
+        dependencies.extend(witnesses.into_iter().flatten());
 
         SourceStructure {
             marks: catalogue.marks(),
@@ -430,7 +436,7 @@ fn loaded_file(catalogue: &Catalogue, from: &SourcePath, label: &Label) -> Optio
 
 /// Turns one file's `load()` statements into imports. A `load()` is the
 /// file's plumbing, so it starts at the file.
-fn witness_loads(file: &ParsedFile, names: &NameIndex, dependencies: &mut BTreeSet<Dependency>) {
+fn witness_loads(file: &StarlarkReading, names: &NameIndex, imports: &mut BTreeSet<Dependency>) {
     let from = DependencyStart::File(file.path.clone());
     for load in &file.loads {
         let mut ends: Vec<DependencyEnd> = load
@@ -449,7 +455,7 @@ fn witness_loads(file: &ParsedFile, names: &NameIndex, dependencies: &mut BTreeS
         }
         for to in ends {
             if !restates_containment(&from, &to) {
-                dependencies.insert(Dependency::Import {
+                imports.insert(Dependency::Import {
                     from: from.clone(),
                     to,
                 });
@@ -481,13 +487,18 @@ fn attributed_uses(
 /// Turns the uses of bare names in one file into imports, each ending where
 /// the name leads. A name the file binds neither at its top level nor
 /// through a `load()` leads nowhere.
-fn witness_uses(file: &ParsedFile, names: &NameIndex, dependencies: &mut BTreeSet<Dependency>) {
-    for used in &file.uses {
-        let Some(to) = names.used(&file.path, &used.name) else {
+fn witness_uses(
+    path: &SourcePath,
+    uses: &[Use],
+    names: &NameIndex,
+    imports: &mut BTreeSet<Dependency>,
+) {
+    for used in uses {
+        let Some(to) = names.used(path, &used.name) else {
             continue;
         };
         if !restates_containment(&used.from, &to) {
-            dependencies.insert(Dependency::Import {
+            imports.insert(Dependency::Import {
                 from: used.from.clone(),
                 to,
             });

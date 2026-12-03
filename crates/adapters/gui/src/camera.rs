@@ -85,6 +85,11 @@ impl Camera {
         self.flight = None;
     }
 
+    /// Where the camera's journey ends, and None while it stands still.
+    pub(crate) fn bound_for(&self) -> Option<TSTransform> {
+        self.flight.as_ref().map(|flight| flight.to)
+    }
+
     /// Puts the camera exactly here and ends any travel: the reader's hand
     /// outranks the picture's own movement.
     pub(crate) fn hold(&mut self, at: TSTransform) -> TSTransform {
@@ -135,10 +140,16 @@ impl Camera {
             context.animate_value_with_time(clock, 0.0, 0.0);
         }
         let progress = context.animate_value_with_time(clock, 1.0, TRAVEL);
-        let at = flight.at(viewport, progress);
-        if progress >= 1.0 {
+        // A journey that is over stands exactly where it was sent, not at a
+        // rounding of the way there: a picture decided for the destination
+        // is the picture of the camera at rest.
+        let at = if progress >= 1.0 {
+            let to = flight.to;
             self.flight = None;
-        }
+            to
+        } else {
+            flight.at(viewport, progress)
+        };
         self.at = Some(at);
         at
     }
@@ -562,6 +573,49 @@ mod tests {
         assert!(
             travelled.x > left.x.min(right.x) && travelled.x < left.x.max(right.x),
             "the picture slides toward its destination instead of swinging past it: {travelled:?}"
+        );
+    }
+
+    /// Where the camera stands after one frame at `time` seconds over a
+    /// world that fits [`viewport`].
+    fn advanced(context: &egui::Context, camera: &mut Camera, time: f64) -> TSTransform {
+        let mut at = TSTransform::IDENTITY;
+        let input = egui::RawInput {
+            screen_rect: Some(viewport()),
+            time: Some(time),
+            ..Default::default()
+        };
+        let _ = context.run_ui(input, |ui| {
+            at = camera.advance(ui, viewport(), viewport());
+        });
+        at
+    }
+
+    #[test]
+    fn a_journey_that_is_over_stands_exactly_where_it_was_sent() {
+        let context = egui::Context::default();
+        let mut camera = Camera::default();
+        advanced(&context, &mut camera, 0.0);
+        let to = TSTransform::from_translation(vec2(37.0, -11.0)) * TSTransform::from_scaling(0.3);
+        camera.fly(to);
+        assert_eq!(
+            camera.bound_for(),
+            Some(to),
+            "the journey says where it ends"
+        );
+
+        advanced(&context, &mut camera, 0.1);
+        let landed = advanced(&context, &mut camera, 0.1 + f64::from(TRAVEL) * 2.0);
+
+        assert_eq!(
+            landed, to,
+            "the camera lands on its destination, not a rounding away from it"
+        );
+        assert_eq!(camera.now(), Some(to));
+        assert_eq!(
+            camera.bound_for(),
+            None,
+            "a camera that landed is bound nowhere"
         );
     }
 }

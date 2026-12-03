@@ -3,6 +3,7 @@
 //! dependencies - code that writes `engine::physics::step()` depends on it
 //! whether or not a `use` brought the name in.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// One name a `use` declaration brings into its module.
@@ -71,16 +72,75 @@ pub struct Reference {
 pub fn referenced(root: tree_sitter::Node<'_>, text: &str) -> Vec<Reference> {
     let mut references = Vec::new();
     collect_referenced(root, text, &mut references);
-    let all = references.clone();
-    references.retain(|reference| {
-        !all.iter().any(|other| {
-            other.path.len() > reference.path.len()
-                && other.path[..reference.path.len()] == reference.path[..]
-                && other.span.start <= reference.span.start
-                && reference.span.end <= other.span.end
-        })
-    });
+    let extensions = Extensions::of(&references);
+    let kept: Vec<bool> = references
+        .iter()
+        .map(|reference| !extensions.cover(reference))
+        .collect();
+    let mut kept = kept.into_iter();
+    references.retain(|_| kept.next().expect("one verdict per reference"));
     references
+}
+
+/// For every path some reference extends, the spans of the references
+/// extending it, so a reference finds a longer one covering it by lookup.
+struct Extensions<'a>(BTreeMap<&'a [String], SpanCover>);
+
+impl<'a> Extensions<'a> {
+    fn of(references: &'a [Reference]) -> Self {
+        let mut spans: BTreeMap<&[String], Vec<Range<usize>>> = BTreeMap::new();
+        for reference in references {
+            for length in 0..reference.path.len() {
+                spans
+                    .entry(&reference.path[..length])
+                    .or_default()
+                    .push(reference.span.clone());
+            }
+        }
+        Self(
+            spans
+                .into_iter()
+                .map(|(prefix, spans)| (prefix, SpanCover::new(spans)))
+                .collect(),
+        )
+    }
+
+    /// Whether a reference with a longer path starting with this one's path
+    /// spans all of this one's span.
+    fn cover(&self, reference: &Reference) -> bool {
+        self.0
+            .get(reference.path.as_slice())
+            .is_some_and(|cover| cover.covers(&reference.span))
+    }
+}
+
+/// Spans ordered by start, each paired with the furthest end of any span
+/// starting no later.
+struct SpanCover(Vec<(usize, usize)>);
+
+impl SpanCover {
+    fn new(mut spans: Vec<Range<usize>>) -> Self {
+        spans.sort_by_key(|span| span.start);
+        let mut furthest = 0;
+        Self(
+            spans
+                .into_iter()
+                .map(|span| {
+                    furthest = furthest.max(span.end);
+                    (span.start, furthest)
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether one of the spans starts at or before `span` and ends at or
+    /// after it.
+    fn covers(&self, span: &Range<usize>) -> bool {
+        let starting_before = self.0.partition_point(|(start, _)| *start <= span.start);
+        starting_before
+            .checked_sub(1)
+            .is_some_and(|last| self.0[last].1 >= span.end)
+    }
 }
 
 fn collect_referenced(node: tree_sitter::Node<'_>, text: &str, out: &mut Vec<Reference>) {

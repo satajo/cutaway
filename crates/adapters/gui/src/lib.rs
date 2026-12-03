@@ -19,6 +19,14 @@
 //! marks whole boundaries for removal, and plans new ones, and every markup
 //! lands in the project's plan immediately.
 //!
+//! Reading a version of the repository is the one piece of work whose length
+//! the window does not control, so it never runs on the thread that paints.
+//! Opening a repository clears the window to a loader while the project is
+//! read on a thread of its own; reading a pair for Compare puts the loader
+//! in the comparison's picture alone, and the rest of the window stays in
+//! use. Everything else a reader does to an open project is answered in the
+//! frame it happens in.
+//!
 //! What the plan adds stands in the picture beside what the sources declare:
 //! the lens views the architecture with the plan's own additions drawn in,
 //! so a planned directory, file, type or function takes a box, receives
@@ -43,11 +51,14 @@
 //! which boundary is read - and the toolbar names it until the reader shows
 //! everything again.
 
+#[cfg(test)]
+mod bench;
 mod bundle;
 mod camera;
 mod canvas;
 mod compare;
 mod continuity;
+mod derived;
 #[cfg(test)]
 mod fixture;
 mod focus;
@@ -55,6 +66,7 @@ mod glyph;
 mod inspector;
 mod label;
 mod layout;
+mod loader;
 mod minimap;
 mod palette;
 mod project;
@@ -65,9 +77,11 @@ mod switches;
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{Arc, mpsc};
+use std::time::Duration;
 
 use cutaway_architecture::{ArchitectureGraph, ElementId, ElementName, Relation, RelationKind};
+use cutaway_inspection::ports::progress::ProgressObserver;
 use cutaway_inspection::ports::project_history::{Version, VersionId};
 use cutaway_inspection::ports::source_tree::SourcePath;
 use cutaway_inspection::{DeclaredGap, Inspection, InspectionError};
@@ -82,14 +96,20 @@ use eframe::egui::{self, Rect};
 use crate::camera::Camera;
 use crate::canvas::{CanvasAction, Content, EdgeStatus, EdgeVisual, NodeStatus};
 use crate::continuity::Piece;
+use crate::derived::Derived;
+use crate::focus::{Focus, Selected, focus_of};
 use crate::label::{Labels, Renames};
 use crate::layout::{FileCounts, Layout};
+use crate::minimap::Outline;
 use crate::palette::Palette;
 use crate::project::Project;
 
 /// Everything the GUI needs about one opened project. The composition root
 /// builds this from the real adapters.
 pub struct OpenedProject {
+    /// The version the graph and the gaps were read from. A comparison that
+    /// names it takes this reading rather than reading the version again.
+    pub version: VersionId,
     pub graph: ArchitectureGraph,
     /// Everywhere the analyzers could not read what the sources hold. A
     /// picture standing on a partial read travels with the declaration of
@@ -103,13 +123,16 @@ pub struct OpenedProject {
     pub inspect_version: VersionInspector,
 }
 
-/// Opens the project at a path. Failures arrive typed and whole: the variant
-/// names the step that failed and carries the failure behind it, so the GUI
-/// renders the entire cause chain down to the file that could not be read. It
-/// still never reacts to individual causes - the variants say where the
-/// opening stopped, never what to do about it.
-pub type ProjectOpener =
-    Box<dyn Fn(&Path) -> Result<OpenedProject, OpenProjectError> + Send + Sync>;
+/// Opens the project at a path, telling the observer how its inspection goes.
+/// The window calls it on a thread of its own and keeps painting meanwhile,
+/// showing what the observer was told. Failures arrive typed and whole: the
+/// variant names the step that failed and carries the failure behind it, so
+/// the GUI renders the entire cause chain down to the file that could not be
+/// read. It still never reacts to individual causes - the variants say where
+/// the opening stopped, never what to do about it.
+pub type ProjectOpener = Box<
+    dyn Fn(&Path, &dyn ProgressObserver) -> Result<OpenedProject, OpenProjectError> + Send + Sync,
+>;
 
 /// Why a project could not be opened, named by the step that failed. What
 /// stands behind the repository and the plan is whatever adapter serves them,
@@ -135,13 +158,21 @@ pub enum OpenProjectError {
     Plan {
         source: Box<dyn Error + Send + Sync>,
     },
+    /// The window opens a project on a thread of its own, and the machine
+    /// would not start it.
+    #[error("cannot start a thread to open the project on")]
+    Thread { source: std::io::Error },
 }
 
-/// Reads the architecture of one version of the opened project. What a
-/// version is stays with the adapter that listed it; the GUI only ever
-/// hands back an id it was given.
-pub type VersionInspector =
-    Box<dyn Fn(&VersionId) -> Result<Inspection, InspectVersionError> + Send + Sync>;
+/// Reads the architecture of one version of the opened project, telling the
+/// observer how its inspection goes. What a version is stays with the adapter
+/// that listed it; the GUI only ever hands back an id it was given. The
+/// window calls it on a thread of its own and keeps painting meanwhile.
+pub type VersionInspector = Box<
+    dyn Fn(&VersionId, &dyn ProgressObserver) -> Result<Inspection, InspectVersionError>
+        + Send
+        + Sync,
+>;
 
 /// Why one version of the project could not be read. No plan is read when a
 /// version is pinned - a comparison states what happened, not what should -
@@ -209,26 +240,59 @@ fn partial_read(gaps: &[DeclaredGap]) -> String {
     }
 }
 
-/// Every file the reading stopped short in, and where it stopped, under a
-/// heading of the caller's own - one panel names the project it is looking
-/// at, another the side of a comparison the reading belongs to.
-///
-/// By path, because a reader arrives here hunting one of them and the order
-/// the analyzers ran in is no order at all to a reader. Past the panel's row
-/// cap the rest are counted rather than named: the cap is a display limit
-/// and not a data limit, and the count above the panel already speaks for
-/// all of them.
-fn partial_read_files(ui: &mut egui::Ui, heading: &str, gaps: &[DeclaredGap]) {
+/// How a picture standing on a partial read declares itself: the warning
+/// above the panel, and the files named at its end. The gaps a picture
+/// declares change only with its cut, so the declaration is worked out once
+/// per scene and every frame only paints it.
+struct Declaration {
+    warning: String,
+    /// Every file the reading stopped short in, and where it stopped, by
+    /// path, as many as the panel names. By path, because a reader arrives
+    /// here hunting one of them and the order the analyzers ran in is no
+    /// order at all to a reader.
+    named: Vec<String>,
+    /// How many past the panel's row cap are counted rather than named: the
+    /// cap is a display limit and not a data limit, and the warning already
+    /// speaks for all of them.
+    held_back: usize,
+}
+
+impl Declaration {
+    /// The declaration of a picture that declares these gaps, and None for
+    /// a picture read whole.
+    fn of(gaps: &[DeclaredGap]) -> Option<Self> {
+        if gaps.is_empty() {
+            return None;
+        }
+        let mut sorted: Vec<&DeclaredGap> = gaps.iter().collect();
+        sorted.sort_by(|one, other| one.path.cmp(&other.path));
+        Some(Self {
+            warning: partial_read(gaps),
+            named: sorted
+                .iter()
+                .take(inspector::ROW_LIMIT)
+                .map(ToString::to_string)
+                .collect(),
+            held_back: sorted.len().saturating_sub(inspector::ROW_LIMIT),
+        })
+    }
+}
+
+/// The files of a declaration under a heading of the caller's own - one
+/// panel names the project it is looking at, another the side of a
+/// comparison the reading belongs to.
+fn partial_read_files(ui: &mut egui::Ui, heading: &str, declaration: &Declaration) {
     ui.separator();
     ui.colored_label(ui.visuals().warn_fg_color, heading);
-    let mut sorted: Vec<&DeclaredGap> = gaps.iter().collect();
-    sorted.sort_by(|one, other| one.path.cmp(&other.path));
-    for gap in sorted.iter().take(inspector::ROW_LIMIT) {
-        ui.small(gap.to_string());
+    for named in &declaration.named {
+        ui.small(named.as_str());
     }
-    let held_back = sorted.len().saturating_sub(inspector::ROW_LIMIT);
-    if held_back > 0 {
-        ui.small(format!("{} and {held_back} more", glyph::ELLIPSIS));
+    if declaration.held_back > 0 {
+        ui.small(format!(
+            "{} and {} more",
+            glyph::ELLIPSIS,
+            declaration.held_back
+        ));
     }
 }
 
@@ -320,6 +384,8 @@ struct Scene {
     nodes: BTreeMap<ElementId, NodeStatus>,
     /// The rectangle the whole picture occupies in world coordinates.
     world: Rect,
+    /// The boxes the corner map draws.
+    outline: Outline,
 }
 
 struct Session {
@@ -341,7 +407,8 @@ struct Session {
     /// the switches that are off, and the boundary the picture is about.
     cut: Cut,
     /// The new names the plan gives elements. Both the arrangement and the
-    /// paint read the labels, so the renames resolve once per rebuild.
+    /// paint read the labels, so the renames resolve once per edit of the
+    /// plan.
     renames: Renames,
     scene: Result<Scene, String>,
     /// How many scenes this session has built. Every rebuild raises it, and
@@ -383,6 +450,41 @@ struct Session {
     status: Option<String>,
     /// Searching the whole architecture by name, whatever the picture shows.
     palette: Palette,
+    /// What the selection puts in focus on the canvas.
+    focus: Derived<Asked, Option<Focus>>,
+    /// What the panel says about the selection.
+    told: Derived<Asked, Arc<inspector::Panel>>,
+    /// The declaration of the gaps the picture stands on, by scene: the
+    /// gaps it declares change only with its cut.
+    declaration: Derived<u64, Option<Arc<Declaration>>>,
+}
+
+/// What a reader asks about a picture: the generation of the scene in front
+/// of them, and what stands selected in it. Every plan edit and every new
+/// cut builds a new scene, so the two together name everything an answer
+/// about the selection follows from.
+type Asked = (u64, Option<Selection>);
+
+/// What the selection puts in focus in one scene, worked out once per
+/// question; None while nothing is selected.
+fn focus_in<'a>(
+    focus: &'a mut Derived<Asked, Option<Focus>>,
+    scene: &Scene,
+    selection: Option<&Selection>,
+) -> Option<&'a Focus> {
+    focus
+        .of((scene.generation, selection.cloned()), || {
+            let selected = match selection? {
+                Selection::Node(id) => Selected::Node(id),
+                Selection::Edge(relation) => Selected::Edge(relation),
+            };
+            Some(focus_of(
+                &scene.view.graph,
+                scene.edges.iter().map(|edge| &edge.relation),
+                selected,
+            ))
+        })
+        .as_ref()
 }
 
 /// What the reader is composing in the inspector's add field: the name, and
@@ -435,7 +537,7 @@ impl Session {
         let plan = plan.normalized(&graph);
         let mut session = Self {
             board: Switchboard::of(&graph),
-            viewed: graph.clone(),
+            viewed: ArchitectureGraph::new(),
             graph,
             gaps,
             plan,
@@ -459,13 +561,41 @@ impl Session {
             draw_source: None,
             status: None,
             palette: Palette::default(),
+            focus: Derived::default(),
+            told: Derived::default(),
+            declaration: Derived::default(),
         };
-        session.rebuild_view();
+        session.rebuild_from_plan();
         session
     }
 
-    /// Paints the cut anew, leaving the camera where it is. Whatever the new
-    /// cut no longer shows is dropped.
+    /// What the panel says about the selection in the scene in front of the
+    /// reader.
+    fn told(&mut self) -> Arc<inspector::Panel> {
+        Arc::clone(self.told.of((self.generation, self.selection.clone()), || {
+            Arc::new(inspector::Panel::of(
+                self.selection.as_ref(),
+                &self.scene,
+                &self.viewed,
+                &self.renames,
+                &self.plan,
+                &self.cut,
+            ))
+        }))
+    }
+
+    /// The declaration of the gaps the picture stands on, and None for a
+    /// picture read whole.
+    fn declaration(&mut self) -> Option<Arc<Declaration>> {
+        self.declaration
+            .of(self.generation, || {
+                Declaration::of(&declared(&self.gaps, &self.cut, &self.board)).map(Arc::new)
+            })
+            .clone()
+    }
+
+    /// Reads the plan anew and paints the cut from what it says. The
+    /// opening of the session and every edit of the plan end here.
     ///
     /// The lens views the architecture with the plan's own additions drawn
     /// in - planned elements, their containment, and drawn dependencies - so
@@ -473,13 +603,26 @@ impl Session {
     /// the concrete architecture does. Augmenting the graph before lensing,
     /// rather than mapping planned parts through the view here, keeps the
     /// lens pure and this shell thin.
-    fn rebuild_view(&mut self) {
+    ///
+    /// The viewed architecture, the file counts and the renames follow from
+    /// the plan and the sources alone and span the whole project, so they
+    /// are read here and kept for every rebuild that leaves the plan as it
+    /// is.
+    fn rebuild_from_plan(&mut self) {
         self.viewed = self.plan.viewed_architecture(&self.graph);
         self.counts = FileCounts::of(&self.viewed);
         // A renamed box says what it becomes, so the arrangement must give
         // it room for the longer text: the renames resolve before the
         // layout that measures them.
         self.renames = Renames::of(&self.plan);
+        self.rebuild_view();
+    }
+
+    /// Paints the cut anew from the plan as last read, leaving the camera
+    /// where it is. Whatever the new cut no longer shows is dropped. A
+    /// rebuild that leaves the plan as it is comes here; an edit of the plan
+    /// goes through [`Self::rebuild_from_plan`].
+    fn rebuild_view(&mut self) {
         self.generation += 1;
         let generation = self.generation;
         let plan = &self.plan;
@@ -496,6 +639,7 @@ impl Session {
                     edges: edge_visuals(&view, plan),
                     nodes: node_statuses(&view.graph, viewed, plan),
                     world: canvas::world_bounds(&layout),
+                    outline: Outline::of(&layout),
                     view,
                     layout,
                 }
@@ -573,11 +717,6 @@ impl Session {
     fn flip(&mut self, flip: &switches::Flip) {
         switches::flip(&mut self.cut, &self.board, flip);
         self.recut();
-    }
-
-    /// The gaps the picture declares under its cut.
-    fn declared_gaps(&self) -> Vec<DeclaredGap> {
-        declared(&self.gaps, &self.cut, &self.board)
     }
 
     /// Opens every boundary the picture offers to open: the whole frontier
@@ -674,16 +813,8 @@ impl Session {
         self.refit();
     }
 
-    /// The whole name of one element as a text beside the picture writes
-    /// it, rename included: the name its box draws with where the picture
-    /// draws one - a folded box reads its whole chain - and the name the
-    /// architecture gives it otherwise.
     fn qualified(&self, id: &ElementId) -> String {
-        let graph = match &self.scene {
-            Ok(scene) if scene.view.graph.element(id).is_some() => &scene.view.graph,
-            _ => &self.viewed,
-        };
-        Labels::renaming(graph, &self.renames).qualified(id)
+        qualified(self.scene.as_ref().ok(), &self.viewed, &self.renames, id)
     }
 
     fn shows(&self, id: &ElementId) -> bool {
@@ -708,13 +839,6 @@ impl Session {
             .as_ref()
             .map(|scene| scene.view.concrete_behind(relation))
             .unwrap_or_default()
-    }
-
-    /// How the plan stands toward a rendered connection, derived from the
-    /// concrete dependencies behind it rather than from the connection's
-    /// own name: the name changes with every cut, the dependencies do not.
-    fn status_of(&self, relation: &Relation) -> EdgeStatus {
-        status_of_group(&self.plan, &self.concrete_behind(relation))
     }
 
     /// The note the editor shows for a selection. An element the plan
@@ -835,7 +959,7 @@ impl Session {
                 .map(|error| error.to_string()),
             Err(error) => Some(error.to_string()),
         };
-        self.rebuild_view();
+        self.rebuild_from_plan();
     }
 
     /// Writes the note draft onto whatever anchors the selection: an
@@ -921,13 +1045,11 @@ impl Session {
             return;
         }
         if matches!(self.plan.standing_of(&concrete), GroupStanding::Added) {
-            let mut result = Ok(());
-            for concrete in &concrete {
-                result = result.and(
-                    self.plan
-                        .retract(&ProposedChange::AddRelation(concrete.clone())),
-                );
-            }
+            let additions: Vec<ProposedChange> = concrete
+                .into_iter()
+                .map(ProposedChange::AddRelation)
+                .collect();
+            let result = self.plan.retract_all(&additions);
             // The additions left the viewed graph, so the picture sheds the
             // connection, and with it the selection.
             self.planned(result);
@@ -946,24 +1068,18 @@ impl Session {
 
     /// Withdraws every planned removal behind a rendered connection.
     fn restore(&mut self, relation: &Relation) {
-        let planned: Vec<Relation> = self
+        let planned: Vec<ProposedChange> = self
             .concrete_behind(relation)
             .into_iter()
             .filter(|concrete| self.plan.plans_removal_of(concrete))
+            .map(ProposedChange::RemoveRelation)
             .collect();
         if planned.is_empty() {
             self.status = Some("no removal is planned there".to_owned());
             return;
         }
-        let mut result = Ok(());
-        for concrete in planned {
-            result = result.and(self.plan.retract(&ProposedChange::RemoveRelation(concrete)));
-        }
+        let result = self.plan.retract_all(&planned);
         self.planned(result);
-    }
-
-    fn standing(&self, id: &ElementId) -> Standing {
-        standing_of(&self.plan, &self.viewed, id)
     }
 
     /// Plans the removal of one element: the element itself, and with it
@@ -986,10 +1102,7 @@ impl Session {
             self.status = Some("no removal is planned there".to_owned());
             return;
         }
-        let mut result = Ok(());
-        for change in planned {
-            result = result.and(self.plan.retract(&change));
-        }
+        let result = self.plan.retract_all(&planned);
         self.planned(result);
     }
 
@@ -1052,14 +1165,13 @@ impl Session {
             self.status = Some("no addition is planned there".to_owned());
             return;
         }
-        let mut result = Ok(());
-        for change in planned {
-            if let ProposedChange::AddElement(element) = &change {
+        for change in &planned {
+            if let ProposedChange::AddElement(element) = change {
                 self.plan
                     .clear_annotation(&Subject::Element(element.id.clone()));
             }
-            result = result.and(self.plan.retract(&change));
         }
+        let result = self.plan.retract_all(&planned);
         // The elements left the viewed graph, so the picture sheds their
         // boxes, and with them the selection.
         self.planned(result);
@@ -1176,17 +1288,6 @@ impl Session {
         }
     }
 
-    /// How many planned elements sit inside a planned one. Erasing the
-    /// boundary erases them with it, and the button says so beforehand.
-    fn planned_inside(&self, id: &ElementId) -> usize {
-        self.plan
-            .planned_addition_of_element(id, &self.viewed)
-            .iter()
-            .filter(|change| matches!(change, ProposedChange::AddElement(_)))
-            .count()
-            .saturating_sub(1)
-    }
-
     fn draw_edge(&mut self, from: ElementId, to: ElementId) {
         let relation = Relation {
             from,
@@ -1290,6 +1391,23 @@ enum Standing {
     Removed { root: ElementId },
     /// The element exists only in the plan.
     Added,
+}
+
+/// The whole name of one element as a text beside the picture writes it,
+/// rename included: the name its box draws with where the picture draws
+/// one, a folded box reading its whole chain, and the name the
+/// architecture gives it otherwise.
+fn qualified(
+    scene: Option<&Scene>,
+    viewed: &ArchitectureGraph,
+    renames: &Renames,
+    id: &ElementId,
+) -> String {
+    let graph = match scene {
+        Some(scene) if scene.view.graph.element(id).is_some() => &scene.view.graph,
+        _ => viewed,
+    };
+    Labels::renaming(graph, renames).qualified(id)
 }
 
 /// How the plan stands toward one box of the picture.
@@ -1443,7 +1561,8 @@ const MODES: [(Mode, &str, &str, egui::Key); 2] = [
 const RAIL_WIDTH: f32 = 96.0;
 
 struct CutawayApp {
-    opener: ProjectOpener,
+    /// Shared with the thread that opens a project.
+    opener: Arc<ProjectOpener>,
     repository: Option<PathBuf>,
     /// Delivers the folder chosen in the system picker; Some while a picker
     /// dialog is open.
@@ -1452,10 +1571,14 @@ struct CutawayApp {
     project: Project,
 }
 
+/// How often the window paints while a loader stands: often enough that the
+/// count of files read moves, and far less often than files are read.
+const LOADER_PACE: Duration = Duration::from_millis(100);
+
 impl CutawayApp {
     fn new(opener: ProjectOpener) -> Self {
         Self {
-            opener,
+            opener: Arc::new(opener),
             repository: None,
             picker: None,
             mode: Mode::default(),
@@ -1480,18 +1603,32 @@ impl CutawayApp {
         self.picker = Some(receiver);
     }
 
-    fn receive_picked_repository(&mut self) {
+    /// Starts opening the folder the picker delivered. A folder delivered
+    /// while another project still opens is not opened: the one in flight
+    /// stands, and the toolbar keeps naming it.
+    fn receive_picked_repository(&mut self, context: &egui::Context) {
         let Some(receiver) = self.picker.take() else {
             return;
         };
         match receiver.try_recv() {
             Ok(Some(path)) => {
-                self.project.receive((self.opener)(&path));
-                self.repository = Some(path);
+                if self
+                    .project
+                    .open(path.clone(), &self.opener, context.clone())
+                    .is_ok()
+                {
+                    self.repository = Some(path);
+                }
             }
             Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {}
             Err(mpsc::TryRecvError::Empty) => self.picker = Some(receiver),
         }
+    }
+
+    /// Whether a repository is on its way in: the picker stands open or a
+    /// project opens. No other repository may be asked for meanwhile.
+    fn busy(&self) -> bool {
+        self.picker.is_some() || self.project.opening().is_some()
     }
 
     /// Whether a search palette stands open over the picture. An open
@@ -1514,10 +1651,10 @@ impl CutawayApp {
     fn toolbar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("toolbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                let picking = self.picker.is_some();
+                let busy = self.busy();
                 if ui
                     .add_enabled(
-                        !picking,
+                        !busy,
                         egui::Button::new(format!("Open repository{}", glyph::ELLIPSIS)),
                     )
                     .clicked()
@@ -1534,8 +1671,8 @@ impl CutawayApp {
                         }
                     }
                     Mode::Compare => {
-                        if let Some((history, Ok(comparison))) = self.project.comparing() {
-                            compare::tools(ui, history, comparison);
+                        if let Some((history, comparing)) = self.project.comparing(ui.ctx()) {
+                            compare::tools(ui, history, comparing);
                         }
                     }
                 }
@@ -1556,20 +1693,25 @@ impl CutawayApp {
                 }
             }
             Mode::Compare => {
-                if let Some((_, Ok(comparison))) = self.project.comparing() {
-                    compare::switches(ui, comparison);
+                if let Some((_, comparing)) = self.project.comparing(ui.ctx()) {
+                    compare::switches(ui, comparing);
                 }
             }
         }
     }
 
-    /// The panel beside the picture. Nothing opened yet leaves it nothing
-    /// to show, and an empty panel beside an empty canvas reads as a broken
-    /// window: the invitation in the middle carries the whole of it instead.
+    /// The panel beside the picture. Nothing opened or read yet leaves it
+    /// nothing to show, and an empty panel beside an empty canvas reads as a
+    /// broken window: the invitation or the loader in the middle carries the
+    /// whole of it instead.
     fn details(&mut self, ui: &mut egui::Ui) {
+        let context = ui.ctx().clone();
         let stands = match self.mode {
-            Mode::Explore => !matches!(self.project, Project::Empty),
-            Mode::Compare => matches!(self.project, Project::Open(_)),
+            Mode::Explore => matches!(self.project, Project::Open(_) | Project::Failed(_)),
+            Mode::Compare => self
+                .project
+                .comparing(&context)
+                .is_some_and(|(_, comparing)| comparing.progress().is_none()),
         };
         if !stands {
             return;
@@ -1580,37 +1722,37 @@ impl CutawayApp {
                 Mode::Explore => match &mut self.project {
                     Project::Failed(error) => failure(ui, &whole_reason(error)),
                     Project::Open(open) => inspector::show(ui, open.session_mut()),
-                    Project::Empty => {}
+                    Project::Empty | Project::Opening(_) => {}
                 },
-                Mode::Compare => match self.project.comparing() {
-                    Some((_, Ok(comparison))) => compare::panel(ui, comparison),
-                    Some((_, Err(reason))) => failure(ui, reason),
-                    None => {}
-                },
+                Mode::Compare => {
+                    if let Some((_, comparing)) = self.project.comparing(&context) {
+                        compare::panel(ui, comparing);
+                    }
+                }
             });
     }
 
-    /// The picture itself, and the invitation that stands where there is
-    /// none.
+    /// The picture itself; the loader while a project opens, in either
+    /// mode, and while a comparison reads its pair, in Compare; and the
+    /// invitation that stands where there is neither.
     fn canvas(&mut self, ui: &mut egui::Ui) {
-        let picking = self.picker.is_some();
+        let busy = self.busy();
         let mut asked_to_open = false;
-        egui::CentralPanel::default().show(ui, |ui| match self.mode {
-            Mode::Explore => match self.project.session_mut() {
-                Some(session) => picture(ui, session),
-                // A repository that failed to open leaves the invitation
-                // standing: the reader reads the reason beside it and picks
-                // another one from here.
-                None => asked_to_open = invitation(ui, picking),
-            },
-            Mode::Compare => match self.project.comparing() {
-                Some((_, Ok(comparison))) => compare::picture(ui, comparison),
-                Some((_, Err(reason))) => {
-                    ui.colored_label(ui.visuals().error_fg_color, reason);
-                }
+        let context = ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| match (&mut self.project, self.mode) {
+            (Project::Opening(reading), _) => loader::show(ui, reading.progress()),
+            (Project::Open(open), Mode::Explore) => picture(ui, open.session_mut()),
+            // A repository that failed to open leaves the invitation
+            // standing: the reader reads the reason beside it and picks
+            // another one from here.
+            (Project::Empty | Project::Failed(_), Mode::Explore) => {
+                asked_to_open = invitation(ui, busy);
+            }
+            (project, Mode::Compare) => match project.comparing(&context) {
+                Some((_, comparing)) => compare::picture(ui, comparing),
                 // Compare with no project open asks the same question
                 // Explore does, so it asks it the same way.
-                None => asked_to_open = invitation(ui, picking),
+                None => asked_to_open = invitation(ui, busy),
             },
         });
         if asked_to_open {
@@ -1629,8 +1771,8 @@ impl CutawayApp {
                 }
             }
             Mode::Compare => {
-                if let Some((_, Ok(comparison))) = self.project.comparing() {
-                    compare::overlay(ui.ctx(), comparison);
+                if let Some((_, comparing)) = self.project.comparing(ui.ctx()) {
+                    compare::overlay(ui.ctx(), comparing);
                 }
             }
         }
@@ -1680,7 +1822,13 @@ fn mode_requested(ctx: &egui::Context) -> Option<Mode> {
 
 /// The search and the keys that stand over the explored picture.
 fn explore_overlay(ctx: &egui::Context, session: &mut Session) {
-    let found = palette::show(ctx, &mut session.palette, &session.viewed, session.viewport);
+    let found = palette::show(
+        ctx,
+        &mut session.palette,
+        &session.viewed,
+        session.generation,
+        session.viewport,
+    );
     if let Some(hit) = found {
         session.locate(&hit);
     }
@@ -1719,7 +1867,16 @@ fn explore_overlay(ctx: &egui::Context, session: &mut Session) {
 
 impl eframe::App for CutawayApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.receive_picked_repository();
+        self.frame(ui);
+    }
+}
+
+impl CutawayApp {
+    /// Everything the window does in one frame.
+    fn frame(&mut self, ui: &mut egui::Ui) {
+        self.project.take_opened();
+        self.project.take_compared();
+        self.receive_picked_repository(ui.ctx());
         // The rail comes first, so the reader meets the choice of mode
         // before the tools of whichever mode stands.
         mode_rail(ui, &mut self.mode);
@@ -1731,6 +1888,15 @@ impl eframe::App for CutawayApp {
         // widget of the next frame reads them, so it comes after the panels
         // and beside the picture rather than inside it.
         self.overlays(ui);
+        // A reading tells its progress without asking for a frame, so while
+        // a loader stands the window comes back for it on a pace of its own.
+        // A comparison read while Explore stands shows no loader, and the
+        // frame its end asks for takes it up.
+        let comparison_loader =
+            self.mode == Mode::Compare && self.project.reading_versions().is_some();
+        if self.project.opening().is_some() || comparison_loader {
+            ui.ctx().request_repaint_after(LOADER_PACE);
+        }
     }
 }
 
@@ -1897,6 +2063,8 @@ fn picture(ui: &mut egui::Ui, session: &mut Session) {
             counts: &session.counts,
             selected_edge,
             selected_node,
+            focus: focus_in(&mut session.focus, scene, session.selection.as_ref()),
+            outline: &scene.outline,
             draw_source: session.draw_source.as_ref(),
         },
         &mut session.camera,
@@ -1918,6 +2086,7 @@ mod tests {
 
     use super::*;
     use crate::fixture::{Nowhere, depends, graph_of, id};
+    use crate::focus::Strength;
     use crate::label::{Aside, FileCount};
     use crate::layout::Nested;
 
@@ -2482,6 +2651,58 @@ mod tests {
             declared(&gaps, &cut, &board),
             [gaps[1].clone()],
             "nothing of a switched-off analyzer is in the picture, so nothing of it is missing"
+        );
+    }
+
+    #[test]
+    fn the_declaration_follows_a_flip_of_the_switches() {
+        let gaps = vec![
+            unread_by("Alpha", "a.src", GapReason::NonUtf8Text),
+            unread_by("Beta", "b.src", GapReason::NonUtf8Text),
+        ];
+        let mut session = Session::open(read_by_two(), gaps, &Plan::new(), Box::new(Nowhere));
+        let named = |session: &mut Session| {
+            session
+                .declaration()
+                .map_or(0, |declaration| declaration.named.len())
+        };
+        assert_eq!(named(&mut session), 2);
+
+        session.flip(&switches::Flip::Analyzer(
+            AnalyzerName::new("Alpha").unwrap(),
+        ));
+
+        assert_eq!(
+            named(&mut session),
+            1,
+            "nothing of a switched-off analyzer is in the picture, so nothing of it is missing"
+        );
+    }
+
+    #[test]
+    fn the_focus_follows_a_new_scene() {
+        let mut session = session();
+        let lit = |session: &mut Session, edge: &Relation| {
+            let Session {
+                focus,
+                scene,
+                selection,
+                ..
+            } = session;
+            let scene = scene.as_ref().expect("the picture stands");
+            focus_in(focus, scene, selection.as_ref())
+                .expect("a boundary stands selected")
+                .edge(edge)
+        };
+        session.select(Some(Selection::Node(id("a"))));
+        assert_eq!(lit(&mut session, &depends("a", "b")), Strength::Focused);
+
+        session.expand(&id("a"));
+
+        assert_eq!(
+            lit(&mut session, &depends("a/one.rs", "b")),
+            Strength::Focused,
+            "the focus lights the connections the new scene draws"
         );
     }
 

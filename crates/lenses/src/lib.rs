@@ -127,7 +127,8 @@
 
 mod search;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::{Index, IndexMut};
 
 pub use search::{AnsweredBy, Hit, find};
 
@@ -545,97 +546,55 @@ impl BoundaryView {
 /// Cuts `graph` where the cut asks for.
 pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryView, LensError> {
     let folding = Folding::of(graph);
-    let parents = &folding.parents;
-    let dependencies = cut.dependencies_taking_part(graph);
-    let scoped = Scoped::of(graph, &folding, cut.scope.as_ref(), &dependencies);
-    let root = scoped.as_ref().map(|scoped| scoped.root.clone());
+    let tree = Tree::of(graph, &folding);
+    let dependencies: Vec<Dependency> = cut
+        .dependencies_taking_part(graph)
+        .into_iter()
+        .map(|relation| Dependency::of(&tree, relation))
+        .collect();
+    let scoped = Scoped::of(&tree, cut.scope.as_ref(), &dependencies);
+    let drawn = drawn_in(&tree, cut, scoped.as_ref());
+    let boundaries = boundaries_of(&tree, &drawn, scoped.as_ref());
 
-    let mut contents_memo = BTreeMap::new();
-    let mut visible = BTreeSet::new();
-    for element in graph.elements() {
-        if folding.folded.contains_key(&element.id) {
-            continue;
-        }
-        let shown = cut.lets_draw(element)
-            && parents.get(&element.id).is_none_or(|parent| {
-                shows_contents(
-                    graph,
-                    parents,
-                    cut,
-                    root.as_ref(),
-                    &mut contents_memo,
-                    parent,
-                )
-            });
-        let drawn = match &scoped {
-            None => shown,
-            Some(scoped) => scoped.draws(&element.id, shown),
-        };
-        if drawn {
-            visible.insert(element.id.clone());
-        }
-    }
-
+    let drawn_nodes = || tree.nodes().filter(|node| drawn[*node]);
+    let visible: BTreeSet<ElementId> = drawn_nodes().map(|node| tree.id(node).clone()).collect();
     let stubs = scoped
         .as_ref()
-        .map(|scoped| scoped.stubs.clone())
+        .map(|scoped| scoped.stub_ids(&tree))
         .unwrap_or_default();
     let (open, openable) = frontier_of(graph, cut, &visible, &stubs);
 
-    let boundary_of = |id: &ElementId| -> Option<ElementId> {
-        let id = folding.box_of(id);
-        // Outside the scope only the stubs stand, and every element behind
-        // one attaches to the stub that stands for it.
-        if let Some(scoped) = &scoped
-            && !scoped.holds(id)
-        {
-            return scoped.stub_of(parents, id);
-        }
-        // The scoped boundary is always drawn, so a climb that starts
-        // inside the scope never leaves it.
-        let mut current = Some(id.clone());
-        while let Some(id) = current {
-            if visible.contains(&id) {
-                return Some(id);
-            }
-            current = parents.get(&id).cloned();
-        }
-        None
-    };
-
     let mut view = ArchitectureGraph::new();
-    for element in graph.elements() {
-        if visible.contains(&element.id) {
-            let boxed = folding.boxes.get(&element.id).unwrap_or(element);
-            view.add_element(cut.as_drawn(boxed))
-                .expect("source elements are unique");
-        }
+    for node in drawn_nodes() {
+        let element = tree.element(node.slot());
+        let boxed = folding.boxes.get(&element.id).unwrap_or(element);
+        view.add_element(cut.as_drawn(boxed))
+            .expect("source elements are unique");
     }
 
     // Nesting between boundaries: each boundary attaches to the nearest
     // boundary strictly above it.
-    let mut nesting = BTreeSet::new();
-    for element in view.elements() {
-        let above = parents.get(&element.id).and_then(&boundary_of);
-        if let Some(above) = above {
-            nesting.insert(Relation {
-                from: above,
-                to: element.id.clone(),
+    let nesting: BTreeSet<Relation> = drawn_nodes()
+        .filter_map(|node| {
+            let above = boundaries[tree.parent(node)?]?;
+            Some(Relation {
+                from: tree.id(above).clone(),
+                to: tree.id(node).clone(),
                 kind: RelationKind::Contains,
-            });
-        }
-    }
+            })
+        })
+        .collect();
     // A scoped picture is about the scope, so the dependencies that reach
     // neither into nor out of it never enter the roll-up at all.
-    let concrete = dependencies.into_iter().filter(|relation| {
+    let concrete = dependencies.iter().filter(|dependency| {
         scoped
             .as_ref()
-            .is_none_or(|scoped| scoped.touches(relation))
+            .is_none_or(|scoped| scoped.touches(&tree, dependency))
     });
     let RolledUp {
         provenance,
         unscoped,
-    } = roll_up(concrete, graph, &folding, boundary_of);
+    } = roll_up(concrete, &tree, &boundaries);
 
     for relation in nesting.into_iter().chain(provenance.keys().cloned()) {
         view.add_relation(relation)?;
@@ -650,6 +609,58 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
         openable,
         stubs,
     })
+}
+
+/// Which nodes of the folded tree the picture draws.
+fn drawn_in(tree: &Tree, cut: &Cut, scoped: Option<&Scoped>) -> Table<bool> {
+    let root = scoped.map(|scoped| scoped.root);
+    let mut open = tree.table(false);
+    for node in cut.open.iter().filter_map(|id| tree.node(id)) {
+        open[node] = true;
+    }
+    // Whether a boundary's direct contents show: the boundary sits on the
+    // cut's frontier and its own place is exposed. A transparent boundary -
+    // a declaration switched off - passes the question down from above: it
+    // draws no box, so its contents stand wherever it stands. The scoped
+    // root answers by its own flag alone: it is the root frame of the
+    // picture, so the frontier above it stays out of the answer.
+    let mut shows_contents = tree.table(false);
+    let mut drawn = tree.table(false);
+    for node in tree.top_down() {
+        let exposed = tree
+            .parent(node)
+            .is_none_or(|parent| shows_contents[parent]);
+        let rendered = cut.lets_draw(tree.element(node.slot()));
+        shows_contents[node] = if root == Some(node) {
+            open[node]
+        } else if rendered {
+            exposed && open[node]
+        } else {
+            exposed
+        };
+        let shown = rendered && exposed;
+        drawn[node] = scoped.map_or(shown, |scoped| scoped.draws(node, shown));
+    }
+    drawn
+}
+
+/// The drawn box standing for each node of the folded tree: the nearest
+/// drawn boundary at or above it, leaf or frame alike. None where no drawn
+/// box stands for it.
+fn boundaries_of(tree: &Tree, drawn: &Table<bool>, scoped: Option<&Scoped>) -> Table<Option<Node>> {
+    let mut boundaries = tree.table(None);
+    for node in tree.top_down() {
+        boundaries[node] = match scoped {
+            // Outside the scope only the stubs stand, and every element
+            // behind one attaches to the stub that stands for it.
+            Some(scoped) if !scoped.holds(node) => scoped.stub_of(node),
+            // The scoped boundary is always drawn, so a climb that starts
+            // inside the scope never leaves it.
+            _ if drawn[node] => Some(node),
+            _ => tree.parent(node).and_then(|parent| boundaries[parent]),
+        };
+    }
+    boundaries
 }
 
 /// The boundaries of one picture standing open, and those the reader can
@@ -670,42 +681,6 @@ fn frontier_of(
         }
     }
     (open, openable)
-}
-
-/// Whether a boundary's direct contents show: the boundary sits on the
-/// cut's frontier and its own place is exposed. A transparent boundary -
-/// a declaration switched off - passes the question up: it draws no box, so
-/// its contents stand wherever it stands. The scoped root bottoms the walk:
-/// it is the root frame of the picture, so only its own flag speaks and the
-/// frontier above it stays out of the answer.
-fn shows_contents(
-    graph: &ArchitectureGraph,
-    parents: &BTreeMap<ElementId, ElementId>,
-    cut: &Cut,
-    root: Option<&ElementId>,
-    memo: &mut BTreeMap<ElementId, bool>,
-    id: &ElementId,
-) -> bool {
-    if let Some(answer) = memo.get(id) {
-        return *answer;
-    }
-    let answer = if root == Some(id) {
-        cut.open.contains(id)
-    } else {
-        let above = parents
-            .get(id)
-            .is_none_or(|parent| shows_contents(graph, parents, cut, root, memo, parent));
-        let rendered = graph
-            .element(id)
-            .is_some_and(|element| cut.lets_draw(element));
-        if rendered {
-            above && cut.open.contains(id)
-        } else {
-            above
-        }
-    };
-    memo.insert(id.clone(), answer);
-    answer
 }
 
 /// Whether opening a boundary would put anything new in the picture: it
@@ -832,18 +807,209 @@ impl Folding {
     }
 }
 
+/// The place of one element of a graph in the tables of its [`Tree`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Slot(usize);
+
+/// The slot of an element of the folded tree: any element but a
+/// folded-away directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Node(usize);
+
+impl Node {
+    fn slot(self) -> Slot {
+        Slot(self.0)
+    }
+}
+
+/// One value for every node of a [`Tree`].
+struct Table<T>(Vec<T>);
+
+impl<T> Index<Node> for Table<T> {
+    type Output = T;
+
+    fn index(&self, node: Node) -> &T {
+        &self.0[node.0]
+    }
+}
+
+impl<T> IndexMut<Node> for Table<T> {
+    fn index_mut(&mut self, node: Node) -> &mut T {
+        &mut self.0[node.0]
+    }
+}
+
+/// The folded tree of one graph laid out in tables, so that what one cut
+/// asks of an element costs one lookup. The slots follow the graph's id
+/// order.
+struct Tree<'g> {
+    elements: Vec<&'g Element>,
+    slots: HashMap<&'g ElementId, Slot>,
+    /// Slot -> the node standing for the element in it, which is the
+    /// element itself for everything but a folded-away directory.
+    boxes: Vec<Node>,
+    parents: Table<Option<Node>>,
+    /// Every node, each before everything below it, so that the subtree of
+    /// a node is the run of `spans[node]` nodes from `positions[node]` on.
+    walk: Vec<Node>,
+    positions: Table<usize>,
+    spans: Table<usize>,
+}
+
+impl<'g> Tree<'g> {
+    fn of(graph: &'g ArchitectureGraph, folding: &Folding) -> Self {
+        let elements: Vec<&Element> = graph.elements().collect();
+        let slots: HashMap<&ElementId, Slot> = elements
+            .iter()
+            .enumerate()
+            .map(|(slot, element)| (&element.id, Slot(slot)))
+            .collect();
+        let boxes: Vec<Node> = elements
+            .iter()
+            .map(|element| Node(slots[folding.box_of(&element.id)].0))
+            .collect();
+        let mut parents = Table(vec![None; elements.len()]);
+        let mut children: Table<Vec<Node>> = Table(vec![Vec::new(); elements.len()]);
+        let mut roots = Vec::new();
+        for node in nodes_of(&boxes) {
+            match folding.parents.get(&elements[node.0].id) {
+                Some(parent) => {
+                    let parent = boxes[slots[parent].0];
+                    parents[node] = Some(parent);
+                    children[parent].push(node);
+                }
+                None => roots.push(node),
+            }
+        }
+
+        let mut walk = Vec::new();
+        let mut walking = roots;
+        while let Some(node) = walking.pop() {
+            walk.push(node);
+            walking.extend(children[node].iter().copied());
+        }
+        let mut positions = Table(vec![0; elements.len()]);
+        for (position, node) in walk.iter().enumerate() {
+            positions[*node] = position;
+        }
+        let mut spans = Table(vec![1; elements.len()]);
+        for node in walk.iter().rev() {
+            if let Some(parent) = parents[*node] {
+                spans[parent] += spans[*node];
+            }
+        }
+
+        Self {
+            elements,
+            slots,
+            boxes,
+            parents,
+            walk,
+            positions,
+            spans,
+        }
+    }
+
+    /// A table holding one value for every node.
+    fn table<T: Clone>(&self, value: T) -> Table<T> {
+        Table(vec![value; self.elements.len()])
+    }
+
+    /// The slot of an element; None for an id the graph does not hold.
+    fn slot(&self, id: &ElementId) -> Option<Slot> {
+        self.slots.get(id).copied()
+    }
+
+    /// The node of an element of the folded tree; None for a folded-away
+    /// directory and for an id the graph does not hold.
+    fn node(&self, id: &ElementId) -> Option<Node> {
+        let slot = self.slot(id)?;
+        let node = self.box_of(slot);
+        (node.slot() == slot).then_some(node)
+    }
+
+    fn element(&self, slot: Slot) -> &'g Element {
+        self.elements[slot.0]
+    }
+
+    fn id(&self, node: Node) -> &'g ElementId {
+        &self.element(node.slot()).id
+    }
+
+    /// The node that stands for one element: the box of its chain for a
+    /// folded-away directory, and the element itself for everything else.
+    fn box_of(&self, slot: Slot) -> Node {
+        self.boxes[slot.0]
+    }
+
+    fn parent(&self, node: Node) -> Option<Node> {
+        self.parents[node]
+    }
+
+    /// Every node, in id order.
+    fn nodes(&self) -> impl Iterator<Item = Node> {
+        nodes_of(&self.boxes)
+    }
+
+    /// Every node, each before everything below it.
+    fn top_down(&self) -> impl Iterator<Item = Node> {
+        self.walk.iter().copied()
+    }
+
+    /// Whether `lower` stands somewhere below `upper`.
+    fn holds_below(&self, upper: Node, lower: Node) -> bool {
+        let (start, at) = (self.positions[upper], self.positions[lower]);
+        start < at && at < start + self.spans[upper]
+    }
+}
+
+/// The nodes among the boxes of every slot: the slots standing for
+/// themselves, in slot order.
+fn nodes_of(boxes: &[Node]) -> impl Iterator<Item = Node> {
+    boxes
+        .iter()
+        .enumerate()
+        .filter(|(slot, node)| node.0 == *slot)
+        .map(|(_, node)| *node)
+}
+
+/// One dependency taking part in the picture, with the slots of its ends.
+struct Dependency<'g> {
+    relation: &'g Relation,
+    from: Slot,
+    to: Slot,
+}
+
+impl<'g> Dependency<'g> {
+    fn of(tree: &Tree, relation: &'g Relation) -> Self {
+        let slot = |id| {
+            tree.slot(id)
+                .expect("both ends of a relation are in its graph")
+        };
+        Self {
+            relation,
+            from: slot(&relation.from),
+            to: slot(&relation.to),
+        }
+    }
+}
+
 /// The picture one scope narrows to: the scoped boundary with everything
 /// inside it, and one closed stub per partner at its border.
 struct Scoped {
     /// The scoped boundary, which is the root frame of the picture.
-    root: ElementId,
-    /// The root and everything containment-wise inside it, together with
-    /// the folded-away directories of the root's own chain.
-    inside: BTreeSet<ElementId>,
-    /// The boundaries that contain the root. The picture draws none of them:
-    /// they hold the root, so no box disjoint from it can stand for them.
-    above: BTreeSet<ElementId>,
-    stubs: BTreeSet<ElementId>,
+    root: Node,
+    /// Whether a node stands inside the scope: the root and everything
+    /// below it. A folded-away directory stands inside the scope wherever
+    /// its box does.
+    inside: Table<bool>,
+    /// The stub each node outside the scope stands as: the topmost node
+    /// above it - itself, where nothing is above it - that does not contain
+    /// the scope. That is the largest box disjoint from the scope. None for
+    /// a node that contains the scope: every box that would stand for it
+    /// would hold the picture's own root.
+    stubs_of: Table<Option<Node>>,
+    stubs: Table<bool>,
 }
 
 impl Scoped {
@@ -852,106 +1018,84 @@ impl Scoped {
     /// folded-away directory is a scope on the box of its chain.
     /// `dependencies` are the dependencies taking part in the picture; only
     /// they make partners.
-    fn of(
-        graph: &ArchitectureGraph,
-        folding: &Folding,
-        scope: Option<&ElementId>,
-        dependencies: &[&Relation],
-    ) -> Option<Self> {
-        let scope = scope?;
-        graph.element(scope)?;
-        let root = folding.box_of(scope).clone();
-        let parents = &folding.parents;
-        let above = ancestors(parents, &root);
-        // A folded-away directory stands inside the scope wherever its box
-        // does.
-        let inside = graph
-            .elements()
-            .map(|element| &element.id)
-            .filter(|id| {
-                let at = folding.box_of(id);
-                *at == root || ancestors(parents, at).contains(&root)
-            })
-            .cloned()
-            .collect();
+    fn of(tree: &Tree, scope: Option<&ElementId>, dependencies: &[Dependency]) -> Option<Self> {
+        let root = tree.box_of(tree.slot(scope?)?);
+        let mut inside = tree.table(false);
+        for node in tree.nodes() {
+            inside[node] = node == root || tree.holds_below(root, node);
+        }
+        // The picture draws no boundary that contains the root: no box
+        // disjoint from the root can stand for one.
+        let contains_the_root = |node| tree.holds_below(node, root);
+        let mut stubs_of = tree.table(None);
+        for node in tree.top_down() {
+            stubs_of[node] = if contains_the_root(node) {
+                None
+            } else {
+                match tree.parent(node) {
+                    Some(parent) if !contains_the_root(parent) => stubs_of[parent],
+                    _ => Some(node),
+                }
+            };
+        }
         let mut scoped = Self {
             root,
             inside,
-            above,
-            stubs: BTreeSet::new(),
+            stubs_of,
+            stubs: tree.table(false),
         };
-        scoped.stubs = dependencies
+        let stubs: Vec<Node> = dependencies
             .iter()
-            .filter_map(|relation| scoped.partner(relation))
-            .filter_map(|partner| scoped.stub_of(parents, folding.box_of(partner)))
+            .filter_map(|dependency| scoped.partner(tree, dependency))
+            .filter_map(|partner| scoped.stub_of(partner))
             .collect();
+        for stub in stubs {
+            scoped.stubs[stub] = true;
+        }
         Some(scoped)
     }
 
-    /// Whether an element stands inside the scope.
-    fn holds(&self, id: &ElementId) -> bool {
-        self.inside.contains(id)
+    /// Whether a node stands inside the scope.
+    fn holds(&self, node: Node) -> bool {
+        self.inside[node]
     }
 
-    /// The element one dependency reaches outside the scope while its other
-    /// end stands inside it. A dependency wholly inside the scope, and one
+    /// The node one dependency reaches outside the scope while its other end
+    /// stands inside it. A dependency wholly inside the scope, and one
     /// wholly outside it, answer None.
-    fn partner<'r>(&self, relation: &'r Relation) -> Option<&'r ElementId> {
-        match (self.holds(&relation.from), self.holds(&relation.to)) {
-            (true, false) => Some(&relation.to),
-            (false, true) => Some(&relation.from),
+    fn partner(&self, tree: &Tree, dependency: &Dependency) -> Option<Node> {
+        let (from, to) = (tree.box_of(dependency.from), tree.box_of(dependency.to));
+        match (self.holds(from), self.holds(to)) {
+            (true, false) => Some(to),
+            (false, true) => Some(from),
             _ => None,
         }
     }
 
-    /// The stub one element of the folded tree outside the scope stands as:
-    /// the topmost boundary above it - itself, where nothing is above it -
-    /// that does not contain the scope. That is the largest box disjoint
-    /// from the scope. A boundary that contains the scope answers None:
-    /// every box that would stand for it would hold the picture's own root.
-    fn stub_of(
-        &self,
-        parents: &BTreeMap<ElementId, ElementId>,
-        id: &ElementId,
-    ) -> Option<ElementId> {
-        if self.above.contains(id) {
-            return None;
-        }
-        let mut stub = id;
-        while let Some(parent) = parents.get(stub) {
-            if self.above.contains(parent) {
-                break;
-            }
-            stub = parent;
-        }
-        Some(stub.clone())
+    /// The stub one node outside the scope stands as.
+    fn stub_of(&self, node: Node) -> Option<Node> {
+        self.stubs_of[node]
     }
 
-    /// Whether the picture draws one element. `shown` is what the cut alone
+    fn stub_ids(&self, tree: &Tree) -> BTreeSet<ElementId> {
+        tree.nodes()
+            .filter(|node| self.stubs[*node])
+            .map(|node| tree.id(node).clone())
+            .collect()
+    }
+
+    /// Whether the picture draws one node. `shown` is what the cut alone
     /// says about it: inside the scope that answer stands unchanged, the
     /// scoped boundary and the stubs stand whatever it says, and outside
     /// the scope the stubs stand alone.
-    fn draws(&self, id: &ElementId, shown: bool) -> bool {
-        *id == self.root || self.stubs.contains(id) || (shown && self.holds(id))
+    fn draws(&self, node: Node, shown: bool) -> bool {
+        node == self.root || self.stubs[node] || (shown && self.holds(node))
     }
 
     /// Whether one dependency reaches into the scope.
-    fn touches(&self, relation: &Relation) -> bool {
-        self.holds(&relation.from) || self.holds(&relation.to)
+    fn touches(&self, tree: &Tree, dependency: &Dependency) -> bool {
+        self.holds(tree.box_of(dependency.from)) || self.holds(tree.box_of(dependency.to))
     }
-}
-
-/// The boundaries above an element, nearest first.
-fn ancestors(parents: &BTreeMap<ElementId, ElementId>, id: &ElementId) -> BTreeSet<ElementId> {
-    let mut above = BTreeSet::new();
-    let mut current = parents.get(id);
-    while let Some(parent) = current {
-        if !above.insert(parent.clone()) {
-            break;
-        }
-        current = parents.get(parent);
-    }
-    above
 }
 
 /// Every dependency of one cut, gathered from the concrete relations.
@@ -963,6 +1107,7 @@ struct RolledUp {
 /// Rolls concrete dependencies up to the boundaries that carry them. The
 /// dependencies are what the picture is drawn from: the ones taking part in
 /// it, and in a scoped picture only those that reach into its scope.
+/// `boundaries` holds the drawn box standing for every node.
 ///
 /// Each endpoint resolves to the nearest drawn boundary above it, leaf or
 /// frame alike. A relation whose two resolved boundaries stand in
@@ -971,45 +1116,49 @@ struct RolledUp {
 /// implementation, not architecture, so the relation is dropped. The one
 /// relation kept is a dependency on the directory that draws as the frame
 /// around its start: it names the frame itself, not something inside it.
-fn roll_up<'r>(
-    dependencies: impl Iterator<Item = &'r Relation>,
-    graph: &ArchitectureGraph,
-    folding: &Folding,
-    boundary_of: impl Fn(&ElementId) -> Option<ElementId>,
+fn roll_up<'d, 'g: 'd>(
+    dependencies: impl Iterator<Item = &'d Dependency<'g>>,
+    tree: &Tree,
+    boundaries: &Table<Option<Node>>,
 ) -> RolledUp {
-    let parents = &folding.parents;
-    let mut rolled = RolledUp {
-        provenance: BTreeMap::new(),
-        unscoped: BTreeSet::new(),
-    };
-    for relation in dependencies {
-        let (Some(from), Some(to)) = (boundary_of(&relation.from), boundary_of(&relation.to))
-        else {
-            rolled.unscoped.insert(relation.clone());
+    let mut edges: BTreeMap<(Node, Node), Vec<&Relation>> = BTreeMap::new();
+    let mut unscoped = Vec::new();
+    for dependency in dependencies {
+        let (Some(from), Some(to)) = (
+            boundaries[tree.box_of(dependency.from)],
+            boundaries[tree.box_of(dependency.to)],
+        ) else {
+            unscoped.push(dependency.relation);
             continue;
         };
-        let frame_around_start = ancestors(parents, &from).contains(&to);
+        let frame_around_start = tree.holds_below(to, from);
         let names_its_frame = frame_around_start
-            && *folding.box_of(&relation.to) == to
-            && graph
-                .element(&relation.to)
-                .is_some_and(|element| element.kind() == ElementKind::Directory);
-        let inside_one_box =
-            from == to || frame_around_start || ancestors(parents, &to).contains(&from);
+            && tree.box_of(dependency.to) == to
+            && tree.element(dependency.to).kind() == ElementKind::Directory;
+        let inside_one_box = from == to || frame_around_start || tree.holds_below(from, to);
         if inside_one_box && !names_its_frame {
             continue;
         }
-        rolled
-            .provenance
-            .entry(Relation {
-                from,
-                to,
-                kind: RelationKind::DependsOn,
-            })
+        edges
+            .entry((from, to))
             .or_default()
-            .insert(relation.clone());
+            .push(dependency.relation);
     }
-    rolled
+    let provenance = edges
+        .into_iter()
+        .map(|((from, to), relations)| {
+            let edge = Relation {
+                from: tree.id(from).clone(),
+                to: tree.id(to).clone(),
+                kind: RelationKind::DependsOn,
+            };
+            (edge, relations.into_iter().cloned().collect())
+        })
+        .collect();
+    RolledUp {
+        provenance,
+        unscoped: unscoped.into_iter().cloned().collect(),
+    }
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -1558,6 +1707,19 @@ mod tests {
             BTreeSet::from([dependency("stray.go#type:Stray", "b/lib.rs")]),
             "the switched-off type stands in no drawn box at all"
         );
+    }
+
+    #[test]
+    fn a_dependency_from_an_element_nothing_contains_rolls_up_like_any_other() {
+        let view = boundary_view(&fixture_with_a_stray(), &Cut::whole()).unwrap();
+
+        let rolled = dependency("stray.go#type:Stray", "b");
+        assert!(draws_edge(&view, &rolled));
+        assert_eq!(
+            view.provenance[&rolled],
+            BTreeSet::from([dependency("stray.go#type:Stray", "b/lib.rs")])
+        );
+        assert!(view.unscoped.is_empty());
     }
 
     #[test]

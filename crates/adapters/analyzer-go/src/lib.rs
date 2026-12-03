@@ -95,6 +95,8 @@ pub struct ParsedFile {
     top_level: Vec<TopLevel>,
     /// The exported methods the file declares for its exported types.
     methods: Vec<Method>,
+    /// Each method of `methods` -> the type it lies in.
+    receivers: BTreeMap<DeclarationRef, DeclarationRef>,
     imports: Vec<Import>,
     /// The names the file writes outside its imports.
     references: Vec<Reference>,
@@ -106,9 +108,7 @@ impl ParsedFile {
     /// Whether `outer` is the type that `inner`, a method of this file, lies
     /// in.
     fn encloses(&self, outer: &DeclarationRef, inner: &DeclarationRef) -> bool {
-        self.methods
-            .iter()
-            .any(|method| method.reference == *inner && method.receiver == *outer)
+        self.receivers.get(inner) == Some(outer)
     }
 
     /// Whether an edge from `from`, read in this file, to `to` restates where
@@ -143,6 +143,14 @@ struct Project<'a> {
     package_names: &'a PackageNames,
 }
 
+/// The declarations and package clause names of every file, which imports
+/// and references resolve against.
+#[derive(Default)]
+pub struct Index {
+    declarations: DeclarationIndex,
+    package_names: PackageNames,
+}
+
 /// What a qualifier an import binds stands for.
 enum Bound {
     /// A package of the repository, whose declarations a qualified name
@@ -153,9 +161,9 @@ enum Bound {
     Unheld(DirectoryPath),
 }
 
-/// What the files of the project witness.
+/// What one file, or the go.mod files, witness.
 #[derive(Default)]
-struct Witnessed {
+pub struct Witnessed {
     dependencies: BTreeSet<Dependency>,
     /// The module paths several go.mod files declare that an import or a
     /// require led through.
@@ -166,6 +174,8 @@ impl SourceAnalyzer for GoSourceAnalyzer {
     type Survey = Survey;
     /// Nothing for a file that is not UTF-8.
     type Reading = Option<ParsedFile>;
+    type Index = Index;
+    type Witness = Witnessed;
 
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Go").expect("the analyzer name is not empty")
@@ -219,6 +229,10 @@ impl SourceAnalyzer for GoSourceAnalyzer {
                 package: package.clone(),
                 package_name,
                 attributions: declarations::attributions(root, text, &top_level, &methods),
+                receivers: methods
+                    .iter()
+                    .map(|method| (method.reference.clone(), method.receiver.clone()))
+                    .collect(),
                 top_level,
                 methods,
                 imports: imports::declared(root, text),
@@ -228,59 +242,80 @@ impl SourceAnalyzer for GoSourceAnalyzer {
         }
     }
 
-    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
-        let Survey { modules, catalog } = survey;
-        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
-
-        // An import binds the package clause name of its target and a
-        // reference resolves against that target's declarations, so every
-        // file is indexed before any import resolves. The indexes fill in
-        // file order, so the first file to state a name answers for it.
-        let mut declaration_index = DeclarationIndex::default();
-        let mut package_names = PackageNames::default();
-        for file in &parsed {
-            declaration_index.add(&file.package, &file.top_level);
+    /// An import binds the package clause name of its target and a
+    /// reference resolves against that target's declarations, so every file
+    /// is indexed before any import resolves. The indexes fill in file
+    /// order, so the first file to state a name answers for it.
+    fn index(&self, _survey: &Survey, readings: &[Option<ParsedFile>]) -> Index {
+        let mut index = Index::default();
+        for file in readings.iter().flatten() {
+            index.declarations.add(&file.package, &file.top_level);
             if let Some(name) = &file.package_name {
-                package_names.add(&file.package, name);
+                index.package_names.add(&file.package, name);
             }
         }
+        index
+    }
 
-        let project = Project {
-            modules: &modules,
-            catalog: &catalog,
-            declarations: &declaration_index,
-            package_names: &package_names,
-        };
-        let mut declarations = Vec::new();
-        let mut witnessed = Witnessed::default();
-        for file in &parsed {
-            // Only the package's surface joins the architecture; unexported
-            // declarations are its internals.
-            declarations.extend(
+    fn witness(&self, survey: &Survey, index: &Index, reading: &Option<ParsedFile>) -> Witnessed {
+        reading.as_ref().map_or_else(Witnessed::default, |file| {
+            Project::new(survey, index).witness(file)
+        })
+    }
+
+    fn resolve(
+        &self,
+        survey: Survey,
+        index: Index,
+        readings: Vec<Option<ParsedFile>>,
+        witnesses: Vec<Witnessed>,
+    ) -> SourceStructure {
+        // Only the package's surface joins the architecture; unexported
+        // declarations are its internals.
+        let declarations = readings
+            .iter()
+            .flatten()
+            .flat_map(|file| {
                 file.top_level
                     .iter()
                     .filter(|declaration| declaration.exported)
-                    .map(TopLevel::declaration),
-            );
-            declarations.extend(file.methods.iter().map(Method::declaration));
-            project.witness(file, &mut witnessed);
-        }
-        project.witness_requires(&mut witnessed);
+                    .map(TopLevel::declaration)
+                    .chain(file.methods.iter().map(Method::declaration))
+            })
+            .collect();
+        let required = Project::new(&survey, &index).witness_requires();
+        let (dependencies, shared): (Vec<_>, Vec<_>) = witnesses
+            .into_iter()
+            .chain([required])
+            .map(|witnessed| (witnessed.dependencies, witnessed.shared))
+            .unzip();
+        let dependencies: BTreeSet<Dependency> = dependencies.into_iter().flatten().collect();
+        let shared: BTreeSet<PackageName> = shared.into_iter().flatten().collect();
 
         SourceStructure {
-            marks: modules.marks(),
+            marks: survey.modules.marks(),
             declarations,
-            dependencies: witnessed.dependencies.into_iter().collect(),
-            gaps: modules.shared_path_gaps(&witnessed.shared),
+            dependencies: dependencies.into_iter().collect(),
+            gaps: survey.modules.shared_path_gaps(&shared),
         }
     }
 }
 
-impl Project<'_> {
+impl<'a> Project<'a> {
+    fn new(survey: &'a Survey, index: &'a Index) -> Self {
+        Project {
+            modules: &survey.modules,
+            catalog: &survey.catalog,
+            declarations: &index.declarations,
+            package_names: &index.package_names,
+        }
+    }
+
     /// Turns every go.mod's requires into declared dependencies, each from
     /// the requiring go.mod to the directory holding the required module's
     /// go.mod.
-    fn witness_requires(&self, witnessed: &mut Witnessed) {
+    fn witness_requires(&self) -> Witnessed {
+        let mut witnessed = Witnessed::default();
         for module in self.modules.iter() {
             for required in &module.requires {
                 if *required == module.path {
@@ -300,12 +335,14 @@ impl Project<'_> {
                 }
             }
         }
+        witnessed
     }
 
     /// Turns one file's imports and references into dependencies. An import
     /// is the file's own plumbing whatever wrote it, so it starts at the
     /// file; a reference starts at the declaration that writes it.
-    fn witness(&self, file: &ParsedFile, witnessed: &mut Witnessed) {
+    fn witness(&self, file: &ParsedFile) -> Witnessed {
+        let mut witnessed = Witnessed::default();
         let mut depend = |from: DependencyStart, to: DependencyEnd| {
             if !file.restates_containment(&from, &to) {
                 witnessed
@@ -360,6 +397,7 @@ impl Project<'_> {
                 );
             depend(from, to);
         }
+        witnessed
     }
 
     /// Where one written name leads. A qualified name reads against the

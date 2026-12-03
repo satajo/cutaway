@@ -46,7 +46,7 @@ use std::iter;
 
 use cutaway_architecture::{ArchitectureGraph, Element, ElementId, Mark};
 
-use crate::{BoundaryView, Cut, Folding, Scoped, Setting, Switch};
+use crate::{BoundaryView, Cut, Folding, Scoped, Setting, Switch, Tree};
 
 /// One element answering a query, and what of it answered. Only [`find`]
 /// makes one, so a hit a mark answered names a mark the element carries.
@@ -120,8 +120,11 @@ impl Cut {
         };
         if let Some(scope) = &self.scope {
             let folding = Folding::of(graph);
-            let outside = Scoped::of(graph, &folding, Some(scope), &[])
-                .is_some_and(|scoped| !scoped.holds(&target.id));
+            let tree = Tree::of(graph, &folding);
+            let outside = Scoped::of(&tree, Some(scope), &[]).is_some_and(|scoped| {
+                tree.slot(&target.id)
+                    .is_some_and(|slot| !scoped.holds(tree.box_of(slot)))
+            });
             if outside {
                 self.scope = None;
             }

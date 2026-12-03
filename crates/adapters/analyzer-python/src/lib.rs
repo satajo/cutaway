@@ -271,36 +271,33 @@ impl ParsedFile {
     }
 }
 
-/// What the files witness about each other across the whole project.
+/// The declarations and bindings of every file, which names resolve
+/// against.
 #[derive(Default)]
-struct Witnessed {
+pub struct Index {
+    declarations: DeclarationIndex,
+    bindings: Bindings,
+}
+
+impl Index {
+    fn surface(&self) -> ModuleSurface<'_> {
+        ModuleSurface {
+            declarations: &self.declarations,
+            bindings: &self.bindings,
+        }
+    }
+}
+
+/// What one file's sources witness: the dependencies drawn, and the
+/// candidates of every module name the file writes that more than one module
+/// answers, once per name.
+#[derive(Default)]
+pub struct Witnessed {
     dependencies: BTreeSet<Dependency>,
-    /// The package names two packages or more share that a requirement
-    /// names.
-    shared_names: BTreeSet<SharedName>,
-    /// The candidates of every module name an importing file writes that
-    /// more than one module answers, once per file and name.
     ambiguous_imports: BTreeMap<(SourcePath, ModuleName), ImportCandidates>,
 }
 
 impl Witnessed {
-    fn require(&mut self, requirement: &Requirement, packages: &Packages) {
-        match packages.resolve(&requirement.name) {
-            RequiredPackage::Within(package) => {
-                if package != requirement.manifest.directory() {
-                    self.dependencies.insert(Dependency::Declared {
-                        manifest: requirement.manifest.clone(),
-                        to: DeclaredEnd::Package(package),
-                    });
-                }
-            }
-            RequiredPackage::Shared(name) => {
-                self.shared_names.insert(name);
-            }
-            RequiredPackage::Outside => {}
-        }
-    }
-
     fn depend(&mut self, file: &ParsedFile, from: DependencyStart, to: DependencyEnd) {
         if !file.restates_containment(&from, &to) {
             self.dependencies.insert(Dependency::Import { from, to });
@@ -332,26 +329,58 @@ impl Witnessed {
             Located::Outside => None,
         }
     }
+}
 
-    /// One gap at each importing file for each module name it writes that
-    /// leads to several modules.
-    fn ambiguity_gaps(&self) -> impl Iterator<Item = AnalysisGap> {
-        self.ambiguous_imports
-            .iter()
-            .map(|((path, name), candidates)| AnalysisGap {
-                path: path.clone(),
-                reason: GapReason::AmbiguousImport {
-                    import: name.to_string(),
-                    candidates: candidates.clone(),
-                },
-            })
+/// What the requirements of every manifest declare: the dependencies on
+/// packages of the repository, and the package names two packages or more
+/// share that a requirement names.
+#[derive(Default)]
+struct Required {
+    dependencies: Vec<Dependency>,
+    shared_names: BTreeSet<SharedName>,
+}
+
+impl Required {
+    fn require(&mut self, requirement: &Requirement, packages: &Packages) {
+        match packages.resolve(&requirement.name) {
+            RequiredPackage::Within(package) => {
+                if package != requirement.manifest.directory() {
+                    self.dependencies.push(Dependency::Declared {
+                        manifest: requirement.manifest.clone(),
+                        to: DeclaredEnd::Package(package),
+                    });
+                }
+            }
+            RequiredPackage::Shared(name) => {
+                self.shared_names.insert(name);
+            }
+            RequiredPackage::Outside => {}
+        }
     }
+}
+
+/// One gap at each importing file for each module name it writes that leads
+/// to several modules.
+fn ambiguity_gaps(
+    ambiguous_imports: BTreeMap<(SourcePath, ModuleName), ImportCandidates>,
+) -> impl Iterator<Item = AnalysisGap> {
+    ambiguous_imports
+        .into_iter()
+        .map(|((path, name), candidates)| AnalysisGap {
+            path,
+            reason: GapReason::AmbiguousImport {
+                import: name.to_string(),
+                candidates,
+            },
+        })
 }
 
 impl SourceAnalyzer for PythonSourceAnalyzer {
     type Survey = Survey;
     /// Nothing for a file that is not UTF-8.
     type Reading = Option<ParsedFile>;
+    type Index = Index;
+    type Witness = Witnessed;
 
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Python").expect("the analyzer name is not empty")
@@ -404,46 +433,68 @@ impl SourceAnalyzer for PythonSourceAnalyzer {
         }
     }
 
-    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
+    /// A name resolves against the declarations and bindings of every file,
+    /// indexed in file order so the first file to state a name answers for
+    /// it.
+    fn index(&self, survey: &Survey, readings: &[Option<ParsedFile>]) -> Index {
+        let mut index = Index::default();
+        for file in readings.iter().flatten() {
+            index
+                .declarations
+                .add(&file.path, &file.declarations.top_level);
+            index
+                .bindings
+                .add(&file.path, &file.imports, &survey.catalogue);
+        }
+        index
+    }
+
+    fn witness(&self, survey: &Survey, index: &Index, reading: &Option<ParsedFile>) -> Witnessed {
+        let mut witnessed = Witnessed::default();
+        if let Some(file) = reading {
+            witness_imports(file, &survey.catalogue, index.surface(), &mut witnessed);
+            witness_references(file, &survey.catalogue, index.surface(), &mut witnessed);
+        }
+        witnessed
+    }
+
+    fn resolve(
+        &self,
+        survey: Survey,
+        _index: Index,
+        readings: Vec<Option<ParsedFile>>,
+        witnesses: Vec<Witnessed>,
+    ) -> SourceStructure {
         let Survey {
             packages,
             requirements,
-            catalogue,
+            catalogue: _,
         } = survey;
-        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
-
-        // A name resolves against the declarations and bindings of every
-        // file, indexed in file order so the first file to state a name
-        // answers for it.
-        let mut index = DeclarationIndex::default();
-        let mut bindings = Bindings::default();
-        for file in &parsed {
-            index.add(&file.path, &file.declarations.top_level);
-            bindings.add(&file.path, &file.imports, &catalogue);
-        }
-        let surface = ModuleSurface {
-            declarations: &index,
-            bindings: &bindings,
-        };
-
-        let mut witnessed = Witnessed::default();
-        for file in &parsed {
-            witness_imports(file, &catalogue, surface, &mut witnessed);
-            witness_references(file, &catalogue, surface, &mut witnessed);
-        }
+        let mut required = Required::default();
         for requirement in &requirements {
-            witnessed.require(requirement, &packages);
+            required.require(requirement, &packages);
         }
-        let mut gaps = packages.shared_name_gaps(&witnessed.shared_names);
-        gaps.extend(witnessed.ambiguity_gaps());
+        let (dependencies, ambiguous_imports): (Vec<_>, Vec<_>) = witnesses
+            .into_iter()
+            .map(|witnessed| (witnessed.dependencies, witnessed.ambiguous_imports))
+            .unzip();
+        let dependencies: BTreeSet<Dependency> = dependencies
+            .into_iter()
+            .flatten()
+            .chain(required.dependencies)
+            .collect();
+        let ambiguous_imports = ambiguous_imports.into_iter().flatten().collect();
+        let mut gaps = packages.shared_name_gaps(&required.shared_names);
+        gaps.extend(ambiguity_gaps(ambiguous_imports));
 
         SourceStructure {
             marks: packages.iter().map(DiscoveredPackage::mark).collect(),
-            declarations: parsed
+            declarations: readings
                 .into_iter()
+                .flatten()
                 .flat_map(|file| file.declarations.declared)
                 .collect(),
-            dependencies: witnessed.dependencies.into_iter().collect(),
+            dependencies: dependencies.into_iter().collect(),
             gaps,
         }
     }

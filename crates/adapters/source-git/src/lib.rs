@@ -67,6 +67,57 @@ impl GitSourceTree {
         })
     }
 
+    /// The version checked out: the commit HEAD names at the moment of
+    /// asking. A tree taken with [`ProjectHistory::tree_at`] at this id, and
+    /// the history walked with [`Self::recent_from`] from it, stay at that
+    /// commit, so a reading, the version it is filed under and the versions
+    /// listed beside it cannot disagree once HEAD moves on.
+    pub fn head(&self) -> Result<VersionId, ProjectHistoryError> {
+        let repo = self.repo.to_thread_local();
+        let head = repo.head_id().map_err(|source| {
+            unreadable_history(UnusableGitData::NoCommit {
+                source: Box::new(source),
+            })
+        })?;
+        version_id(head.detach())
+    }
+
+    /// The versions up to and including `start`, newest first, at most
+    /// `limit` of them, walked along first parents as
+    /// [`ProjectHistory::recent`] walks them from HEAD.
+    ///
+    /// An id that names no version of this project is refused with
+    /// [`ProjectHistoryError::UnknownVersion`].
+    pub fn recent_from(
+        &self,
+        start: &VersionId,
+        limit: NonZeroUsize,
+    ) -> Result<Vec<Version>, ProjectHistoryError> {
+        let repo = self.repo.to_thread_local();
+        let walk = repo
+            .rev_walk(Some(commit_named(&repo, start)?))
+            .first_parent_only()
+            .all()
+            .map_err(unreadable_history)?;
+
+        let mut versions = Vec::with_capacity(limit.get());
+        for step in walk.take(limit.get()) {
+            let step = step.map_err(unreadable_history)?;
+            let commit = step.object().map_err(unreadable_history)?;
+            let message = commit.message_raw().map_err(unreadable_history)?;
+            // A message that is not UTF-8 is refused rather than decoded
+            // lossily: a summary the reader cannot trust is worse than none.
+            let message = message
+                .to_str()
+                .map_err(|_| unreadable_history(UnusableGitData::NonUtf8Message { id: step.id }))?;
+            versions.push(Version {
+                id: version_id(step.id)?,
+                summary: message.lines().next().unwrap_or_default().trim().to_owned(),
+            });
+        }
+        Ok(versions)
+    }
+
     fn commit<'repo>(
         &self,
         repo: &'repo gix::Repository,
@@ -115,47 +166,11 @@ impl SourceTree for GitSourceTree {
 
 impl ProjectHistory for GitSourceTree {
     fn recent(&self, limit: NonZeroUsize) -> Result<Vec<Version>, ProjectHistoryError> {
-        let repo = self.repo.to_thread_local();
-        let head = repo.head_id().map_err(|source| {
-            unreadable_history(UnusableGitData::NoCommit {
-                source: Box::new(source),
-            })
-        })?;
-        let walk = repo
-            .rev_walk(Some(head.detach()))
-            .first_parent_only()
-            .all()
-            .map_err(unreadable_history)?;
-
-        let mut versions = Vec::with_capacity(limit.get());
-        for step in walk.take(limit.get()) {
-            let step = step.map_err(unreadable_history)?;
-            let commit = step.object().map_err(unreadable_history)?;
-            let message = commit.message_raw().map_err(unreadable_history)?;
-            // A message that is not UTF-8 is refused rather than decoded
-            // lossily: a summary the reader cannot trust is worse than none.
-            let message = message
-                .to_str()
-                .map_err(|_| unreadable_history(UnusableGitData::NonUtf8Message { id: step.id }))?;
-            versions.push(Version {
-                id: version_id(step.id)?,
-                summary: message.lines().next().unwrap_or_default().trim().to_owned(),
-            });
-        }
-        Ok(versions)
+        self.recent_from(&self.head()?, limit)
     }
 
     fn tree_at(&self, id: &VersionId) -> Result<Box<dyn SourceTree>, ProjectHistoryError> {
-        let hash = gix::ObjectId::from_hex(id.as_str().as_bytes())
-            .map_err(|_| ProjectHistoryError::UnknownVersion { id: id.clone() })?;
-        // A well-formed hash that names nothing in this repository is still an
-        // unknown version, so the commit is looked up before it is pinned.
-        let commit = self
-            .repo
-            .to_thread_local()
-            .find_commit(hash)
-            .map_err(|_| ProjectHistoryError::UnknownVersion { id: id.clone() })?
-            .id;
+        let commit = commit_named(&self.repo.to_thread_local(), id)?;
         // The repository handle is a cheap, shareable view of the same object
         // database, so a pinned tree costs no reopening.
         Ok(Box::new(Self {
@@ -166,6 +181,17 @@ impl ProjectHistory for GitSourceTree {
     }
 }
 
+/// The commit a version id names. A well-formed hash that names nothing in
+/// this repository is still an unknown version, so the commit is looked up
+/// rather than taken on the hash's word.
+fn commit_named(
+    repo: &gix::Repository,
+    id: &VersionId,
+) -> Result<gix::ObjectId, ProjectHistoryError> {
+    let unknown = || ProjectHistoryError::UnknownVersion { id: id.clone() };
+    let hash = gix::ObjectId::from_hex(id.as_str().as_bytes()).map_err(|_| unknown())?;
+    Ok(repo.find_commit(hash).map_err(|_| unknown())?.id)
+}
 /// What stopped a read crosses the port whole, as the cause of the port's
 /// own refusal: git says which object, which reference or which permission
 /// was in the way, and only the last link of the chain says it.

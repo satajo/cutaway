@@ -292,7 +292,7 @@ impl Comparison {
     }
 
     /// The nearest boundary the picture renders at or above the element,
-    /// climbing the union's containment one level at a time.
+    /// climbing the containment of both versions one level at a time.
     ///
     /// Each level answers with the box that draws one of its elements: the
     /// element's own when rendered, and the box of its folded chain when that
@@ -307,8 +307,9 @@ impl Comparison {
             }
             let mut above = BTreeSet::new();
             for candidate in level {
-                // Visiting each element once ends the climb even if the
-                // union's containment closes into a cycle.
+                // Each version's containment is a forest, but the parents of
+                // both together may close into a cycle; visiting each element
+                // once ends the climb there.
                 if visited.insert(candidate.clone())
                     && let Some(parents) = self.parents.get(&candidate)
                 {

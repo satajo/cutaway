@@ -16,6 +16,7 @@ use cutaway_lenses::{AnsweredBy, Hit, find};
 use eframe::egui;
 use eframe::egui::text::{CCursor, CCursorRange};
 
+use crate::derived::Derived;
 use crate::glyph;
 use crate::label::{self, Step, kind_symbol};
 
@@ -43,9 +44,21 @@ pub(crate) struct Palette {
     /// True for the single frame that opens the palette, which is when the
     /// field takes the keyboard and the old query becomes its selection.
     opening: bool,
+    /// The results, by the scene they were found in and the query they
+    /// answer. A search reads every element, so it runs when the reader
+    /// types or the picture is rebuilt and not on every frame between.
+    found: Derived<(u64, String), Vec<Found>>,
 }
 
 impl Palette {
+    /// The results for the query of the moment, searched for in the graph
+    /// the scene of `generation` is cut from.
+    fn results(&mut self, graph: &ArchitectureGraph, generation: u64) -> &[Found] {
+        let query = &self.query;
+        self.found
+            .of((generation, query.clone()), || results(graph, query))
+    }
+
     /// Whether the palette holds the keyboard. What the shell does with a
     /// bare key depends on it: an open palette answers every one of them.
     pub(crate) fn is_open(&self) -> bool {
@@ -152,10 +165,14 @@ fn commands(ctx: &egui::Context) -> Vec<Command> {
 /// Runs the palette for one frame: the keys that open, move and close it,
 /// and the panel it floats over the canvas while open. Answers with the
 /// hit the reader accepted, and with None every other frame.
+///
+/// `graph` is what the scene of `generation` is cut from: a new scene may
+/// stand on a new graph, so the results are searched again for it.
 pub(crate) fn show(
     ctx: &egui::Context,
     palette: &mut Palette,
     graph: &ArchitectureGraph,
+    generation: u64,
     canvas: egui::Rect,
 ) -> Option<Hit> {
     // Ctrl+F opens the palette wherever the keyboard is, a half-written note
@@ -197,9 +214,17 @@ pub(crate) fn show(
                 .show(ui, |ui| {
                     ui.set_width(WIDTH);
                     field(ui, palette);
-                    let found = results(graph, &palette.query);
-                    move_highlight(palette, &asked, found.len());
-                    rows(ui, palette, &found, asked.contains(&Command::Accept))
+                    let count = palette.results(graph, generation).len();
+                    move_highlight(palette, &asked, count);
+                    let unasked = palette.query.is_empty();
+                    let highlighted = palette.highlighted;
+                    rows(
+                        ui,
+                        unasked,
+                        highlighted,
+                        palette.results(graph, generation),
+                        asked.contains(&Command::Accept),
+                    )
                 })
                 .inner
         });
@@ -262,9 +287,16 @@ fn move_highlight(palette: &mut Palette, asked: &[Command], results: usize) {
 }
 
 /// The results, and the one the reader accepted by key or by click.
-fn rows(ui: &mut egui::Ui, palette: &Palette, found: &[Found], accept: bool) -> Option<Hit> {
+/// `unasked` holds while the query is empty.
+fn rows(
+    ui: &mut egui::Ui,
+    unasked: bool,
+    highlighted: usize,
+    found: &[Found],
+    accept: bool,
+) -> Option<Hit> {
     if found.is_empty() {
-        ui.small(if palette.query.is_empty() {
+        ui.small(if unasked {
             "Type a name."
         } else {
             "No matches."
@@ -272,11 +304,11 @@ fn rows(ui: &mut egui::Ui, palette: &Palette, found: &[Found], accept: bool) -> 
         return None;
     }
     let mut accepted = accept
-        .then(|| found.get(palette.highlighted))
+        .then(|| found.get(highlighted))
         .flatten()
         .map(|result| result.hit.clone());
     for (position, result) in found.iter().enumerate() {
-        if row(ui, result, position == palette.highlighted).clicked() {
+        if row(ui, result, position == highlighted).clicked() {
             accepted = Some(result.hit.clone());
         }
     }
@@ -428,5 +460,53 @@ mod tests {
     #[test]
     fn an_empty_query_offers_nothing() {
         assert!(results(&graph(), "").is_empty());
+    }
+
+    fn offered(
+        palette: &mut Palette,
+        graph: &ArchitectureGraph,
+        generation: u64,
+    ) -> Vec<ElementId> {
+        palette
+            .results(graph, generation)
+            .iter()
+            .map(|found| found.hit.id().clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_results_follow_the_query_as_it_is_typed() {
+        let graph = graph();
+        let mut palette = Palette {
+            query: "SourceTree".to_owned(),
+            ..Palette::default()
+        };
+        assert_eq!(
+            offered(&mut palette, &graph, 1).first(),
+            Some(&id("inspection/ports/source_tree.rs#type:SourceTree"))
+        );
+
+        palette.query = "ports".to_owned();
+        assert_eq!(
+            offered(&mut palette, &graph, 1).first(),
+            Some(&id("inspection/ports"))
+        );
+    }
+
+    #[test]
+    fn the_results_follow_a_new_scene() {
+        let mut palette = Palette {
+            query: "planner".to_owned(),
+            ..Palette::default()
+        };
+        assert!(offered(&mut palette, &graph(), 1).is_empty());
+
+        let mut grown = graph();
+        add(&mut grown, "planner.txt");
+        assert_eq!(
+            offered(&mut palette, &grown, 2),
+            [id("planner.txt")],
+            "a rebuilt scene is searched again"
+        );
     }
 }

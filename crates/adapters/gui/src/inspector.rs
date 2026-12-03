@@ -16,14 +16,16 @@ use cutaway_architecture::{
     ElementName, Relation,
 };
 use cutaway_lenses::{BoundaryView, Cut, Switch};
-use cutaway_planning::{ModificationKind, PlannedKind};
+use cutaway_planning::{ModificationKind, Plan, PlannedKind, ProposedChange};
 use eframe::egui;
 
 use crate::canvas::{self, EdgeStatus};
 use crate::focus::subtree;
 use crate::glyph;
-use crate::label::{self, Labels, kind_name, kind_symbol};
-use crate::{Modifying, Scene, Selection, Session, Standing};
+use crate::label::{self, Labels, Renames, kind_name, kind_symbol};
+use crate::{
+    Modifying, Scene, Selection, Session, Standing, qualified, standing_of, status_of_group,
+};
 
 /// How many rows one list shows before it names the rest. The cap is a
 /// display limit and not a data limit: the count above every list still
@@ -39,30 +41,89 @@ pub(crate) fn show(ui: &mut egui::Ui, session: &mut Session) {
     // everything else and goes on saying it, whatever the reader selects and
     // however far they scroll: the declaration is the only thing standing
     // between a thin picture and a reader taking it for a whole one.
-    let gaps = session.declared_gaps();
-    let partial = !gaps.is_empty();
-    if partial {
-        ui.colored_label(ui.visuals().warn_fg_color, crate::partial_read(&gaps));
+    let declaration = session.declaration();
+    if let Some(declaration) = &declaration {
+        ui.colored_label(ui.visuals().warn_fg_color, declaration.warning.as_str());
         // The warning stands still while everything below it scrolls, and a
         // scrolling line meeting a standing one flush reads as a fault in
         // the painting: the rule between them says the panel is in two
         // parts on purpose.
         ui.separator();
     }
+    let told = session.told();
     egui::ScrollArea::vertical().show(ui, |ui| {
-        match session.selection.clone() {
-            None => nothing_selected(ui, session),
-            Some(Selection::Node(id)) => node(ui, session, &id),
-            Some(Selection::Edge(relation)) => edge(ui, session, &relation),
+        match &*told {
+            Panel::Whole(whole) => nothing_selected(ui, session, whole.as_ref()),
+            Panel::Node(panel) => node(ui, session, panel),
+            Panel::Edge(panel) => edge(ui, session, panel),
+            Panel::Gone => {}
         }
         // The files themselves come last. The panel's first job is what the
         // reader selected, and the line above the scroll already carries the
         // warning; down here the list only answers which files to go and
         // look at.
-        if partial {
-            crate::partial_read_files(ui, "Where the reading stopped short:", &gaps);
+        if let Some(declaration) = &declaration {
+            crate::partial_read_files(ui, "Where the reading stopped short:", declaration);
         }
     });
+}
+
+/// What the panel says, worked out once per selection and scene: every
+/// list it shows and every standing it reads out. A frame only paints it.
+pub(crate) enum Panel {
+    /// Nothing is selected: the picture as a whole, where one stands.
+    Whole(Option<Whole>),
+    Node(NodePanel),
+    Edge(EdgePanel),
+    /// The selection names nothing the picture draws.
+    Gone,
+}
+
+impl Panel {
+    pub(crate) fn of(
+        selection: Option<&Selection>,
+        scene: &Result<Scene, String>,
+        viewed: &ArchitectureGraph,
+        renames: &Renames,
+        plan: &Plan,
+        cut: &Cut,
+    ) -> Self {
+        let Some(selection) = selection else {
+            return Self::Whole(
+                scene
+                    .as_ref()
+                    .ok()
+                    .map(|scene| Whole::of(&scene.view, viewed)),
+            );
+        };
+        let Ok(scene) = scene else {
+            return Self::Gone;
+        };
+        match selection {
+            Selection::Node(id) => {
+                node_panel(scene, viewed, renames, plan, id).map_or(Self::Gone, Self::Node)
+            }
+            Selection::Edge(relation) => Self::Edge(edge_panel(scene, viewed, plan, cut, relation)),
+        }
+    }
+}
+
+/// What the panel says about the picture as a whole.
+pub(crate) struct Whole {
+    boundaries: usize,
+    connections: usize,
+    /// The dependencies with an endpoint no boundary holds.
+    unscoped: Vec<Row>,
+}
+
+impl Whole {
+    fn of(view: &BoundaryView, viewed: &ArchitectureGraph) -> Self {
+        Self {
+            boundaries: view.graph.elements().count(),
+            connections: view.provenance.len(),
+            unscoped: unscoped_rows(view, &Labels::of(viewed)),
+        }
+    }
 }
 
 /// One row of a list: what it says, and what clicking it selects.
@@ -105,28 +166,22 @@ enum Prominence {
     Quiet,
 }
 
-fn nothing_selected(ui: &mut egui::Ui, session: &mut Session) {
+fn nothing_selected(ui: &mut egui::Ui, session: &mut Session, whole: Option<&Whole>) {
     ui.heading("Boundaries");
     let mut chosen = None;
-    if let Ok(Scene { view, .. }) = &session.scene {
+    if let Some(whole) = whole {
         ui.label(format!(
             "{} boundaries, {} connections.",
-            view.graph.elements().count(),
-            view.provenance.len()
+            whole.boundaries, whole.connections
         ));
-        if !view.unscoped.is_empty() {
+        if !whole.unscoped.is_empty() {
             ui.separator();
             ui.label("Outside every boundary:");
             ui.small(format!(
                 "{} dependencies fall outside every boundary.",
-                view.unscoped.len()
+                whole.unscoped.len()
             ));
-            chosen = list(
-                ui,
-                &unscoped_rows(view, &Labels::of(&session.viewed)),
-                Prominence::Quiet,
-            )
-            .or(chosen);
+            chosen = list(ui, &whole.unscoped, Prominence::Quiet).or(chosen);
         }
     }
     if let Some(target) = chosen {
@@ -213,18 +268,16 @@ fn help(ui: &mut egui::Ui) {
     );
 }
 
-fn node(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
-    let Some(panel) = node_panel(session, id) else {
-        return;
-    };
-    ui.heading(panel.heading);
+fn node(ui: &mut egui::Ui, session: &mut Session, panel: &NodePanel) {
+    let id = &panel.id;
+    ui.heading(panel.heading.as_str());
     marks(ui, &panel.element);
     // The id is the element's path through the sources: a reader knows the
     // boundary by it even where two short names read alike.
     ui.small(egui::RichText::new(id.as_str()).monospace());
-    plan_controls(ui, session, id);
-    modify_controls(ui, session, id);
-    opening_controls(ui, session, id);
+    plan_controls(ui, session, id, &panel.plan);
+    modify_controls(ui, session, panel);
+    opening_controls(ui, session, id, panel.deepens);
     note_editor(ui, session);
     add_controls(ui, session, id, panel.element.kind());
     let mut chosen = None;
@@ -259,12 +312,10 @@ fn node(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
     }
 }
 
-fn edge(ui: &mut egui::Ui, session: &mut Session, relation: &Relation) {
-    let Some(panel) = edge_panel(session, relation) else {
-        return;
-    };
-    ui.heading(panel.heading);
-    match session.status_of(relation) {
+fn edge(ui: &mut egui::Ui, session: &mut Session, panel: &EdgePanel) {
+    let relation = &panel.relation;
+    ui.heading(panel.heading.as_str());
+    match panel.status {
         EdgeStatus::Existing => {
             ui.label("Existing dependency.");
             if ui.button("Sever").clicked() {
@@ -331,10 +382,10 @@ pub(crate) fn concrete_dependencies(ui: &mut egui::Ui, rows: &[Row]) -> Option<S
 /// below one names the boundary that takes it and restores that boundary
 /// instead of itself: the entry the plan carries sits at the root of the
 /// subtree, and that is what a restore withdraws.
-fn plan_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
+fn plan_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId, plan: &PlanLine) {
     ui.separator();
-    match session.standing(id) {
-        Standing::Existing => {
+    match plan {
+        PlanLine::Existing => {
             if ui
                 .button("Plan removal")
                 .on_hover_text(
@@ -346,30 +397,68 @@ fn plan_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
                 session.plan_removal(id);
             }
         }
-        Standing::Removed { root } => {
-            let line = if root == *id {
-                "Planned for removal.".to_owned()
-            } else {
-                format!(
-                    "Planned for removal: goes with {}.",
-                    session.qualified(&root)
-                )
-            };
-            ui.colored_label(canvas::SEVERED, line);
+        PlanLine::Removed { root, line } => {
+            ui.colored_label(canvas::SEVERED, line.as_str());
             if ui.button("Restore").clicked() {
-                session.restore_element(&root);
+                session.restore_element(root);
             }
         }
-        Standing::Added => {
+        PlanLine::Added { erase } => {
             ui.colored_label(canvas::DRAWN, "Planned addition.");
-            let inside = session.planned_inside(id);
-            let erase = if inside == 0 {
-                "Erase".to_owned()
-            } else {
-                format!("Erase (takes {inside} inside)")
-            };
-            if ui.button(erase).clicked() {
+            if ui.button(erase.as_str()).clicked() {
                 session.erase_element(id);
+            }
+        }
+    }
+}
+
+/// What the plan does to a box, as the panel reads it out.
+enum PlanLine {
+    /// The architecture holds it and the plan leaves it alone.
+    Existing,
+    /// Planned for removal by the entry on `root`: the box itself, or the
+    /// boundary above it the line names.
+    Removed { root: ElementId, line: String },
+    /// The box exists only in the plan. Erasing it erases every planned
+    /// element inside it too, and the button says how many beforehand.
+    Added { erase: String },
+}
+
+impl PlanLine {
+    fn of(
+        scene: &Scene,
+        viewed: &ArchitectureGraph,
+        renames: &Renames,
+        plan: &Plan,
+        id: &ElementId,
+    ) -> Self {
+        match standing_of(plan, viewed, id) {
+            Standing::Existing => Self::Existing,
+            Standing::Removed { root } => {
+                let line = if root == *id {
+                    "Planned for removal.".to_owned()
+                } else {
+                    format!(
+                        "Planned for removal: goes with {}.",
+                        qualified(Some(scene), viewed, renames, &root)
+                    )
+                };
+                Self::Removed { root, line }
+            }
+            Standing::Added => {
+                let inside = plan
+                    .planned_addition_of_element(id, viewed)
+                    .iter()
+                    .filter(|change| matches!(change, ProposedChange::AddElement(_)))
+                    .count()
+                    .saturating_sub(1);
+                Self::Added {
+                    erase: if inside == 0 {
+                        "Erase".to_owned()
+                    } else {
+                        format!("Erase (takes {inside} inside)")
+                    },
+                }
             }
         }
     }
@@ -384,27 +473,21 @@ fn plan_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
 /// planned reads back whatever the element's standing became, so a reader
 /// who marks a modified boundary for removal still sees - and can withdraw -
 /// what they stated before.
-fn modify_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
-    let subject = id.clone();
-    let planned = session.plan.modification_of(&subject).map(|modification| {
-        planned_modification(
-            &modification.kind,
-            &Labels::renaming(&session.viewed, &session.renames),
-        )
-    });
-    if let Some(line) = planned {
+fn modify_controls(ui: &mut egui::Ui, session: &mut Session, panel: &NodePanel) {
+    let id = &panel.id;
+    if let Some(line) = &panel.modification {
         ui.separator();
-        ui.colored_label(canvas::MODIFIED, line);
+        ui.colored_label(canvas::MODIFIED, line.as_str());
         if ui
             .button("Discard")
             .on_hover_text("Leave this element exactly as the sources have it.")
             .clicked()
         {
-            session.discard_modification(&subject);
+            session.discard_modification(id);
         }
         return;
     }
-    if !matches!(session.standing(id), Standing::Existing) {
+    if !matches!(panel.plan, PlanLine::Existing) {
         return;
     }
     ui.separator();
@@ -565,7 +648,11 @@ fn add_controls(ui: &mut egui::Ui, session: &mut Session, parent: &ElementId, ki
 /// Scoping the picture to the boundary stands beside them: it is the other
 /// way of reading one boundary closely, and the only way of reading a
 /// partner standing closed at the border of a scope.
-fn opening_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
+///
+/// `deepens` says whether opening the boundary and everything beneath it
+/// would show more, which walks everything the boundary holds, so the panel
+/// works it out once per selection and scene.
+fn opening_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId, deepens: bool) {
     let Ok(Scene { view, .. }) = &session.scene else {
         return;
     };
@@ -575,7 +662,6 @@ fn opening_controls(ui: &mut egui::Ui, session: &mut Session, id: &ElementId) {
     let stub = view.stubs.contains(id);
     let open = view.open.contains(id);
     let openable = view.openable.contains(id);
-    let deepens = can_deepen(view, id);
     let line = if stub {
         "Stands whole at the border of the focus.".to_owned()
     } else {
@@ -766,62 +852,90 @@ fn run(written: &mut egui::text::LayoutJob, text: &str, font: &egui::FontId, col
 }
 
 /// What the panel says about a selected boundary.
-struct NodePanel {
+pub(crate) struct NodePanel {
+    id: ElementId,
     heading: String,
     /// The box as the view draws it: its kind decides what may be planned
     /// inside it, and its marks are the ones switched on.
     element: Element,
+    plan: PlanLine,
+    /// What the plan states about the box staying where it is, in one line;
+    /// None where it states nothing.
+    modification: Option<String>,
+    /// Whether opening the box and everything beneath it would show more.
+    deepens: bool,
     contents: Vec<Row>,
     connections: Connections,
 }
 
-fn node_panel(session: &Session, id: &ElementId) -> Option<NodePanel> {
-    let Ok(Scene { view, .. }) = &session.scene else {
-        return None;
-    };
+fn node_panel(
+    scene: &Scene,
+    viewed: &ArchitectureGraph,
+    renames: &Renames,
+    plan: &Plan,
+    id: &ElementId,
+) -> Option<NodePanel> {
+    let view = &scene.view;
     // The heading is where a reader reads what a boundary is called, so a
     // renamed one says what it becomes right there.
-    let labels = Labels::renaming(&view.graph, &session.renames);
+    let labels = Labels::renaming(&view.graph, renames);
     let element = view.graph.element(id)?;
     Some(NodePanel {
+        id: id.clone(),
         heading: format!("{} {}", kind_symbol(element.kind()), labels.qualified(id)),
         element: element.clone(),
+        plan: PlanLine::of(scene, viewed, renames, plan, id),
+        modification: plan.modification_of(id).map(|modification| {
+            planned_modification(&modification.kind, &Labels::renaming(viewed, renames))
+        }),
+        deepens: can_deepen(view, id),
         contents: contents_rows(&view.graph, &labels, id),
         connections: connection_rows(view, &labels, id),
     })
 }
 
 /// What the panel says about a selected connection.
-struct EdgePanel {
+pub(crate) struct EdgePanel {
+    relation: Relation,
     heading: String,
+    status: EdgeStatus,
     provenance: Vec<Row>,
 }
 
-fn edge_panel(session: &Session, relation: &Relation) -> Option<EdgePanel> {
-    let Ok(Scene { view, .. }) = &session.scene else {
-        return None;
-    };
+fn edge_panel(
+    scene: &Scene,
+    viewed: &ArchitectureGraph,
+    plan: &Plan,
+    cut: &Cut,
+    relation: &Relation,
+) -> EdgePanel {
+    let view = &scene.view;
     let labels = Labels::of(&view.graph);
-    Some(EdgePanel {
+    EdgePanel {
+        relation: relation.clone(),
         heading: format!(
             "{} {} {}",
             labels.qualified(&relation.from),
             glyph::OUTWARD,
             labels.qualified(&relation.to)
         ),
+        // How the plan stands toward the connection derives from the
+        // concrete dependencies behind it rather than from its own name:
+        // the name changes with every cut, the dependencies do not.
+        status: status_of_group(plan, &view.concrete_behind(relation)),
         provenance: provenance_rows(
             view,
-            &session.viewed,
-            &Labels::of(&session.viewed),
+            viewed,
+            &Labels::of(viewed),
             relation,
-            &session.cut,
-            |dependency| planned(&session.plan, dependency),
+            cut,
+            |dependency| planned(plan, dependency),
         ),
-    })
+    }
 }
 
 /// What the plan does to one concrete dependency, as its row says it.
-fn planned(plan: &cutaway_planning::Plan, dependency: &Relation) -> Fate {
+fn planned(plan: &Plan, dependency: &Relation) -> Fate {
     let word = if plan.plans_removal_of(dependency) {
         Some("severed")
     } else if plan.plans_addition_of(dependency) {
@@ -1075,7 +1189,7 @@ mod tests {
     use cutaway_lenses::{Cut, ResultKind, Switch, boundary_view};
 
     use super::*;
-    use crate::fixture::{add, analyzer, depend, depends, graph_of, id};
+    use crate::fixture::{Nowhere, add, analyzer, depend, depends, graph_of, id};
 
     fn relate(graph: &mut ArchitectureGraph, from: &str, to: &str, kind: RelationKind) {
         graph
@@ -1635,6 +1749,74 @@ mod tests {
             ),
             "Planned merge into b/."
         );
+    }
+
+    /// A session over [`graph`] with an empty plan, every directory closed.
+    fn session() -> Session {
+        Session::open(graph(), Vec::new(), &Plan::new(), Box::new(Nowhere))
+    }
+
+    /// The rows the panel lists behind the selected connection.
+    fn listed_behind(session: &mut Session) -> Vec<String> {
+        match &*session.told() {
+            Panel::Edge(panel) => texts(&panel.provenance),
+            _ => panic!("a connection stands selected"),
+        }
+    }
+
+    #[test]
+    fn the_rows_of_a_selected_connection_follow_an_edit_of_the_plan() {
+        let mut session = session();
+        let connection = depends("a", "b");
+        session.select(Some(Selection::Edge(connection.clone())));
+        assert!(
+            listed_behind(&mut session)
+                .iter()
+                .all(|row| !row.starts_with("(severed)"))
+        );
+
+        session.sever(&connection);
+
+        assert!(
+            listed_behind(&mut session)
+                .iter()
+                .all(|row| row.starts_with("(severed)")),
+            "the rows say what the plan says the moment the plan says it"
+        );
+    }
+
+    #[test]
+    fn the_standing_of_a_selected_box_follows_an_edit_of_the_plan() {
+        let mut session = session();
+        session.select(Some(Selection::Node(id("a"))));
+        let standing = |session: &mut Session| match &*session.told() {
+            Panel::Node(panel) => matches!(panel.plan, PlanLine::Removed { .. }),
+            _ => panic!("a box stands selected"),
+        };
+        assert!(!standing(&mut session));
+
+        session.plan_removal(&id("a"));
+
+        assert!(
+            standing(&mut session),
+            "the box reads as planned for removal"
+        );
+    }
+
+    #[test]
+    fn the_panel_follows_the_selection() {
+        let mut session = session();
+        let selected = |session: &mut Session| match &*session.told() {
+            Panel::Node(panel) => Some(panel.id.clone()),
+            _ => None,
+        };
+        assert_eq!(selected(&mut session), None, "nothing is selected yet");
+
+        session.select(Some(Selection::Node(id("a"))));
+        assert_eq!(selected(&mut session), Some(id("a")));
+
+        session.select(Some(Selection::Node(id("b"))));
+        assert_eq!(selected(&mut session), Some(id("b")));
     }
 
     #[test]

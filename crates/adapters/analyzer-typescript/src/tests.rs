@@ -4,6 +4,7 @@ use cutaway_architecture::{
     AnalyzerName, ArchitectureGraph, Colour, DeclarationKind, DependencyKind, DependencyOrigin,
     ElementId, ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
+use cutaway_inspection::ports::progress::Unobserved;
 use cutaway_inspection::ports::source_analyzer::{
     AnalysisGap, DeclarationRef, DeclaredEnd, Dependency, DependencyEnd, DependencyStart,
     GapReason, OtherManifests, SourceStructure,
@@ -27,6 +28,7 @@ fn sources(files: &[(&str, &str)]) -> Vec<SourceFile> {
 
 fn analyze(files: &[(&str, &str)]) -> SourceStructure {
     cutaway_inspection::analyze(&TypeScriptSourceAnalyzer, &sources(files))
+        .expect("the machine starts threads")
 }
 
 /// Everywhere the analyzer could not read what the sources hold.
@@ -50,7 +52,12 @@ impl SourceTree for Fixture {
 /// on a result naming anything the tree does not hold, so every test going
 /// through here also proves the analyzer names only what exists.
 fn inspection(files: &[(&str, &str)]) -> Inspection {
-    inspect(&Fixture(sources(files)), &[&TypeScriptSourceAnalyzer]).expect("the sources inspect")
+    inspect(
+        &Fixture(sources(files)),
+        &[&TypeScriptSourceAnalyzer],
+        &Unobserved,
+    )
+    .expect("the sources inspect")
 }
 
 fn inspected(files: &[(&str, &str)]) -> ArchitectureGraph {

@@ -118,7 +118,7 @@ pub enum Standing {
 
 /// Every name a file binds at its top level, what it stands for there, and
 /// which declaration speaks for each part of the file.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct TopLevel {
     standings: BTreeMap<String, Standing>,
     speakers: Speakers,
@@ -159,7 +159,7 @@ impl TopLevel {
 
 /// Which declaration speaks for each part of a file: the definitions of the
 /// declarations, as disjoint byte ranges in source order.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Speakers(Vec<(Range<usize>, OwnDeclaration)>);
 
 impl Speakers {

@@ -4,6 +4,7 @@ use cutaway_architecture::{
     AnalyzerName, Colour, DeclarationKind, DependencyKind, DependencyOrigin, ElementId,
     ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
+use cutaway_inspection::ports::progress::Unobserved;
 use cutaway_inspection::ports::source_analyzer::{AnalysisGap, DeclarationRef, GapReason};
 use cutaway_inspection::ports::source_tree::{
     DirectoryPath, ProjectName, SourceFile, SourcePath, SourceTree, SourceTreeError,
@@ -38,16 +39,23 @@ impl SourceTree for Fixture {
 /// on a result naming anything the tree does not hold, so every test going
 /// through here also proves the analyzer names only what exists.
 fn inspection(files: &[(&str, &str)]) -> Inspection {
-    inspect(&Fixture(sources(files)), &[&BazelSourceAnalyzer]).expect("the sources inspect")
+    inspect(
+        &Fixture(sources(files)),
+        &[&BazelSourceAnalyzer],
+        &Unobserved,
+    )
+    .expect("the sources inspect")
 }
 
 fn inspection_of(files: Vec<SourceFile>) -> Inspection {
-    inspect(&Fixture(files), &[&BazelSourceAnalyzer]).expect("the sources inspect")
+    inspect(&Fixture(files), &[&BazelSourceAnalyzer], &Unobserved).expect("the sources inspect")
 }
 
 /// Everywhere the analyzer could not read what the sources hold.
 fn gaps(files: &[SourceFile]) -> Vec<AnalysisGap> {
-    analyze(&BazelSourceAnalyzer, files).gaps
+    analyze(&BazelSourceAnalyzer, files)
+        .expect("the machine starts threads")
+        .gaps
 }
 
 fn path(text: &str) -> SourcePath {
@@ -181,7 +189,8 @@ const LIB: (&str, &str) = ("lib/BUILD", "cc_library(name = \"lib\")\n");
 #[test]
 fn a_tree_holding_nothing_the_analyzer_reads_yields_nothing() {
     let files = [("README.md", "# fixture\n"), ("docs/notes.txt", "notes\n")];
-    let tree_alone = inspect(&Fixture(sources(&files)), &[]).expect("the sources inspect");
+    let tree_alone =
+        inspect(&Fixture(sources(&files)), &[], &Unobserved).expect("the sources inspect");
 
     let inspection = inspection(&files);
 
@@ -563,7 +572,8 @@ fn the_same_package_named_twice_is_one_dependency() {
         ),
     ];
 
-    let structure = analyze(&BazelSourceAnalyzer, &sources(&files));
+    let structure =
+        analyze(&BazelSourceAnalyzer, &sources(&files)).expect("the machine starts threads");
 
     assert_eq!(structure.dependencies.len(), 1, "{structure:?}");
     assert_eq!(
@@ -2053,7 +2063,8 @@ fn the_same_load_read_twice_is_one_dependency() {
              load(\"//tools:defs.bzl\", run = \"service\")\n",
             ),
         ]),
-    );
+    )
+    .expect("the machine starts threads");
 
     assert_eq!(structure.dependencies.len(), 1, "{structure:?}");
 }
@@ -2823,7 +2834,8 @@ fn the_same_use_read_twice_is_one_dependency() {
     let structure = analyze(
         &BazelSourceAnalyzer,
         &sources(&[WORKSPACE_ROOT, TOOLS, HELPERS, (macros, &contents)]),
-    );
+    )
+    .expect("the machine starts threads");
 
     assert_eq!(
         structure.dependencies.len(),

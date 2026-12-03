@@ -103,8 +103,8 @@ pub struct ModuleCatalog {
     packages: Vec<DiscoveredPackage>,
     modules: Vec<Module>,
     by_path: BTreeMap<SourcePath, usize>,
-    /// (package index, module path) -> module index, for `src/` trees.
-    by_segments: BTreeMap<(usize, Vec<String>), usize>,
+    /// package index -> module path -> module index, for `src/` trees.
+    by_segments: BTreeMap<usize, BTreeMap<Vec<String>, usize>>,
     /// The name code writes to reach a package -> every package of the
     /// project answering to it, in the order of the discovered packages.
     packages_by_import_name: BTreeMap<String, Vec<usize>>,
@@ -214,7 +214,11 @@ impl ModuleCatalog {
                 }
                 continue;
             };
-            self.by_segments.insert(module_path, only);
+            let (package, segments) = module_path;
+            self.by_segments
+                .entry(package)
+                .or_default()
+                .insert(segments, only);
         }
         gaps
     }
@@ -226,6 +230,11 @@ impl ModuleCatalog {
 
     pub fn module_of(&self, path: &SourcePath) -> Option<&Module> {
         self.by_path.get(path).map(|index| &self.modules[*index])
+    }
+
+    /// The module the `src/` tree of a package holds at a module path.
+    fn module_at(&self, package: usize, segments: &[String]) -> Option<usize> {
+        self.by_segments.get(&package)?.get(segments).copied()
     }
 
     /// Resolves one path from `module` to the most specific thing in the
@@ -257,7 +266,7 @@ impl ModuleCatalog {
             "crate" => {
                 let package = module.package?;
                 let start = match &module.segments {
-                    Some(_) => self.by_segments.get(&(package, Vec::new())).copied()?,
+                    Some(_) => self.module_at(package, &[])?,
                     None => self.by_path[&module.path],
                 };
                 Some(self.descend(start, &segments[1..], surface, followed))
@@ -280,8 +289,8 @@ impl ModuleCatalog {
                 }
                 let mut prefix = own[..own.len() - supers].to_vec();
                 let start = loop {
-                    if let Some(index) = self.by_segments.get(&(package, prefix.clone())) {
-                        break *index;
+                    if let Some(index) = self.module_at(package, &prefix) {
+                        break index;
                     }
                     if prefix.is_empty() {
                         return None;
@@ -320,7 +329,7 @@ impl ModuleCatalog {
         surface: ModuleSurface<'_>,
         followed: &mut FollowedHops,
     ) -> Resolution {
-        if let Some(root) = self.by_segments.get(&(package, Vec::new())).copied() {
+        if let Some(root) = self.module_at(package, &[]) {
             self.descend(root, rest, surface, followed)
         } else {
             Resolution {
@@ -356,9 +365,9 @@ impl ModuleCatalog {
                     break;
                 }
                 prefix.push(segment.clone());
-                match self.by_segments.get(&(package, prefix.clone())) {
+                match self.module_at(package, &prefix) {
                     Some(next) => {
-                        current = *next;
+                        current = next;
                         consumed += 1;
                     }
                     None => break,

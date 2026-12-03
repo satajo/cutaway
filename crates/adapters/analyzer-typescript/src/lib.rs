@@ -88,8 +88,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cutaway_architecture::{AnalyzerName, PackageName};
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, DeclaredEnd, Dependency, DependencyEnd, DependencyStart, DirectoryMark,
-    FileReading, GapReason, SourceAnalyzer, SourceStructure, Surveyed,
+    AnalysisGap, Declaration, DeclarationRef, DeclaredEnd, Dependency, DependencyEnd,
+    DependencyStart, DirectoryMark, FileReading, GapReason, SourceAnalyzer, SourceStructure,
+    Surveyed,
 };
 use cutaway_inspection::ports::source_tree::{SourceFile, SourcePath};
 
@@ -116,6 +117,8 @@ pub struct ParsedFile {
     surface: FileSurface,
     /// The public methods the file's exported classes declare.
     nested: Vec<NestedDeclaration>,
+    /// Each declaration of `nested` -> the declaration it lies in.
+    enclosing: BTreeMap<DeclarationRef, DeclarationRef>,
     imports: Vec<Import>,
     /// The names the file writes outside its import statements.
     references: Vec<Reference>,
@@ -124,6 +127,23 @@ pub struct ParsedFile {
 }
 
 impl ParsedFile {
+    /// What of this file stands in the picture: what it exports and the
+    /// public methods of its exported classes; unexported declarations are
+    /// its internals. One file may bind the same name twice; the first
+    /// binding in source order answers, as the declaration index does.
+    fn stated_declarations(&self) -> Vec<Declaration> {
+        let mut stated = BTreeSet::new();
+        self.surface
+            .declarations
+            .iter()
+            .filter(|declaration| declaration.exported)
+            .map(|declaration| &declaration.stated)
+            .chain(self.nested.iter().map(|declaration| &declaration.stated))
+            .filter(|declaration| stated.insert(declaration.reference()))
+            .cloned()
+            .collect()
+    }
+
     /// Whether a dependency of `from` on `to` only restates where one of
     /// them stands in this file: something on itself, a declaration on its
     /// file or on a declaration around it, or the other way round.
@@ -157,23 +177,35 @@ impl ParsedFile {
         if declaration.file != self.path {
             return None;
         }
-        Some(
-            match self
-                .nested
-                .iter()
-                .find(|nested| nested.stated.reference() == *declaration)
-                .and_then(|nested| nested.stated.enclosing_reference())
-            {
-                Some(enclosing) => DependencyEnd::Declaration(enclosing),
-                None => DependencyEnd::File(self.path.clone()),
-            },
-        )
+        Some(match self.enclosing.get(declaration) {
+            Some(enclosing) => DependencyEnd::Declaration(enclosing.clone()),
+            None => DependencyEnd::File(self.path.clone()),
+        })
     }
 }
 
-/// What the files witness about each other across the whole project.
+/// The declarations and re-exports of every file, which names resolve
+/// against.
 #[derive(Default)]
-struct Witnessed {
+pub struct Index {
+    declarations: DeclarationIndex,
+    reexports: ReexportTable,
+}
+
+impl Index {
+    fn surface(&self) -> ModuleSurface<'_> {
+        ModuleSurface {
+            declarations: &self.declarations,
+            reexports: &self.reexports,
+        }
+    }
+}
+
+/// What one file's sources, or the manifests, witness: the dependencies
+/// drawn, and the package names they went through that two packages or more
+/// share.
+#[derive(Default)]
+pub struct Witnessed {
     dependencies: BTreeSet<Dependency>,
     /// The package names two packages or more share that an import or a
     /// manifest entry names.
@@ -209,6 +241,8 @@ impl SourceAnalyzer for TypeScriptSourceAnalyzer {
     type Survey = Survey;
     /// Nothing for a file that is not UTF-8.
     type Reading = Option<ParsedFile>;
+    type Index = Index;
+    type Witness = Witnessed;
 
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("TypeScript").expect("the analyzer name is not empty")
@@ -255,6 +289,13 @@ impl SourceAnalyzer for TypeScriptSourceAnalyzer {
             reading: Some(ParsedFile {
                 path: file.path.clone(),
                 attributions: Attributions::of(&surface.declarations, &nested),
+                enclosing: nested
+                    .iter()
+                    .filter_map(|declaration| {
+                        let enclosing = declaration.stated.enclosing_reference()?;
+                        Some((declaration.stated.reference(), enclosing))
+                    })
+                    .collect(),
                 surface,
                 nested,
                 imports: imports::declared(root, text),
@@ -264,59 +305,58 @@ impl SourceAnalyzer for TypeScriptSourceAnalyzer {
         }
     }
 
-    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
+    /// A name resolves against the declarations and re-exports of every
+    /// file, indexed in file order so the first file to state a name answers
+    /// for it.
+    fn index(&self, _survey: &Survey, readings: &[Option<ParsedFile>]) -> Index {
+        let mut index = Index::default();
+        for file in readings.iter().flatten() {
+            index.declarations.add(&file.path, &file.surface);
+            index.reexports.add(&file.path, &file.imports);
+        }
+        index
+    }
+
+    fn witness(&self, survey: &Survey, index: &Index, reading: &Option<ParsedFile>) -> Witnessed {
+        reading.as_ref().map_or_else(Witnessed::default, |file| {
+            witness_dependencies(file, &survey.catalog, index.surface())
+        })
+    }
+
+    fn resolve(
+        &self,
+        survey: Survey,
+        _index: Index,
+        readings: Vec<Option<ParsedFile>>,
+        witnesses: Vec<Witnessed>,
+    ) -> SourceStructure {
         let Survey {
             marks,
             requirements,
             catalog,
         } = survey;
-        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
-
-        // A name resolves against the declarations and re-exports of every
-        // file, indexed in file order so the first file to state a name
-        // answers for it.
-        let mut declaration_index = DeclarationIndex::default();
-        let mut reexports = ReexportTable::default();
-        for file in &parsed {
-            declaration_index.add(&file.path, &file.surface);
-            reexports.add(&file.path, &file.imports);
-        }
-        let surface = ModuleSurface {
-            declarations: &declaration_index,
-            reexports: &reexports,
-        };
-
-        let mut declarations = Vec::new();
-        let mut stated = BTreeSet::new();
-        let mut witnessed = Witnessed::default();
-        for file in &parsed {
-            // Only what the file exports stands in the picture; unexported
-            // declarations are its internals. One file may bind the same
-            // name twice; the first binding in source order answers, as the
-            // declaration index does.
-            let exported = file
-                .surface
-                .declarations
-                .iter()
-                .filter(|declaration| declaration.exported)
-                .map(|declaration| &declaration.stated)
-                .chain(file.nested.iter().map(|declaration| &declaration.stated));
-            for declaration in exported {
-                if stated.insert(declaration.reference()) {
-                    declarations.push(declaration.clone());
-                }
-            }
-            witness_dependencies(file, &catalog, surface, &mut witnessed);
-        }
+        let declarations = readings
+            .iter()
+            .flatten()
+            .flat_map(ParsedFile::stated_declarations)
+            .collect();
+        let mut manifests = Witnessed::default();
         for requirement in &requirements {
-            witnessed.require(requirement, &catalog);
+            manifests.require(requirement, &catalog);
         }
+        let (dependencies, shared_names): (Vec<_>, Vec<_>) = witnesses
+            .into_iter()
+            .chain([manifests])
+            .map(|witnessed| (witnessed.dependencies, witnessed.shared_names))
+            .unzip();
+        let dependencies: BTreeSet<Dependency> = dependencies.into_iter().flatten().collect();
+        let shared_names: BTreeSet<PackageName> = shared_names.into_iter().flatten().collect();
 
         SourceStructure {
             marks,
             declarations,
-            dependencies: witnessed.dependencies.into_iter().collect(),
-            gaps: catalog.shared_name_gaps(&witnessed.shared_names),
+            dependencies: dependencies.into_iter().collect(),
+            gaps: catalog.shared_name_gaps(&shared_names),
         }
     }
 }
@@ -328,8 +368,8 @@ fn witness_dependencies(
     file: &ParsedFile,
     catalog: &ModuleCatalog,
     surface: ModuleSurface<'_>,
-    witnessed: &mut Witnessed,
-) {
+) -> Witnessed {
+    let mut witnessed = Witnessed::default();
     let the_file = || DependencyStart::File(file.path.clone());
 
     // What the file's imports leave behind for the rest of it: a namespace
@@ -388,6 +428,7 @@ fn witness_dependencies(
             .map_or_else(the_file, DependencyStart::Declaration);
         witnessed.depend(file, from, to);
     }
+    witnessed
 }
 
 /// Where one written name leads. A qualified name reads against the namespace

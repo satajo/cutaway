@@ -231,13 +231,14 @@ pub struct IndexedDeclaration {
 /// included. A name bound as a class and as a function answers with the
 /// first binding in source order.
 #[derive(Debug, Default)]
-pub struct DeclarationIndex(BTreeMap<(SourcePath, Identifier), IndexedDeclaration>);
+pub struct DeclarationIndex(BTreeMap<SourcePath, BTreeMap<Identifier, IndexedDeclaration>>);
 
 impl DeclarationIndex {
     pub fn add(&mut self, path: &SourcePath, top_level: &[TopLevel]) {
+        let by_name = self.0.entry(path.clone()).or_default();
         for declaration in top_level {
-            self.0
-                .entry((path.clone(), declaration.name.clone()))
+            by_name
+                .entry(declaration.name.clone())
                 .or_insert_with(|| IndexedDeclaration {
                     reference: declaration.reference.clone(),
                     public: !declaration.name.is_private(),
@@ -246,6 +247,6 @@ impl DeclarationIndex {
     }
 
     pub fn declaration(&self, path: &SourcePath, name: &Identifier) -> Option<&IndexedDeclaration> {
-        self.0.get(&(path.clone(), name.clone()))
+        self.0.get(path)?.get(name)
     }
 }

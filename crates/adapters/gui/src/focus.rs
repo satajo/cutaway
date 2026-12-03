@@ -53,17 +53,19 @@ pub(crate) enum Selected<'a> {
     Edge(&'a Relation),
 }
 
-/// The strengths one selection produces, and the way its lit edges run.
-pub(crate) struct Focus<'a> {
-    subjects: BTreeSet<&'a ElementId>,
-    context: BTreeSet<&'a ElementId>,
+/// The strengths one selection produces, and the way its lit edges run. It
+/// holds its answers itself rather than borrowing the view, so it is worked
+/// out once per selection and scene and read by every frame in between.
+pub(crate) struct Focus {
+    subjects: BTreeSet<ElementId>,
+    context: BTreeSet<ElementId>,
     /// Every lit edge. A selected boundary also says which way each of them
     /// runs about it; a selected connection is a single edge and stands for
     /// no boundary, so it says nothing.
-    lit: BTreeMap<&'a Relation, Option<Direction>>,
+    lit: BTreeMap<Relation, Option<Direction>>,
 }
 
-impl Focus<'_> {
+impl Focus {
     pub(crate) fn element(&self, id: &ElementId) -> Strength {
         if self.subjects.contains(id) {
             Strength::Focused
@@ -95,7 +97,7 @@ pub(crate) fn focus_of<'a>(
     view: &'a ArchitectureGraph,
     edges: impl IntoIterator<Item = &'a Relation>,
     selected: Selected<'a>,
-) -> Focus<'a> {
+) -> Focus {
     let mut subjects = BTreeSet::new();
     let mut lit = BTreeMap::new();
     match selected {
@@ -126,9 +128,12 @@ pub(crate) fn focus_of<'a>(
     }
     let context = context_of(view, &subjects);
     Focus {
-        subjects,
-        context,
-        lit,
+        subjects: subjects.into_iter().cloned().collect(),
+        context: context.into_iter().cloned().collect(),
+        lit: lit
+            .into_iter()
+            .map(|(edge, direction)| (edge.clone(), direction))
+            .collect(),
     }
 }
 

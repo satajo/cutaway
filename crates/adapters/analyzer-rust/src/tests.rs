@@ -4,6 +4,7 @@ use cutaway_architecture::{
     AnalyzerName, ArchitectureGraph, Colour, DeclarationKind, DependencyKind, DependencyOrigin,
     ElementId, ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
+use cutaway_inspection::ports::progress::Unobserved;
 use cutaway_inspection::ports::source_analyzer::{
     DeclarationRef, GapReason, OtherManifests, SourceAnalyzer,
 };
@@ -40,7 +41,12 @@ impl SourceTree for Fixture {
 /// on a result naming anything the tree does not hold, and so does every
 /// test reading through here.
 fn inspection(files: &[(&str, &str)]) -> Inspection {
-    inspect(&Fixture(sources(files)), &[&RustSourceAnalyzer]).expect("the sources inspect")
+    inspect(
+        &Fixture(sources(files)),
+        &[&RustSourceAnalyzer],
+        &Unobserved,
+    )
+    .expect("the sources inspect")
 }
 
 fn inspected(files: &[(&str, &str)]) -> ArchitectureGraph {
@@ -1561,7 +1567,7 @@ fn a_file_that_is_not_utf8_stands_as_a_plain_file_and_a_gap() {
         path: file("crates/b/src/junk.rs"),
         contents: vec![0xff, 0xfe],
     });
-    let inspection = inspect(&Fixture(files), &[&RustSourceAnalyzer]).unwrap();
+    let inspection = inspect(&Fixture(files), &[&RustSourceAnalyzer], &Unobserved).unwrap();
 
     assert!(
         inspection

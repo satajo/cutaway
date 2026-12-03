@@ -9,20 +9,24 @@
 //! marks on directories, declarations inside files, and dependencies - and
 //! every addition carries the analyzer's name.
 //!
-//! An analyzer states three parts and the core runs them ([`analyze`]): a
+//! An analyzer states five parts and the core runs them ([`analyze`]): a
 //! survey of all files, which also says which files the analyzer reads; the
-//! reading of each such file on its own; and the resolution of the survey
-//! and every reading into marks, declarations and dependencies. The core
-//! owns the loop over the files.
+//! reading of each such file on its own; an index of what the readings say
+//! across each other; the witness of each reading on its own against the
+//! survey and the index; and the resolution of all of it into marks,
+//! declarations and dependencies. The core owns the loops over the files
+//! and reads and witnesses them on every core of the machine, telling a
+//! [`ports::progress::ProgressObserver`] how far it has come.
 //!
-//! Analysis never fails: what an analyzer cannot read is a gap it declares,
-//! and the gaps come out beside the graph. Adapters implement the ports;
-//! this crate performs no I/O itself and names no concrete technology.
+//! Analysis never fails on what the sources hold: what an analyzer cannot
+//! read is a gap it declares, and the gaps come out beside the graph.
+//! Adapters implement the ports; this crate performs no I/O itself and
+//! names no concrete technology.
 
 mod analysis;
 mod inspector;
 pub mod ports;
 mod tree;
 
-pub use analysis::analyze;
+pub use analysis::{READING_STACK_SIZE, WorkerUnavailable, analyze};
 pub use inspector::{DeclaredGap, Inspection, InspectionError, Missing, inspect};

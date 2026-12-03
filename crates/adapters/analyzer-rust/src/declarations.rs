@@ -48,18 +48,25 @@ impl Method {
 #[derive(Debug)]
 pub struct FileDeclarations {
     pub path: SourcePath,
-    pub top_level: Vec<TopLevel>,
-    pub methods: Vec<Method>,
+    top_level: Vec<TopLevel>,
+    methods: Vec<Method>,
+    /// The qualified name of every method -> the type holding it.
+    holders: BTreeMap<ElementName, ElementName>,
 }
 
 impl FileDeclarations {
     pub fn read(root: tree_sitter::Node<'_>, text: &str, path: &SourcePath) -> Self {
         let top_level = top_level(root, text);
         let methods = methods(root, text, &top_level);
+        let holders = methods
+            .iter()
+            .map(|method| (method.name(), method.holder.clone()))
+            .collect();
         Self {
             path: path.clone(),
             top_level,
             methods,
+            holders,
         }
     }
 
@@ -108,13 +115,12 @@ impl FileDeclarations {
     /// the type for a method, none for a top-level declaration, which lies
     /// in the file itself.
     pub fn enclosing(&self, declaration: &DeclarationRef) -> Option<DeclarationRef> {
-        if declaration.file != self.path {
+        if declaration.file != self.path || declaration.kind != DeclarationKind::Function {
             return None;
         }
-        self.methods
-            .iter()
-            .find(|method| self.method_reference(method) == *declaration)
-            .map(|method| self.reference(DeclarationKind::Type, &method.holder))
+        self.holders
+            .get(&declaration.name)
+            .map(|holder| self.reference(DeclarationKind::Type, holder))
     }
 
     /// Which declaration speaks for each part of the file, so a reference
@@ -135,7 +141,7 @@ impl FileDeclarations {
     /// or qualified type speaks for no declaration, and its references stay
     /// the file's.
     pub fn attributions(&self, root: tree_sitter::Node<'_>, text: &str) -> Attributions {
-        let mut spans: Vec<(Range<usize>, DeclarationRef)> = self
+        let mut items: Vec<(Range<usize>, DeclarationRef)> = self
             .top_level
             .iter()
             .filter(|declaration| declaration.public)
@@ -146,23 +152,29 @@ impl FileDeclarations {
                 )
             })
             .collect();
+        let public_types = PublicTypes::of(&self.top_level);
         let mut cursor = root.walk();
         for node in root.named_children(&mut cursor) {
             if node.kind() != "impl_item" {
                 continue;
             }
-            let Some(implemented) = implemented_type(node, text, &self.top_level) else {
+            let Some(implemented) = public_types.implemented_by(node, text) else {
                 continue;
             };
-            spans.push((
+            items.push((
                 node.byte_range(),
                 self.reference(implemented.kind, &implemented.name),
             ));
         }
-        for method in &self.methods {
-            spans.push((method.span.clone(), self.method_reference(method)));
+        let methods = self
+            .methods
+            .iter()
+            .map(|method| (method.span.clone(), self.method_reference(method)))
+            .collect();
+        Attributions {
+            items: SpanLayer::new(items),
+            methods: SpanLayer::new(methods),
         }
-        Attributions(spans)
     }
 }
 
@@ -180,42 +192,42 @@ pub struct IndexedDeclaration {
 /// items in a file, the first declaration in source order answers.
 #[derive(Debug, Default)]
 pub struct DeclarationIndex {
-    by_name: BTreeMap<(SourcePath, String), IndexedDeclaration>,
-    /// (file, holder name, method name) -> the method, so a path continuing
-    /// one segment past a type lands on the method. Only public methods
-    /// enter: a path naming a private one lands on the type, the way a path
-    /// naming a private item lands on its file.
-    methods: BTreeMap<(SourcePath, String, String), DeclarationRef>,
+    /// file -> declared name -> the declaration.
+    by_name: BTreeMap<SourcePath, BTreeMap<String, IndexedDeclaration>>,
+    /// file -> holder name -> method name -> the method, so a path
+    /// continuing one segment past a type lands on the method. Only public
+    /// methods enter: a path naming a private one lands on the type, the way
+    /// a path naming a private item lands on its file.
+    methods: BTreeMap<SourcePath, BTreeMap<String, BTreeMap<String, DeclarationRef>>>,
 }
 
 impl DeclarationIndex {
     pub fn add(&mut self, file: &FileDeclarations) {
+        let by_name = self.by_name.entry(file.path.clone()).or_default();
         for declaration in &file.top_level {
-            self.by_name
-                .entry((file.path.clone(), declaration.name.as_str().to_owned()))
+            by_name
+                .entry(declaration.name.as_str().to_owned())
                 .or_insert_with(|| IndexedDeclaration {
                     reference: file.reference(declaration.kind, &declaration.name),
                     public: declaration.public,
                 });
         }
+        let methods = self.methods.entry(file.path.clone()).or_default();
         for method in &file.methods {
-            self.methods
-                .entry((
-                    file.path.clone(),
-                    method.holder.as_str().to_owned(),
-                    method.simple_name.clone(),
-                ))
+            methods
+                .entry(method.holder.as_str().to_owned())
+                .or_default()
+                .entry(method.simple_name.clone())
                 .or_insert_with(|| file.method_reference(method));
         }
     }
 
     pub fn declaration(&self, path: &SourcePath, name: &str) -> Option<&IndexedDeclaration> {
-        self.by_name.get(&(path.clone(), name.to_owned()))
+        self.by_name.get(path)?.get(name)
     }
 
     pub fn method(&self, path: &SourcePath, holder: &str, name: &str) -> Option<&DeclarationRef> {
-        self.methods
-            .get(&(path.clone(), holder.to_owned(), name.to_owned()))
+        self.methods.get(path)?.get(holder)?.get(name)
     }
 }
 
@@ -265,6 +277,7 @@ fn top_level(root: tree_sitter::Node<'_>, text: &str) -> Vec<TopLevel> {
 /// spans keep speaking as the type through
 /// [`FileDeclarations::attributions`].
 fn methods(root: tree_sitter::Node<'_>, text: &str, top_level: &[TopLevel]) -> Vec<Method> {
+    let public_types = PublicTypes::of(top_level);
     let mut found = Vec::new();
     let mut seen = BTreeSet::new();
     let mut cursor = root.walk();
@@ -272,7 +285,7 @@ fn methods(root: tree_sitter::Node<'_>, text: &str, top_level: &[TopLevel]) -> V
         if node.kind() != "impl_item" || node.child_by_field_name("trait").is_some() {
             continue;
         }
-        let Some(implemented) = implemented_type(node, text, top_level) else {
+        let Some(implemented) = public_types.implemented_by(node, text) else {
             continue;
         };
         let Some(body) = node.child_by_field_name("body") else {
@@ -311,46 +324,83 @@ fn methods(root: tree_sitter::Node<'_>, text: &str, top_level: &[TopLevel]) -> V
 }
 
 /// Which declaration speaks for each part of a file.
+///
+/// The spans nest two deep at most: top-level declarations and `impl`
+/// blocks are items of the file, side by side, and every method lies inside
+/// the `impl` block that declares it.
 #[derive(Debug, Default)]
-pub struct Attributions(Vec<(Range<usize>, DeclarationRef)>);
+pub struct Attributions {
+    /// Public top-level declarations and the `impl` blocks of public types.
+    items: SpanLayer,
+    methods: SpanLayer,
+}
 
 impl Attributions {
-    /// The innermost declaration whose span covers the offset: spans nest -
-    /// a method inside its impl block - and the nearest enclosing
-    /// declaration is the one that writes the reference.
+    /// The innermost declaration whose span covers the offset: a method
+    /// inside its impl block is the one that writes the reference, else the
+    /// item covering the offset.
     pub fn speaker_at(&self, offset: usize) -> Option<&DeclarationRef> {
-        self.0
-            .iter()
-            .filter(|(span, _)| span.contains(&offset))
-            .min_by_key(|(span, _)| span.end - span.start)
-            .map(|(_, declaration)| declaration)
+        self.methods
+            .covering(offset)
+            .or_else(|| self.items.covering(offset))
     }
 }
 
-/// The public top-level type of the same file an `impl` block implements,
-/// when its self type names one.
-fn implemented_type<'a>(
-    node: tree_sitter::Node<'_>,
-    text: &str,
-    top_level: &'a [TopLevel],
-) -> Option<&'a TopLevel> {
-    let self_type = node.child_by_field_name("type")?;
-    // `impl<T> Wrapper<T>` implements Wrapper; the generic arguments
-    // narrow it, they do not change whose behaviour the block holds.
-    let self_type = if self_type.kind() == "generic_type" {
-        self_type.child_by_field_name("type").unwrap_or(self_type)
-    } else {
-        self_type
-    };
-    if self_type.kind() != "type_identifier" {
-        return None;
+/// Spans of a file that never overlap, ordered by where they start.
+#[derive(Debug, Default)]
+struct SpanLayer(Vec<(Range<usize>, DeclarationRef)>);
+
+impl SpanLayer {
+    /// Orders the spans; they are sibling nodes of one syntax tree, so none
+    /// overlaps another.
+    fn new(mut spans: Vec<(Range<usize>, DeclarationRef)>) -> Self {
+        spans.sort_by_key(|(span, _)| span.start);
+        Self(spans)
     }
-    let name = self_type
-        .utf8_text(text.as_bytes())
-        .expect("node ranges lie within the parsed text");
-    top_level.iter().find(|declaration| {
-        declaration.public
-            && declaration.kind == DeclarationKind::Type
-            && declaration.name.as_str() == name
-    })
+
+    /// The declaration whose span covers the offset: the last span starting
+    /// at or before it, when that one reaches past it.
+    fn covering(&self, offset: usize) -> Option<&DeclarationRef> {
+        let starting_before = self.0.partition_point(|(span, _)| span.start <= offset);
+        let (span, declaration) = self.0.get(starting_before.checked_sub(1)?)?;
+        span.contains(&offset).then_some(declaration)
+    }
+}
+
+/// The public top-level types of one file by name. When one name declares
+/// several, the first in source order answers.
+struct PublicTypes<'a>(BTreeMap<&'a str, &'a TopLevel>);
+
+impl<'a> PublicTypes<'a> {
+    fn of(top_level: &'a [TopLevel]) -> Self {
+        let mut by_name = BTreeMap::new();
+        for declaration in top_level {
+            if declaration.public && declaration.kind == DeclarationKind::Type {
+                by_name
+                    .entry(declaration.name.as_str())
+                    .or_insert(declaration);
+            }
+        }
+        Self(by_name)
+    }
+
+    /// The public top-level type an `impl` block implements, when its self
+    /// type names one.
+    fn implemented_by(&self, node: tree_sitter::Node<'_>, text: &str) -> Option<&'a TopLevel> {
+        let self_type = node.child_by_field_name("type")?;
+        // `impl<T> Wrapper<T>` implements Wrapper; the generic arguments
+        // narrow it, they do not change whose behaviour the block holds.
+        let self_type = if self_type.kind() == "generic_type" {
+            self_type.child_by_field_name("type").unwrap_or(self_type)
+        } else {
+            self_type
+        };
+        if self_type.kind() != "type_identifier" {
+            return None;
+        }
+        let name = self_type
+            .utf8_text(text.as_bytes())
+            .expect("node ranges lie within the parsed text");
+        self.0.get(name).copied()
+    }
 }

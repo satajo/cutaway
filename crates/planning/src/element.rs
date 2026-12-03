@@ -225,16 +225,12 @@ pub fn addition_of_element(
 impl Plan {
     #[must_use]
     pub fn plans_removal_of_element(&self, id: &ElementId) -> bool {
-        self.changes().iter().any(|planned| {
-            matches!(&planned.change, ProposedChange::RemoveElement(removed) if removed == id)
-        })
+        self.changes.removes_element(id)
     }
 
     #[must_use]
     pub fn plans_addition_of_element(&self, id: &ElementId) -> bool {
-        self.changes().iter().any(|planned| {
-            matches!(&planned.change, ProposedChange::AddElement(added) if added.id == *id)
-        })
+        self.changes.adds_element(id)
     }
 
     /// The element whose planned removal takes `id` with it: `id` itself,

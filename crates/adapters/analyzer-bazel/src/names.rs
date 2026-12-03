@@ -22,7 +22,7 @@ use crate::loads::LoadedName;
 
 /// What one `.bzl` file binds: at its top level, and through its `load()`
 /// statements.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct FileNames {
     pub top_level: TopLevel,
     /// What each local name a `load()` bound stands for: the first binding

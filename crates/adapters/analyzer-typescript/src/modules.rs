@@ -127,6 +127,11 @@ type FollowedHops = BTreeSet<(SourcePath, String)>;
 
 pub struct ModuleCatalog {
     packages: Vec<DiscoveredPackage>,
+    /// Package name -> every package carrying it, in package order.
+    by_name: BTreeMap<String, Vec<usize>>,
+    /// The segments of a package's directory -> every package standing
+    /// there, in package order.
+    by_directory: BTreeMap<Vec<PathSegment>, Vec<usize>>,
     /// Every module, with the index of the package whose directory holds it
     /// most closely; None for a file outside every package.
     modules: BTreeMap<SourcePath, Option<usize>>,
@@ -136,6 +141,18 @@ pub struct ModuleCatalog {
 
 impl ModuleCatalog {
     pub fn build(packages: Vec<DiscoveredPackage>, files: &[SourceFile]) -> Self {
+        let mut by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        let mut by_directory: BTreeMap<Vec<PathSegment>, Vec<usize>> = BTreeMap::new();
+        for (index, package) in packages.iter().enumerate() {
+            by_name
+                .entry(package.name.as_str().to_owned())
+                .or_default()
+                .push(index);
+            by_directory
+                .entry(package.directory().segments().to_vec())
+                .or_default()
+                .push(index);
+        }
         let modules = files
             .iter()
             .filter(|file| {
@@ -144,10 +161,12 @@ impl ModuleCatalog {
                     .is_some_and(|extension| SOURCE_EXTENSIONS.contains(&extension))
                     && !is_vendored(&file.path)
             })
-            .map(|file| (file.path.clone(), owning_package(&packages, &file.path)))
+            .map(|file| (file.path.clone(), owning_package(&by_directory, &file.path)))
             .collect();
         let mut catalog = Self {
             packages,
+            by_name,
+            by_directory,
             modules,
             entries: BTreeMap::new(),
         };
@@ -183,19 +202,20 @@ impl ModuleCatalog {
                     Specified::Within(ResolvedSpecifier::File(path))
                 });
         }
-        let Some((index, subpath)) = self
-            .packages
-            .iter()
-            .enumerate()
-            .filter_map(|(index, package)| Some((index, subpath_of(specifier, &package.name)?)))
-            .max_by_key(|(index, _)| self.packages[*index].name.as_str().len())
+        // The longest package name the specifier starts with: the whole
+        // specifier, else the part before one of its slashes.
+        let boundaries = specifier.match_indices('/').map(|(slash, _)| slash).rev();
+        let Some((length, carrying)) = std::iter::once(specifier.len())
+            .chain(boundaries)
+            .find_map(|length| Some((length, self.by_name.get(&specifier[..length])?)))
         else {
             return Specified::Outside;
         };
+        let subpath = specifier.get(length + 1..).unwrap_or("");
+        let [index] = carrying[..] else {
+            return Specified::Shared(self.packages[carrying[0]].name.clone());
+        };
         let package = &self.packages[index];
-        if self.is_shared(&package.name) {
-            return Specified::Shared(package.name.clone());
-        }
         if subpath.is_empty() {
             return Specified::Within(self.entry_of(index));
         }
@@ -216,30 +236,19 @@ impl ModuleCatalog {
     /// names: by the directory a path leads to, which must carry a package,
     /// or by the name of the one package carrying it.
     pub fn resolve_required(&self, required: &Required) -> RequiredPackage {
-        let found = match required {
-            Required::Directory(directory) => self
-                .packages
-                .iter()
-                .find(|package| package.directory() == *directory),
+        let carrying = match required {
+            Required::Directory(directory) => self.by_directory.get(directory.segments()),
             Required::Named(name) => {
-                if self.is_shared(name) {
+                let carrying = self.by_name.get(name.as_str());
+                if carrying.is_some_and(|carrying| carrying.len() > 1) {
                     return RequiredPackage::Shared(name.clone());
                 }
-                self.packages.iter().find(|package| package.name == *name)
+                carrying
             }
         };
-        found.map_or(RequiredPackage::Outside, |package| {
-            RequiredPackage::Within(package.directory())
+        carrying.map_or(RequiredPackage::Outside, |carrying| {
+            RequiredPackage::Within(self.packages[carrying[0]].directory())
         })
-    }
-
-    /// Whether two or more packages of the repository carry `name`.
-    fn is_shared(&self, name: &PackageName) -> bool {
-        self.packages
-            .iter()
-            .filter(|package| package.name == *name)
-            .count()
-            > 1
     }
 
     /// Resolves one name taken from a resolved specifier onto the most
@@ -404,18 +413,6 @@ impl ModuleCatalog {
     }
 }
 
-/// What a bare specifier names inside the package called `name`: empty for
-/// the package itself, the path after the name for a subpath, and None for a
-/// specifier naming another package.
-fn subpath_of<'a>(specifier: &'a str, name: &PackageName) -> Option<&'a str> {
-    let rest = specifier.strip_prefix(name.as_str())?;
-    if rest.is_empty() {
-        Some(rest)
-    } else {
-        rest.strip_prefix('/')
-    }
-}
-
 /// The files a path may name, in the order a resolver tries them.
 ///
 /// The path as written comes first. A `.js`, `.mjs`, or `.cjs` suffix is then
@@ -491,13 +488,13 @@ pub fn is_vendored(path: &SourcePath) -> bool {
 }
 
 /// The package whose directory holds `path`, preferring the most deeply
-/// nested one.
-fn owning_package(packages: &[DiscoveredPackage], path: &SourcePath) -> Option<usize> {
-    packages
-        .iter()
-        .enumerate()
-        .map(|(index, package)| (index, package.directory()))
-        .filter(|(_, directory)| path.segments().starts_with(directory.segments()))
-        .max_by_key(|(_, directory)| directory.segments().len())
-        .map(|(index, _)| index)
+/// nested one, and of several standing in one directory the last.
+fn owning_package(
+    by_directory: &BTreeMap<Vec<PathSegment>, Vec<usize>>,
+    path: &SourcePath,
+) -> Option<usize> {
+    let segments = path.segments();
+    (0..=segments.len())
+        .rev()
+        .find_map(|depth| by_directory.get(&segments[..depth])?.last().copied())
 }

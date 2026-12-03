@@ -1,7 +1,7 @@
 //! Top-level declarations of one source file, the methods written for its
 //! types, and what the package they sit in offers to the rest of the project.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
 use cutaway_architecture::{DeclarationKind, ElementName};
@@ -79,16 +79,14 @@ pub struct IndexedDeclaration {
 /// architecture. When one name is declared twice in a package, the first
 /// declaration in source order answers.
 #[derive(Debug, Default)]
-pub struct DeclarationIndex(BTreeMap<(DirectoryPath, String), IndexedDeclaration>);
+pub struct DeclarationIndex(BTreeMap<DirectoryPath, BTreeMap<String, IndexedDeclaration>>);
 
 impl DeclarationIndex {
     pub fn add(&mut self, package: &DirectoryPath, declarations: &[TopLevel]) {
+        let by_name = self.0.entry(package.clone()).or_default();
         for declaration in declarations {
-            self.0
-                .entry((
-                    package.clone(),
-                    declaration.reference.name.as_str().to_owned(),
-                ))
+            by_name
+                .entry(declaration.reference.name.as_str().to_owned())
                 .or_insert_with(|| IndexedDeclaration {
                     reference: declaration.reference.clone(),
                     exported: declaration.exported,
@@ -97,7 +95,7 @@ impl DeclarationIndex {
     }
 
     pub fn declaration(&self, package: &DirectoryPath, name: &str) -> Option<&IndexedDeclaration> {
-        self.0.get(&(package.clone(), name.to_owned()))
+        self.0.get(package)?.get(name)
     }
 }
 
@@ -164,10 +162,11 @@ pub fn methods(
     path: &SourcePath,
     declarations: &[TopLevel],
 ) -> Vec<Method> {
+    let exported_types = ExportedTypes::of(declarations);
     let mut found = Vec::new();
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
-        let Some((method_name, extended)) = extended_type(node, text, declarations) else {
+        let Some((method_name, extended)) = exported_types.extended_by(node, text) else {
             continue;
         };
         if !is_exported(&method_name) {
@@ -194,19 +193,20 @@ pub fn methods(
 /// Anything outside every speaking span - the package clause, the imports,
 /// top-level code, the bodies of unexported declarations - is the file's
 /// own.
+///
+/// The spans never overlap: each is a top-level declaration of the file or
+/// one type spec of a `type ( ... )` block, so they are ordered by where
+/// they start.
 #[derive(Debug, Default)]
 pub struct Attributions(Vec<(Range<usize>, DeclarationRef)>);
 
 impl Attributions {
-    /// The innermost declaration whose span covers the offset, should spans
-    /// ever nest; Go's top-level declarations stand apart, so the innermost
-    /// is normally the only one.
+    /// The declaration whose span covers the offset: the last span starting
+    /// at or before it, when that one reaches past it.
     pub fn speaker_at(&self, offset: usize) -> Option<&DeclarationRef> {
-        self.0
-            .iter()
-            .filter(|(span, _)| span.contains(&offset))
-            .min_by_key(|(span, _)| span.end - span.start)
-            .map(|(_, declaration)| declaration)
+        let starting_before = self.0.partition_point(|(span, _)| span.start <= offset);
+        let (span, declaration) = self.0.get(starting_before.checked_sub(1)?)?;
+        span.contains(&offset).then_some(declaration)
     }
 }
 
@@ -233,19 +233,22 @@ pub fn attributions(
     for method in methods {
         spans.push((method.span.clone(), method.reference.clone()));
     }
+    let method_spans: BTreeSet<(usize, usize)> = methods
+        .iter()
+        .map(|method| (method.span.start, method.span.end))
+        .collect();
+    let exported_types = ExportedTypes::of(declarations);
     let mut cursor = root.walk();
     for node in root.named_children(&mut cursor) {
-        if methods
-            .iter()
-            .any(|method| method.span == node.byte_range())
-        {
+        if method_spans.contains(&(node.start_byte(), node.end_byte())) {
             continue;
         }
-        let Some((_, extended)) = extended_type(node, text, declarations) else {
+        let Some((_, extended)) = exported_types.extended_by(node, text) else {
             continue;
         };
         spans.push((node.byte_range(), extended.reference.clone()));
     }
+    spans.sort_by_key(|(span, _)| span.start);
     Attributions(spans)
 }
 
@@ -255,31 +258,45 @@ fn is_exported(name: &str) -> bool {
     name.chars().next().is_some_and(char::is_uppercase)
 }
 
-/// The method name and the exported same-file type a method declaration
-/// extends, when its receiver names one.
-fn extended_type<'a>(
-    node: tree_sitter::Node<'_>,
-    text: &str,
-    declarations: &'a [TopLevel],
-) -> Option<(String, &'a TopLevel)> {
-    if node.kind() != "method_declaration" {
-        return None;
+/// The exported types of one file by name. When one name declares several,
+/// the first in source order answers.
+struct ExportedTypes<'a>(BTreeMap<&'a str, &'a TopLevel>);
+
+impl<'a> ExportedTypes<'a> {
+    fn of(declarations: &'a [TopLevel]) -> Self {
+        let mut by_name = BTreeMap::new();
+        for declaration in declarations {
+            if declaration.exported && declaration.reference.kind == DeclarationKind::Type {
+                by_name
+                    .entry(declaration.reference.name.as_str())
+                    .or_insert(declaration);
+            }
+        }
+        Self(by_name)
     }
-    let receiver = receiver_type(node)?;
-    let receiver_name = receiver
-        .utf8_text(text.as_bytes())
-        .expect("node ranges lie within the parsed text");
-    let extended = declarations.iter().find(|declaration| {
-        declaration.exported
-            && declaration.reference.kind == DeclarationKind::Type
-            && declaration.reference.name.as_str() == receiver_name
-    })?;
-    let method_name = node
-        .child_by_field_name("name")?
-        .utf8_text(text.as_bytes())
-        .expect("node ranges lie within the parsed text")
-        .to_owned();
-    Some((method_name, extended))
+
+    /// The method name and the exported same-file type a method declaration
+    /// extends, when its receiver names one.
+    fn extended_by(
+        &self,
+        node: tree_sitter::Node<'_>,
+        text: &str,
+    ) -> Option<(String, &'a TopLevel)> {
+        if node.kind() != "method_declaration" {
+            return None;
+        }
+        let receiver = receiver_type(node)?;
+        let receiver_name = receiver
+            .utf8_text(text.as_bytes())
+            .expect("node ranges lie within the parsed text");
+        let extended = self.0.get(receiver_name).copied()?;
+        let method_name = node
+            .child_by_field_name("name")?
+            .utf8_text(text.as_bytes())
+            .expect("node ranges lie within the parsed text")
+            .to_owned();
+        Some((method_name, extended))
+    }
 }
 
 /// The type a method extends, as the identifier that names it. `func (c

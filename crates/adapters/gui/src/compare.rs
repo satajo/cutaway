@@ -14,10 +14,17 @@
 //!
 //! Nothing here edits. A comparison is a reading of what already happened,
 //! and the plan stays out of it.
+//!
+//! A pair is read on a thread of its own, its first picture included, while
+//! the rest of the window stays in use. Only the comparison's picture shows
+//! the loader meanwhile, and the pickers wait until the reading has ended.
+//! Every version read is kept by the history for the life of the project,
+//! so no version is read twice.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, Relation, RelationKind};
+use cutaway_architecture::{Element, ElementId, Relation, RelationKind};
 use cutaway_comparison::{Comparison, ElementChange, Presence};
 use cutaway_inspection::ports::project_history::{Version, VersionId};
 use cutaway_inspection::{DeclaredGap, Inspection};
@@ -26,12 +33,16 @@ use eframe::egui::{self, Rect};
 
 use crate::camera::{self, Camera};
 use crate::canvas::{self, CanvasAction, Content, EdgeStatus, EdgeVisual, NodeStatus};
+use crate::derived::Derived;
+use crate::focus::Focus;
 use crate::label::{Labels, Renames};
 use crate::layout::FileCounts;
+use crate::loader::{self, Progress, Reading};
+use crate::minimap::Outline;
 use crate::palette::Palette;
 use crate::{
-    InspectVersionError, Scene, Selection, VersionInspector, glyph, inspector, layout, palette,
-    subject_of, switches, whole_reason,
+    Asked, Declaration, InspectVersionError, Scene, Selection, VersionInspector, focus_in, glyph,
+    inspector, layout, palette, subject_of, switches, whole_reason,
 };
 
 /// How many characters of a version id name it in the interface: enough to
@@ -39,35 +50,322 @@ use crate::{
 /// reads in their own log.
 const SHORT_ID: usize = 7;
 
-/// The versions of the open project, and the way to read the architecture
-/// of one.
+/// The versions of the open project, the way to read the architecture of
+/// one, and every reading taken so far.
 ///
 /// The shell holds this beside the comparison rather than inside it: the
 /// history answers for the whole project and outlives every pair the reader
 /// puts against each other.
 pub(crate) struct History {
     versions: Vec<Version>,
-    inspect: VersionInspector,
+    /// Shared with the thread that reads a pair.
+    inspect: Arc<VersionInspector>,
+    /// The reading of every version read so far: its architecture, and
+    /// everywhere the analyzers could not read what its sources hold. A
+    /// version costs one inspection of its whole source tree, so it is read
+    /// once for the life of the project, and every pair that names it again
+    /// shares this reading. The gaps travel with the graph they qualify,
+    /// because a graph is only ever as complete as the reading that produced
+    /// it.
+    readings: BTreeMap<VersionId, Arc<Inspection>>,
 }
 
 impl History {
     pub(crate) fn new(versions: Vec<Version>, inspect: VersionInspector) -> Self {
-        Self { versions, inspect }
+        Self {
+            versions,
+            inspect: Arc::new(inspect),
+            readings: BTreeMap::new(),
+        }
     }
+
+    /// Keeps a reading of one version taken outside the comparison, so no
+    /// pair that names the version reads it again.
+    pub(crate) fn keep(&mut self, version: VersionId, reading: Arc<Inspection>) {
+        self.readings.insert(version, reading);
+    }
+
+    /// Everything the reading of a pair works from: the readings of the pair
+    /// held already, shared rather than copied.
+    fn order(&self, pair: Pair<VersionId>, carried: Carried) -> Order {
+        let held = [&pair.before, &pair.after]
+            .into_iter()
+            .filter_map(|id| Some((id.clone(), Arc::clone(self.readings.get(id)?))))
+            .collect();
+        Order {
+            labels: Pair {
+                before: picked_as(&self.versions, &pair.before),
+                after: picked_as(&self.versions, &pair.after),
+            },
+            pair,
+            held,
+            carried,
+        }
+    }
+}
+
+/// The two versions a comparison puts against each other, or what stands
+/// for each of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Pair<T> {
+    pub(crate) before: T,
+    pub(crate) after: T,
+}
+
+/// What a comparison has built up that the next pair goes on with: where
+/// the picture cuts the union, and what the reader selected. Element ids
+/// derive from the sources alone, so both name the same boundaries in the
+/// next pair.
+#[derive(Clone)]
+struct Carried {
+    cut: Cut,
+    selection: Option<Selection>,
+}
+
+impl Default for Carried {
+    fn default() -> Self {
+        Self {
+            cut: Cut::whole(),
+            selection: None,
+        }
+    }
+}
+
+/// Everything the reading of one pair works from, handed whole to the
+/// thread that reads it.
+struct Order {
+    pair: Pair<VersionId>,
+    /// The readings of the pair the history holds already.
+    held: BTreeMap<VersionId, Arc<Inspection>>,
+    /// How the pickers name each version of the pair.
+    labels: Pair<String>,
+    carried: Carried,
+}
+
+/// What the reading of one pair hands back once it has ended.
+pub(crate) struct PairRead {
+    /// The versions it read, for the history to keep. A version read before
+    /// the other failed is among them.
+    fresh: Vec<(VersionId, Arc<Inspection>)>,
+    outcome: Result<CompareSession, Box<Unread>>,
+}
+
+/// A pair that could not be read: why, and what the comparison had built
+/// up, kept for the next pair the reader names.
+pub(crate) struct Unread {
+    pair: Pair<VersionId>,
+    reason: String,
+    carried: Carried,
+}
+
+/// A pair being read on a thread of its own.
+pub(crate) struct PairReading {
+    pair: Pair<VersionId>,
+    job: Reading<PairRead>,
+}
+
+/// The comparison of an open project, from the first frame that shows
+/// Compare on.
+pub(crate) enum Comparing {
+    /// The history lists no version, so there is nothing to name in a
+    /// picker, let alone a pair.
+    NoVersion,
+    /// The pair is read in the background. No picture stands meanwhile,
+    /// and the pickers wait.
+    Reading(Box<PairReading>),
+    Standing(Box<CompareSession>),
+    /// The pair named could not be read. The pickers answer, so the reader
+    /// can name another.
+    Unread(Box<Unread>),
+}
+
+/// The pickers do not answer: a pair is still being read, or the history
+/// lists no version to name.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct PickersWait;
+
+impl Comparing {
+    /// The comparison as it stands when first asked for: the newest version
+    /// against the one before it, being read.
+    pub(crate) fn asked(history: &History, context: egui::Context) -> Self {
+        match default_pair(&history.versions) {
+            Some(pair) => Self::read(history, pair, Carried::default(), context),
+            None => Self::NoVersion,
+        }
+    }
+
+    /// Starts reading the pair on a thread of its own. The window is asked
+    /// to paint once it has ended. Where the machine will not start the
+    /// thread, the pair is unread.
+    fn read(
+        history: &History,
+        pair: Pair<VersionId>,
+        carried: Carried,
+        context: egui::Context,
+    ) -> Self {
+        let order = history.order(pair.clone(), carried.clone());
+        let inspect = Arc::clone(&history.inspect);
+        let started = Reading::start(context, move |progress: &Progress| {
+            read_pair(order, &inspect, progress)
+        });
+        match started {
+            Ok(job) => Self::Reading(Box::new(PairReading { pair, job })),
+            Err(error) => Self::Unread(Box::new(Unread {
+                pair,
+                reason: format!("cannot start a thread to read the pair on: {error}"),
+                carried,
+            })),
+        }
+    }
+
+    /// Puts the pair the reader named against each other in place of the
+    /// pair in front of them, going on with what that comparison built up.
+    /// The picture gives way to the loader at once.
+    pub(crate) fn pick(
+        &mut self,
+        history: &History,
+        pair: Pair<VersionId>,
+        context: egui::Context,
+    ) -> Result<(), PickersWait> {
+        let carried = match std::mem::replace(self, Self::NoVersion) {
+            Self::Standing(session) => session.carried(),
+            Self::Unread(unread) => unread.carried,
+            waiting @ (Self::NoVersion | Self::Reading(_)) => {
+                *self = waiting;
+                return Err(PickersWait);
+            }
+        };
+        *self = Self::read(history, pair, carried, context);
+        Ok(())
+    }
+
+    /// Takes up the reading of a pair once it has ended: the versions it
+    /// read enter the history, and the comparison stands or says why it
+    /// cannot. A reading still running stands. A panic of the reading is
+    /// raised here.
+    pub(crate) fn take_read(&mut self, history: &mut History) {
+        *self = match std::mem::replace(self, Self::NoVersion) {
+            Self::Reading(reading) => {
+                let PairReading { pair, job } = *reading;
+                match job.end() {
+                    Err(job) => Self::Reading(Box::new(PairReading { pair, job })),
+                    Ok(read) => {
+                        history.readings.extend(read.fresh);
+                        match read.outcome {
+                            Ok(session) => Self::Standing(Box::new(session)),
+                            Err(unread) => Self::Unread(unread),
+                        }
+                    }
+                }
+            }
+            other => other,
+        };
+    }
+
+    /// The pair the pickers name; None while the history lists no version.
+    pub(crate) fn pair(&self) -> Option<&Pair<VersionId>> {
+        match self {
+            Self::NoVersion => None,
+            Self::Reading(reading) => Some(&reading.pair),
+            Self::Standing(session) => Some(&session.pair),
+            Self::Unread(unread) => Some(&unread.pair),
+        }
+    }
+
+    /// Whether the reader can name another pair.
+    pub(crate) fn pickers_answer(&self) -> bool {
+        matches!(self, Self::Standing(_) | Self::Unread(_))
+    }
+
+    /// What the reading of the pair has got to; None while no pair is read.
+    pub(crate) fn progress(&self) -> Option<&Progress> {
+        match self {
+            Self::Reading(reading) => Some(reading.job.progress()),
+            Self::NoVersion | Self::Standing(_) | Self::Unread(_) => None,
+        }
+    }
+
+    pub(crate) fn standing(&self) -> Option<&CompareSession> {
+        match self {
+            Self::Standing(session) => Some(session),
+            Self::NoVersion | Self::Reading(_) | Self::Unread(_) => None,
+        }
+    }
+
+    pub(crate) fn standing_mut(&mut self) -> Option<&mut CompareSession> {
+        match self {
+            Self::Standing(session) => Some(session),
+            Self::NoVersion | Self::Reading(_) | Self::Unread(_) => None,
+        }
+    }
+
+    /// Why no comparison stands, where none can for the history or for the
+    /// pair named.
+    pub(crate) fn failure(&self) -> Option<&str> {
+        match self {
+            Self::NoVersion => Some("this project lists no version to compare"),
+            Self::Unread(unread) => Some(&unread.reason),
+            Self::Reading(_) | Self::Standing(_) => None,
+        }
+    }
+}
+
+/// Reads whatever of the pair the history does not hold yet and stands the
+/// comparison of it, its first picture included. Runs on a thread of its
+/// own; the window only takes up what it hands back.
+fn read_pair(order: Order, inspect: &VersionInspector, progress: &Progress) -> PairRead {
+    let Order {
+        pair,
+        mut held,
+        labels,
+        carried,
+    } = order;
+    let mut fresh = Vec::new();
+    let mut side = |id: &VersionId, label: &str| -> Result<Arc<Inspection>, InspectVersionError> {
+        if let Some(reading) = held.get(id) {
+            return Ok(Arc::clone(reading));
+        }
+        progress.names(format!("Reading {label}"));
+        let reading = Arc::new(inspect(id, progress)?);
+        held.insert(id.clone(), Arc::clone(&reading));
+        fresh.push((id.clone(), Arc::clone(&reading)));
+        Ok(reading)
+    };
+    let readings = side(&pair.before, &labels.before).and_then(|before| {
+        Ok(Pair {
+            before,
+            after: side(&pair.after, &labels.after)?,
+        })
+    });
+    let outcome = match readings {
+        Ok(readings) => {
+            progress.names(format!(
+                "Comparing {} with {}",
+                short(&pair.before),
+                short(&pair.after)
+            ));
+            progress.arranging();
+            Ok(CompareSession::stand(pair, readings, carried))
+        }
+        // The picture cannot stand without both versions, so where it would
+        // have stood the reader meets the whole failure instead - the step
+        // that stopped, and every cause under it.
+        Err(error) => Err(Box::new(Unread {
+            pair,
+            reason: whole_reason(&error),
+            carried,
+        })),
+    };
+    PairRead { fresh, outcome }
 }
 
 /// One comparison in front of the reader: the pair, the architectures
 /// behind it, and everything that paints the picture of the difference.
 pub(crate) struct CompareSession {
-    before: VersionId,
-    after: VersionId,
-    /// The reading of every version read so far: its architecture, and
-    /// everywhere the analyzers could not read what its sources hold. A
-    /// version costs one inspection of its whole source tree, so a picker
-    /// flipped back to a version already read answers from here. The gaps
-    /// travel with the graph they qualify, because a graph is only ever as
-    /// complete as the reading that produced it.
-    readings: BTreeMap<VersionId, Inspection>,
+    pair: Pair<VersionId>,
+    /// The reading of each side: its architecture, and everywhere the
+    /// analyzers could not read what its sources hold.
+    readings: Pair<Arc<Inspection>>,
     comparison: Comparison,
     /// Where the picture cuts the union: the frontier of open boundaries
     /// and the switches that are off. Element ids hold across versions, so
@@ -98,38 +396,89 @@ pub(crate) struct CompareSession {
     status: Option<String>,
     /// Searching the whole union by name, whatever the picture shows.
     palette: Palette,
+    /// What the selection puts in focus on the canvas.
+    focus: Derived<Asked, Option<Focus>>,
+    /// What the panel says about the selection.
+    story: Derived<Asked, Arc<Story>>,
+    /// The declarations of the sides read only in part, by scene: the gaps
+    /// a side declares change only with the pair and the cut, and both
+    /// build a new scene.
+    declarations: Derived<u64, Arc<Vec<(String, Declaration)>>>,
 }
 
 impl CompareSession {
-    /// Compares the two newest versions of a project. Refused only where
-    /// the history lists no version at all: without one there is nothing to
-    /// name in a picker, let alone a pair.
-    pub(crate) fn build(history: &History) -> Result<Self, String> {
-        let (before, after) = default_pair(&history.versions)
-            .ok_or_else(|| "this project lists no version to compare".to_owned())?;
+    /// The comparison of two read versions, its first picture painted, going
+    /// on with what the comparison before it built up. The camera has not
+    /// stood yet, so the first frame fits the whole picture.
+    fn stand(pair: Pair<VersionId>, readings: Pair<Arc<Inspection>>, carried: Carried) -> Self {
+        let comparison = Comparison::between(&readings.before.graph, &readings.after.graph);
+        let mut cut = carried.cut;
+        // The pair was named to see what changed between it, so the
+        // boundaries hiding a change open by themselves. The reader closes
+        // what they do not care for, and the Focus changes button reopens.
+        cut.open.extend(boundaries_hiding_changes(&comparison));
         let mut session = Self {
-            before,
-            after,
-            readings: BTreeMap::new(),
-            // An empty comparison stands until the pair below is read; a
-            // version costs an inspection, and one code path reads them.
-            comparison: Comparison::between(&ArchitectureGraph::new(), &ArchitectureGraph::new()),
-            cut: Cut::whole(),
-            board: Switchboard::default(),
-            scene: Err("not built yet".to_owned()),
+            status: (pair.before == pair.after).then(|| {
+                "Both pickers name one version; the picture shows it against itself.".to_owned()
+            }),
+            pair,
+            readings,
+            weights: layout::concept_weights(comparison.union()),
+            counts: FileCounts::of(comparison.union()),
+            board: Switchboard::of(comparison.union()),
+            comparison,
+            cut,
+            scene: Err("not painted yet".to_owned()),
             generation: 0,
             strokes: canvas::Strokes::default(),
-            weights: BTreeMap::new(),
-            counts: FileCounts::default(),
             renames: Renames::default(),
             camera: Camera::default(),
             viewport: Rect::NOTHING,
-            selection: None,
-            status: None,
+            selection: carried.selection,
             palette: Palette::default(),
+            focus: Derived::default(),
+            story: Derived::default(),
+            declarations: Derived::default(),
         };
-        session.retarget(history);
-        Ok(session)
+        session.repaint();
+        session
+    }
+
+    /// What this comparison has built up, for the next pair to go on with.
+    fn carried(self) -> Carried {
+        Carried {
+            cut: self.cut,
+            selection: self.selection,
+        }
+    }
+
+    /// What the panel says about the selection in the scene in front of the
+    /// reader.
+    fn story(&mut self) -> Arc<Story> {
+        Arc::clone(
+            self.story
+                .of((self.generation, self.selection.clone()), || {
+                    Arc::new(Story::of(
+                        self.selection.as_ref(),
+                        &self.scene,
+                        &self.comparison,
+                        &self.renames,
+                        &self.cut,
+                    ))
+                }),
+        )
+    }
+
+    /// The declaration of every side read only in part, the before first.
+    fn declarations(&mut self) -> Arc<Vec<(String, Declaration)>> {
+        Arc::clone(self.declarations.of(self.generation, || {
+            Arc::new(
+                partial_reads(&self.pair, &self.readings, &self.cut, &self.board)
+                    .into_iter()
+                    .filter_map(|(side, gaps)| Some((side, Declaration::of(&gaps)?)))
+                    .collect(),
+            )
+        }))
     }
 
     /// Whether the search palette holds the keyboard.
@@ -137,81 +486,11 @@ impl CompareSession {
         self.palette.is_open()
     }
 
-    /// Reads the pair the pickers name and paints it, keeping whatever the
-    /// reader opened: element ids derive from the sources alone, so the
-    /// boundaries opened against one pair name the same boundaries of the
-    /// next.
-    fn retarget(&mut self, history: &History) {
-        let before = self.before.clone();
-        let after = self.after.clone();
-        self.status = (before == after).then(|| {
-            "Both pickers name one version; the picture shows it against itself.".to_owned()
-        });
-        if let Err(error) = self
-            .read(history, &before)
-            .and_then(|()| self.read(history, &after))
-        {
-            // The picture cannot stand without both versions, so where it
-            // would have stood the reader meets the whole failure instead -
-            // the step that stopped, and every cause under it.
-            self.scene = Err(whole_reason(&error));
-            self.selection = None;
-            return;
-        }
-        self.comparison =
-            Comparison::between(&self.readings[&before].graph, &self.readings[&after].graph);
-        self.weights = layout::concept_weights(self.comparison.union());
-        self.counts = FileCounts::of(self.comparison.union());
-        self.board = Switchboard::of(self.comparison.union());
-        // The pair was named to see what changed between it, so the
-        // boundaries hiding a change open by themselves. The reader closes
-        // what they do not care for, and the Focus changes button reopens.
-        self.cut
-            .open
-            .extend(boundaries_hiding_changes(&self.comparison));
-        self.repaint();
-        // A new pair lays the world out anew, so the old camera coordinates
-        // point at arbitrary content: only a fresh fit shows the picture the
-        // reader asked for.
-        self.refit();
-    }
-
-    /// Reads the architecture of one version, unless it is already read.
-    fn read(&mut self, history: &History, id: &VersionId) -> Result<(), InspectVersionError> {
-        if self.readings.contains_key(id) {
-            return Ok(());
-        }
-        self.readings.insert(id.clone(), (history.inspect)(id)?);
-        Ok(())
-    }
-
-    /// The sides of the pair the analyzers could not read in full, the
-    /// before first, each with what they could not read.
-    ///
-    /// A side is named as the reader names it - by the picker it stands
-    /// under, and by the version that picker holds - because a warning that
-    /// named the version alone would leave them matching ids against a
-    /// heading that has scrolled away.
-    ///
-    /// Where both pickers name one version the two sides are one: the
-    /// picture shows that version against itself, so calling the reading a
-    /// before or an after would invent a difference between it and itself.
-    ///
-    /// Each side declares the gaps of the analyzers not wholly off in the
-    /// comparison's cut, as a picture declares its own.
+    /// The sides of the pair the analyzers could not read in full, as the
+    /// panel declares them.
+    #[cfg(test)]
     fn partial_reads(&self) -> Vec<(String, Vec<DeclaredGap>)> {
-        let sides = if self.before == self.after {
-            vec![("Both sides", &self.before)]
-        } else {
-            vec![("Before", &self.before), ("After", &self.after)]
-        };
-        sides
-            .into_iter()
-            .filter_map(|(picker, id)| {
-                let gaps = crate::declared(&self.readings.get(id)?.gaps, &self.cut, &self.board);
-                (!gaps.is_empty()).then(|| (format!("{picker} ({})", short(id)), gaps))
-            })
-            .collect()
+        partial_reads(&self.pair, &self.readings, &self.cut, &self.board)
     }
 
     /// Paints the union at the current cut, leaving the camera where it is.
@@ -232,6 +511,7 @@ impl CompareSession {
                     edges: edge_visuals(&view, comparison),
                     nodes: node_statuses(&view, comparison),
                     world: canvas::world_bounds(&layout),
+                    outline: Outline::of(&layout),
                     view,
                     layout,
                 }
@@ -268,13 +548,13 @@ impl CompareSession {
     }
 
     /// Flips the switches one act names.
-    fn flip(&mut self, flip: &switches::Flip) {
+    pub(crate) fn flip(&mut self, flip: &switches::Flip) {
         switches::flip(&mut self.cut, &self.board, flip);
         self.repaint();
     }
 
     /// Opens every boundary the picture offers to open.
-    fn open_layer(&mut self) {
+    pub(crate) fn open_layer(&mut self) {
         let Ok(scene) = &self.scene else {
             return;
         };
@@ -284,7 +564,7 @@ impl CompareSession {
     }
 
     /// Closes the innermost open boundaries.
-    fn close_layer(&mut self) {
+    pub(crate) fn close_layer(&mut self) {
         let Ok(scene) = &self.scene else {
             return;
         };
@@ -294,7 +574,7 @@ impl CompareSession {
     }
 
     /// Opens the boundary, revealing one layer of its contents.
-    fn expand(&mut self, id: &ElementId) {
+    pub(crate) fn expand(&mut self, id: &ElementId) {
         let Ok(scene) = &self.scene else {
             return;
         };
@@ -308,7 +588,7 @@ impl CompareSession {
     /// ancestor. The switches stand: a change of a switched-off declaration
     /// still reads on the nearest drawn boundary, because switching it off
     /// was the reader's own decision.
-    fn focus_changes(&mut self) {
+    pub(crate) fn focus_changes(&mut self) {
         let hiding = boundaries_hiding_changes(&self.comparison);
         let already = self.cut.open.len();
         self.cut.open.extend(hiding);
@@ -320,7 +600,7 @@ impl CompareSession {
     /// Opens the boundary and every boundary beneath it, down to the
     /// deepest frame. The walk reaches past what the picture draws, so it
     /// reads the union the lens cuts rather than the view cut from it.
-    fn expand_fully(&mut self, id: &ElementId) {
+    pub(crate) fn expand_fully(&mut self, id: &ElementId) {
         let Ok(scene) = &self.scene else {
             return;
         };
@@ -376,7 +656,7 @@ impl CompareSession {
     /// Puts one hit of a search of the union in front of the reader: the cut
     /// reveals it as the lens rules, and the box showing it becomes the
     /// selection the camera moves to.
-    fn locate(&mut self, hit: &Hit) {
+    pub(crate) fn locate(&mut self, hit: &Hit) {
         let before = self.cut.clone();
         self.cut.reveal(self.comparison.union(), hit);
         if self.cut != before {
@@ -410,16 +690,70 @@ impl CompareSession {
             CanvasAction::Background => self.selection = None,
         }
     }
+
+    /// Lets go of whatever stands selected, as a click on the background
+    /// does.
+    #[cfg(test)]
+    pub(crate) fn deselect(&mut self) {
+        self.selection = None;
+    }
+
+    /// Which of the scenes this comparison built stands in the picture;
+    /// None where the cut could not be painted.
+    #[cfg(test)]
+    pub(crate) fn painted(&self) -> Option<u64> {
+        self.scene.as_ref().ok().map(|scene| scene.generation)
+    }
+}
+
+/// The sides of a pair the analyzers could not read in full, the before
+/// first, each with what they could not read.
+///
+/// A side is named as the reader names it - by the picker it stands under,
+/// and by the version that picker holds - because a warning that named the
+/// version alone would leave them matching ids against a heading that has
+/// scrolled away.
+///
+/// Where both pickers name one version the two sides are one: the picture
+/// shows that version against itself, so calling the reading a before or an
+/// after would invent a difference between it and itself.
+///
+/// Each side declares the gaps of the analyzers not wholly off in the
+/// comparison's cut, as a picture declares its own.
+fn partial_reads(
+    pair: &Pair<VersionId>,
+    readings: &Pair<Arc<Inspection>>,
+    cut: &Cut,
+    board: &Switchboard,
+) -> Vec<(String, Vec<DeclaredGap>)> {
+    let sides = if pair.before == pair.after {
+        vec![("Both sides", &pair.before, &readings.before)]
+    } else {
+        vec![
+            ("Before", &pair.before, &readings.before),
+            ("After", &pair.after, &readings.after),
+        ]
+    };
+    sides
+        .into_iter()
+        .filter_map(|(picker, id, reading)| {
+            let gaps = crate::declared(&reading.gaps, cut, board);
+            (!gaps.is_empty()).then(|| (format!("{picker} ({})", short(id)), gaps))
+        })
+        .collect()
 }
 
 /// The pair a comparison opens on: the newest version against the one
 /// before it. A project with a single version compares it with itself, and
 /// the picture then says nothing changed - which is the truth about it.
 /// None while the history lists no version at all.
-fn default_pair(versions: &[Version]) -> Option<(VersionId, VersionId)> {
+fn default_pair(versions: &[Version]) -> Option<Pair<VersionId>> {
     let after = versions.first()?;
     let before = versions.get(1).unwrap_or(after);
-    Some((before.id.clone(), after.id.clone()))
+    Some(Pair {
+        before: before.id.clone(),
+        after: after.id.clone(),
+    })
 }
 
 /// Every boundary standing above a change: the frames to open so each
@@ -427,7 +761,7 @@ fn default_pair(versions: &[Version]) -> Option<(VersionId, VersionId)> {
 /// own level. A changed dependency counts through both of its endpoints -
 /// a connection drawn between two surviving boundaries is as much a change
 /// as a boundary of its own.
-fn boundaries_hiding_changes(comparison: &Comparison) -> BTreeSet<ElementId> {
+pub(crate) fn boundaries_hiding_changes(comparison: &Comparison) -> BTreeSet<ElementId> {
     let union = comparison.union();
     let delta = comparison.delta();
     let changed = delta
@@ -542,43 +876,74 @@ fn reading_of(presences: &[Presence]) -> EdgeStatus {
 
 /// What the toolbar offers about a comparison: which two versions it is
 /// about, where the picture cuts them, the ways to move through it, and
-/// what the pair itself is worth saying.
-pub(crate) fn tools(ui: &mut egui::Ui, history: &History, session: &mut CompareSession) {
+/// what the pair itself is worth saying. What acts on the picture waits
+/// while no picture stands, and the pickers wait while a pair is read.
+pub(crate) fn tools(ui: &mut egui::Ui, history: &History, comparing: &mut Comparing) {
+    let Some(named) = comparing.pair().cloned() else {
+        return;
+    };
     ui.separator();
-    let mut named_another = picker(ui, "Before", &history.versions, &mut session.before);
-    named_another |= picker(ui, "After", &history.versions, &mut session.after);
-    if named_another {
-        session.retarget(history);
+    let mut picked = named.clone();
+    ui.add_enabled_ui(comparing.pickers_answer(), |ui| {
+        picker(ui, "Before", &history.versions, &mut picked.before);
+        picker(ui, "After", &history.versions, &mut picked.after);
+    });
+    if picked != named {
+        comparing
+            .pick(history, picked, ui.ctx().clone())
+            .expect("a picker that waits names no other version");
     }
     ui.separator();
-    if let Some(request) = switches::layer_buttons(ui) {
+    let mut session = comparing.standing_mut();
+    ui.add_enabled_ui(session.is_some(), |ui| {
+        picture_tools(ui, session.as_deref_mut());
+    });
+    if let Some(status) = session.and_then(|session| session.status.as_ref()) {
+        ui.separator();
+        ui.colored_label(ui.visuals().warn_fg_color, status);
+    }
+}
+
+/// The tools that act on the picture of a standing comparison, offered
+/// disabled while none stands.
+fn picture_tools(ui: &mut egui::Ui, mut session: Option<&mut CompareSession>) {
+    if let Some(request) = switches::layer_buttons(ui)
+        && let Some(session) = session.as_deref_mut()
+    {
         session.obey(request);
     }
-    if ui
-        .add_enabled(
-            !session.comparison.delta().is_empty(),
-            egui::Button::new("Focus changes"),
-        )
+    let changes = session
+        .as_deref()
+        .is_some_and(|session| !session.comparison.delta().is_empty());
+    let focus = ui
+        .add_enabled(changes, egui::Button::new("Focus changes"))
         .on_hover_text(
             "Open every boundary that hides a change, so each arrival, \
              each departure, and each change inside shows at its own level.",
-        )
-        .on_disabled_hover_text("These versions hold no change to focus")
-        .clicked()
+        );
+    let focus = if session.is_some() {
+        focus.on_disabled_hover_text("These versions hold no change to focus")
+    } else {
+        focus
+    };
+    if focus.clicked()
+        && let Some(session) = session.as_deref_mut()
     {
         session.focus_changes();
         session.refit();
     }
     let open = session
-        .scene
-        .as_ref()
+        .as_deref()
+        .and_then(|session| session.scene.as_ref().ok())
         .map(|scene| scene.view.open.len())
         .unwrap_or_default();
     if let Some(standing) = switches::standing(open) {
         ui.label(egui::RichText::new(standing).weak().small());
     }
     ui.separator();
-    if ui.button("Search (Ctrl+F)").clicked() {
+    if ui.button("Search (Ctrl+F)").clicked()
+        && let Some(session) = session.as_deref_mut()
+    {
         session.palette.open();
     }
     if ui
@@ -588,36 +953,36 @@ pub(crate) fn tools(ui: &mut egui::Ui, history: &History, session: &mut CompareS
              Home, or a double click on the background.",
         )
         .clicked()
+        && let Some(session) = session
     {
         session.refit();
     }
-    if let Some(status) = &session.status {
-        ui.separator();
-        ui.colored_label(ui.visuals().warn_fg_color, status);
-    }
 }
 
-/// One version picker. Answers true where the reader named another version.
-fn picker(ui: &mut egui::Ui, label: &str, versions: &[Version], chosen: &mut VersionId) -> bool {
-    let mut named_another = false;
+/// One version picker, naming another version in `chosen` where the reader
+/// picks one.
+fn picker(ui: &mut egui::Ui, label: &str, versions: &[Version], chosen: &mut VersionId) {
     egui::ComboBox::from_label(label)
-        .selected_text(
-            versions
-                .iter()
-                .find(|version| version.id == *chosen)
-                .map_or_else(|| short(chosen), entry),
-        )
+        .selected_text(picked_as(versions, chosen))
         .show_ui(ui, |ui| {
             for version in versions {
-                let picked = ui
-                    .selectable_value(chosen, version.id.clone(), entry(version))
+                ui.selectable_value(chosen, version.id.clone(), entry(version))
                     // The short id names the version everywhere; the whole
                     // one is what a reader pastes into their own tools.
                     .on_hover_text(version.id.as_str());
-                named_another |= picked.changed();
             }
-        });
-    named_another
+        })
+        .response
+        .on_disabled_hover_text("Waits until the versions named are read");
+}
+
+/// How the pickers name one version of those listed. A version the list
+/// leaves out is named by its short id alone.
+fn picked_as(versions: &[Version], id: &VersionId) -> String {
+    versions
+        .iter()
+        .find(|version| version.id == *id)
+        .map_or_else(|| short(id), entry)
 }
 
 /// How one version reads in a picker: the short id the reader knows from
@@ -635,21 +1000,36 @@ fn short(id: &VersionId) -> String {
     id.as_str().chars().take(SHORT_ID).collect()
 }
 
-/// The panel beside the comparison: what changed, about the whole picture
-/// or about the one thing the reader selected. It only reads - a
-/// comparison states what happened, and nothing here can answer back.
-pub(crate) fn panel(ui: &mut egui::Ui, session: &mut CompareSession) {
+/// The panel beside the comparison: what the comparison says, or why none
+/// stands. A pair being read has nothing to say beside its loader, so the
+/// panel does not stand meanwhile.
+pub(crate) fn panel(ui: &mut egui::Ui, comparing: &mut Comparing) {
+    match comparing {
+        Comparing::Standing(session) => story_panel(ui, session),
+        Comparing::NoVersion | Comparing::Unread(_) => {
+            if let Some(reason) = comparing.failure() {
+                crate::failure(ui, reason);
+            }
+        }
+        Comparing::Reading(_) => {}
+    }
+}
+
+/// What changed, about the whole picture or about the one thing the reader
+/// selected. It only reads - a comparison states what happened, and nothing
+/// here can answer back.
+fn story_panel(ui: &mut egui::Ui, session: &mut CompareSession) {
     // A comparison reads every difference between the two sides as something
     // that happened, so a side read only in part invents history: what the
     // analyzers missed in the older version arrives out of nowhere, and what
     // they missed in the newer one leaves. Which side is thin therefore
     // stands above the story, named, before the reader reads a single change
     // out of it.
-    let partial = session.partial_reads();
-    for (side, gaps) in &partial {
+    let partial = session.declarations();
+    for (side, declaration) in partial.iter() {
         ui.colored_label(
             ui.visuals().warn_fg_color,
-            format!("{side}: {}", crate::partial_read(gaps)),
+            format!("{side}: {}", declaration.warning),
         );
     }
     if !partial.is_empty() {
@@ -658,59 +1038,128 @@ pub(crate) fn panel(ui: &mut egui::Ui, session: &mut CompareSession) {
         // the painting.
         ui.separator();
     }
+    let story = session.story();
     egui::ScrollArea::vertical().show(ui, |ui| {
         ui.heading(format!(
             "From {} to {}",
-            short(&session.before),
-            short(&session.after)
+            short(&session.pair.before),
+            short(&session.pair.after)
         ));
-        match session.selection.clone() {
-            None => whole_story(ui, session),
-            Some(Selection::Node(id)) => boundary(ui, session, &id),
-            Some(Selection::Edge(relation)) => connection(ui, session, &relation),
+        match &*story {
+            Story::Whole(line) => whole_story(ui, line),
+            Story::Boundary {
+                name,
+                element,
+                told,
+            } => boundary(ui, name, element.as_ref(), told),
+            Story::Connection {
+                heading,
+                tally,
+                rows,
+            } => connection(ui, session, heading, tally, rows),
+            Story::Gone => {}
         }
-        for (side, gaps) in &partial {
+        for (side, declaration) in partial.iter() {
             crate::partial_read_files(
                 ui,
                 &format!("Where the reading of {side} stopped short:"),
-                gaps,
+                declaration,
             );
         }
     });
 }
 
-fn whole_story(ui: &mut egui::Ui, session: &CompareSession) {
-    let delta = session.comparison.delta();
+/// What the comparison's panel says, worked out once per selection and
+/// scene. A frame only paints it.
+enum Story {
+    /// Nothing is selected: what happened between the two versions as a
+    /// whole, in one line.
+    Whole(String),
+    Boundary {
+        name: String,
+        /// The box as the view draws it, for its marks; None where the view
+        /// draws no such box.
+        element: Option<Element>,
+        told: &'static str,
+    },
+    Connection {
+        heading: String,
+        /// How many of the dependencies behind it arrive, leave and stay.
+        tally: String,
+        rows: Vec<inspector::Row>,
+    },
+    /// The selection stands in no picture: the union could not be cut into one.
+    Gone,
+}
+
+impl Story {
+    fn of(
+        selection: Option<&Selection>,
+        scene: &Result<Scene, String>,
+        comparison: &Comparison,
+        renames: &Renames,
+        cut: &Cut,
+    ) -> Self {
+        let Some(selection) = selection else {
+            return Self::Whole(whole_line(comparison));
+        };
+        let Ok(scene) = scene else {
+            return Self::Gone;
+        };
+        let labels = Labels::renaming(&scene.view.graph, renames);
+        match selection {
+            Selection::Node(id) => Self::Boundary {
+                name: labels.qualified(id),
+                element: scene.view.graph.element(id).cloned(),
+                told: told(scene.nodes.get(id).copied()),
+            },
+            Selection::Edge(relation) => Self::Connection {
+                heading: format!(
+                    "{} {} {}",
+                    labels.qualified(&relation.from),
+                    glyph::OUTWARD,
+                    labels.qualified(&relation.to)
+                ),
+                tally: tally(comparison, &scene.view, relation),
+                rows: dependency_rows(comparison, &scene.view, cut, relation),
+            },
+        }
+    }
+}
+
+/// What happened between the two versions, counted in one line.
+fn whole_line(comparison: &Comparison) -> String {
+    let delta = comparison.delta();
     let dependencies = |relations: &[Relation]| {
         relations
             .iter()
             .filter(|relation| relation.kind == RelationKind::DependsOn)
             .count()
     };
-    ui.label(format!(
+    format!(
         "{} boundaries arrive, {} leave, {} change inside; {} dependencies arrive, {} leave.",
         delta.added_elements.len(),
         delta.removed_elements.len(),
         delta.changed_elements.len(),
         dependencies(&delta.added_relations),
         dependencies(&delta.removed_relations),
-    ));
+    )
+}
+
+fn whole_story(ui: &mut egui::Ui, line: &str) {
+    ui.label(line);
     ui.separator();
     ui.label("Green arrives, red leaves, amber stands in both versions and changes inside.");
     ui.label("Select a boundary or a connection to read what happened to it.");
 }
 
-fn boundary(ui: &mut egui::Ui, session: &CompareSession, id: &ElementId) {
-    let Ok(scene) = &session.scene else {
-        return;
-    };
-    let labels = Labels::renaming(&scene.view.graph, &session.renames);
-    ui.label(labels.qualified(id));
-    if let Some(element) = scene.view.graph.element(id) {
+fn boundary(ui: &mut egui::Ui, name: &str, element: Option<&Element>, told: &str) {
+    ui.label(name);
+    if let Some(element) = element {
         inspector::marks(ui, element);
     }
     ui.separator();
-    ui.label(told(scene.nodes.get(id).copied()));
+    ui.label(told);
 }
 
 /// What one box says about itself, in words.
@@ -730,23 +1179,29 @@ fn told(status: Option<NodeStatus>) -> &'static str {
 /// behind it arrive, leave and stay, and then each of them. A row leads to
 /// the boundary its dependency's source shows up as, as a row in Explore
 /// does.
-fn connection(ui: &mut egui::Ui, session: &mut CompareSession, relation: &Relation) {
-    let Ok(scene) = &session.scene else {
-        return;
-    };
-    let labels = Labels::renaming(&scene.view.graph, &session.renames);
-    ui.label(format!(
-        "{} {} {}",
-        labels.qualified(&relation.from),
-        glyph::OUTWARD,
-        labels.qualified(&relation.to)
-    ));
+fn connection(
+    ui: &mut egui::Ui,
+    session: &mut CompareSession,
+    heading: &str,
+    tally: &str,
+    rows: &[inspector::Row],
+) {
+    ui.label(heading);
     ui.separator();
-    let presences: Vec<Presence> = scene
-        .view
+    ui.label(tally);
+    if let Some(target) = inspector::concrete_dependencies(ui, rows) {
+        session.selection = Some(target.clone());
+        session.reveal(&target);
+    }
+}
+
+/// How many of the dependencies behind one drawn connection arrive, leave
+/// and stay, in one line.
+fn tally(comparison: &Comparison, view: &BoundaryView, relation: &Relation) -> String {
+    let presences: Vec<Presence> = view
         .concrete_behind(relation)
         .iter()
-        .filter_map(|concrete| session.comparison.presence_of_relation(concrete))
+        .filter_map(|concrete| comparison.presence_of_relation(concrete))
         .collect();
     let counted = |wanted: Presence| {
         presences
@@ -754,17 +1209,12 @@ fn connection(ui: &mut egui::Ui, session: &mut CompareSession, relation: &Relati
             .filter(|presence| **presence == wanted)
             .count()
     };
-    ui.label(format!(
+    format!(
         "{} dependencies arrive, {} leave, {} stay.",
         counted(Presence::OnlyAfter),
         counted(Presence::OnlyBefore),
         counted(Presence::InBoth),
-    ));
-    let rows = dependency_rows(&session.comparison, &scene.view, &session.cut, relation);
-    if let Some(target) = inspector::concrete_dependencies(ui, &rows) {
-        session.selection = Some(target.clone());
-        session.reveal(&target);
-    }
+    )
 }
 
 /// The concrete dependencies behind one drawn connection, each saying
@@ -807,8 +1257,22 @@ fn fate_of(presence: Option<Presence>) -> inspector::Fate {
     }
 }
 
+/// What stands where the comparison's picture stands: the picture, the
+/// loader while the pair is read, or why no comparison stands.
+pub(crate) fn picture(ui: &mut egui::Ui, comparing: &mut Comparing) {
+    match comparing {
+        Comparing::Standing(session) => canvas(ui, session),
+        Comparing::Reading(reading) => loader::show(ui, reading.job.progress()),
+        Comparing::NoVersion | Comparing::Unread(_) => {
+            if let Some(reason) = comparing.failure() {
+                ui.colored_label(ui.visuals().error_fg_color, reason);
+            }
+        }
+    }
+}
+
 /// The boundary canvas of a comparison, and what a click on it does.
-pub(crate) fn picture(ui: &mut egui::Ui, session: &mut CompareSession) {
+fn canvas(ui: &mut egui::Ui, session: &mut CompareSession) {
     session.viewport = ui.max_rect();
     let scene = match &session.scene {
         Err(reason) => {
@@ -835,6 +1299,8 @@ pub(crate) fn picture(ui: &mut egui::Ui, session: &mut CompareSession) {
             counts: &session.counts,
             selected_edge,
             selected_node,
+            focus: focus_in(&mut session.focus, scene, session.selection.as_ref()),
+            outline: &scene.outline,
             // Nothing is drawn in a comparison; there is no source to pick.
             draw_source: None,
         },
@@ -846,21 +1312,31 @@ pub(crate) fn picture(ui: &mut egui::Ui, session: &mut CompareSession) {
     }
 }
 
-/// The switch panel of the comparison, over its own cut.
-pub(crate) fn switches(ui: &mut egui::Ui, session: &mut CompareSession) {
-    if let Some(flip) = switches::panel(ui, &session.cut, &session.board) {
+/// The switch panel of the comparison, over its own cut, while a comparison
+/// stands.
+pub(crate) fn switches(ui: &mut egui::Ui, comparing: &mut Comparing) {
+    if let Some(session) = comparing.standing_mut()
+        && let Some(flip) = switches::panel(ui, &session.cut, &session.board)
+    {
         session.flip(&flip);
     }
 }
 
-/// The search and the keys that stand over the comparison. Escape is not
-/// among them: nothing here waits for a click, and nothing scopes the
-/// picture, so there is nothing to step out of.
-pub(crate) fn overlay(ctx: &egui::Context, session: &mut CompareSession) {
+/// The search and the keys that stand over the comparison, while one
+/// stands. Escape is not among them: nothing here waits for a click, and
+/// nothing scopes the picture, so there is nothing to step out of.
+pub(crate) fn overlay(ctx: &egui::Context, comparing: &mut Comparing) {
+    if let Some(session) = comparing.standing_mut() {
+        overlay_standing(ctx, session);
+    }
+}
+
+fn overlay_standing(ctx: &egui::Context, session: &mut CompareSession) {
     let found = palette::show(
         ctx,
         &mut session.palette,
         session.comparison.union(),
+        session.generation,
         session.viewport,
     );
     if let Some(hit) = found {
@@ -881,7 +1357,7 @@ pub(crate) fn overlay(ctx: &egui::Context, session: &mut CompareSession) {
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{DependencyKind, DependencyOrigin};
+    use cutaway_architecture::{ArchitectureGraph, DependencyKind, DependencyOrigin};
     use cutaway_inspection::ports::source_analyzer::GapReason;
     use cutaway_inspection::ports::source_tree::SourcePath;
 
@@ -889,7 +1365,14 @@ mod tests {
     use eframe::egui::vec2;
 
     use super::*;
-    use crate::fixture::{analyzer, graph_of as wired, id};
+    use std::time::Duration;
+
+    use cutaway_inspection::ports::progress::ProgressObserver;
+
+    use crate::fixture::{
+        BROKEN, analyzer, counted_versions, graph_of as wired, held_versions, id, listed,
+        version_reading,
+    };
     use crate::label::{Aside, FileCount};
 
     fn opened(before: &ArchitectureGraph, after: &ArchitectureGraph) -> BTreeSet<ElementId> {
@@ -951,7 +1434,7 @@ mod tests {
 
     fn pair(ids: &[&str]) -> Option<(String, String)> {
         let versions: Vec<Version> = ids.iter().map(|id| version(id)).collect();
-        default_pair(&versions).map(|(before, after)| (before.to_string(), after.to_string()))
+        default_pair(&versions).map(|pair| (pair.before.to_string(), pair.after.to_string()))
     }
 
     #[test]
@@ -982,7 +1465,7 @@ mod tests {
         let thin: Vec<String> = thin.iter().map(|id| (*id).to_owned()).collect();
         History::new(
             versions.iter().map(|id| version(id)).collect(),
-            Box::new(move |id: &VersionId| {
+            Box::new(move |id: &VersionId, _: &dyn ProgressObserver| {
                 let unreadable = DeclaredGap {
                     analyzer: analyzer(),
                     path: SourcePath::new("src/unreadable.rs").unwrap(),
@@ -1005,11 +1488,177 @@ mod tests {
         )
     }
 
+    /// The comparison of the history's default pair, read on this thread.
+    fn standing(history: &History) -> CompareSession {
+        let pair = default_pair(&history.versions).expect("the history lists a version");
+        read_pair(
+            history.order(pair, Carried::default()),
+            &history.inspect,
+            &Progress::new(),
+        )
+        .outcome
+        .unwrap_or_else(|unread| panic!("the pair reads: {}", unread.reason))
+    }
+
+    fn named(before: &str, after: &str) -> Pair<VersionId> {
+        Pair {
+            before: VersionId::new(before).unwrap(),
+            after: VersionId::new(after).unwrap(),
+        }
+    }
+
+    /// The versions a comparison picks from, newest first: three that read
+    /// as [`version_reading`] has them, and one that cannot be read.
+    const VERSIONS: [&str; 4] = ["v3", "v2", "v1", BROKEN];
+
+    /// Takes up the reading in flight once it has ended.
+    fn settle(comparing: &mut Comparing, history: &mut History) {
+        while comparing.progress().is_some() {
+            std::thread::sleep(Duration::from_millis(1));
+            comparing.take_read(history);
+        }
+    }
+
+    #[test]
+    fn showing_compare_starts_reading_the_newest_pair_while_the_pickers_wait() {
+        let (inspect, gate) = held_versions(version_reading);
+        let mut history = History::new(listed(&VERSIONS), inspect);
+
+        let mut comparing = Comparing::asked(&history, egui::Context::default());
+
+        assert_eq!(gate.asked().as_str(), "v2", "the before side is read first");
+        assert_eq!(comparing.pair(), Some(&named("v2", "v3")));
+        assert!(comparing.progress().is_some(), "the loader stands");
+        assert!(
+            comparing.standing().is_none(),
+            "no picture stands while the pair is read"
+        );
+        assert!(!comparing.pickers_answer());
+        assert_eq!(
+            comparing.pick(&history, named("v1", "v3"), egui::Context::default()),
+            Err(PickersWait)
+        );
+        assert_eq!(
+            comparing.pair(),
+            Some(&named("v2", "v3")),
+            "the pair being read stands"
+        );
+        gate.release();
+        gate.answer();
+        settle(&mut comparing, &mut history);
+    }
+
+    #[test]
+    fn the_loader_names_the_version_it_reads_as_its_picker_names_it() {
+        let (inspect, gate) = held_versions(version_reading);
+        let mut history = History::new(listed(&VERSIONS), inspect);
+        let mut comparing = Comparing::asked(&history, egui::Context::default());
+
+        gate.asked();
+
+        assert_eq!(
+            comparing.progress().and_then(Progress::subject).as_deref(),
+            Some("Reading v2  what v2 did")
+        );
+        gate.release();
+        gate.answer();
+        settle(&mut comparing, &mut history);
+    }
+
+    #[test]
+    fn a_finished_read_stands_the_comparison_of_the_pair_and_the_pickers_answer() {
+        let (inspect, _) = counted_versions(version_reading);
+        let mut history = History::new(listed(&VERSIONS), inspect);
+        let mut comparing = Comparing::asked(&history, egui::Context::default());
+
+        settle(&mut comparing, &mut history);
+
+        let session = comparing.standing().expect("the comparison stands");
+        assert_eq!(session.pair, named("v2", "v3"));
+        assert!(session.scene.is_ok(), "its picture is painted");
+        assert!(comparing.pickers_answer());
+    }
+
+    #[test]
+    fn a_version_read_once_is_not_read_again_for_a_later_pair() {
+        let (inspect, calls) = counted_versions(version_reading);
+        let mut history = History::new(listed(&VERSIONS), inspect);
+        let context = egui::Context::default();
+        let mut comparing = Comparing::asked(&history, context.clone());
+        settle(&mut comparing, &mut history);
+
+        comparing
+            .pick(&history, named("v1", "v2"), context)
+            .expect("the pickers answer");
+        settle(&mut comparing, &mut history);
+
+        assert!(comparing.standing().is_some(), "the later pair stands");
+        assert_eq!(
+            [calls.of("v1"), calls.of("v2"), calls.of("v3")],
+            [1, 1, 1],
+            "every version is read once"
+        );
+    }
+
+    #[test]
+    fn a_failed_read_shows_its_reason_and_the_pickers_answer_with_the_pair_kept() {
+        let (inspect, _) = counted_versions(version_reading);
+        let mut history = History::new(listed(&VERSIONS), inspect);
+        let context = egui::Context::default();
+        let mut comparing = Comparing::asked(&history, context.clone());
+        settle(&mut comparing, &mut history);
+
+        comparing
+            .pick(&history, named(BROKEN, "v3"), context.clone())
+            .expect("the pickers answer");
+        settle(&mut comparing, &mut history);
+
+        assert!(comparing.standing().is_none(), "no picture stands");
+        assert_eq!(
+            comparing.failure(),
+            Some("cannot read the repository at that version: the commit cannot be read")
+        );
+        assert!(comparing.pickers_answer());
+        assert_eq!(comparing.pair(), Some(&named(BROKEN, "v3")));
+        comparing
+            .pick(&history, named("v1", "v3"), context)
+            .expect("the pickers answer another pair");
+        settle(&mut comparing, &mut history);
+        assert!(comparing.standing().is_some(), "the other pair stands");
+    }
+
+    #[test]
+    fn a_picked_pair_keeps_the_boundaries_the_pair_before_it_opened() {
+        let (inspect, _) = counted_versions(version_reading);
+        let mut history = History::new(listed(&VERSIONS), inspect);
+        let context = egui::Context::default();
+        let mut comparing = Comparing::asked(&history, context.clone());
+        settle(&mut comparing, &mut history);
+        let session = comparing.standing_mut().expect("the comparison stands");
+        session.expand(&id("a"));
+        let opened = session.cut.open.clone();
+        assert!(opened.contains(&id("a")), "the reader opened a box");
+
+        comparing
+            .pick(&history, named("v1", "v3"), context)
+            .expect("the pickers answer");
+        settle(&mut comparing, &mut history);
+
+        let open = &comparing
+            .standing()
+            .expect("the later pair stands")
+            .cut
+            .open;
+        assert!(
+            open.is_superset(&opened),
+            "every box open before stays open: {opened:?} against {open:?}"
+        );
+    }
+
     /// The sides a comparison declares as read only in part, in the order it
     /// declares them.
     fn declared(history: &History) -> Vec<String> {
-        CompareSession::build(history)
-            .expect("the history lists a version")
+        standing(history)
             .partial_reads()
             .into_iter()
             .map(|(side, _)| side)
@@ -1032,13 +1681,32 @@ mod tests {
 
     #[test]
     fn a_side_declares_no_gap_of_an_analyzer_switched_wholly_off() {
-        let mut session = CompareSession::build(&history(&["newer", "older"], &["older"]))
-            .expect("the history lists a version");
+        let mut session = standing(&history(&["newer", "older"], &["older"]));
         session.flip(&switches::Flip::Analyzer(analyzer()));
         assert!(
             session.partial_reads().is_empty(),
             "with nothing of the analyzer in the picture, nothing of it is missing"
         );
+    }
+
+    #[test]
+    fn the_declared_sides_follow_a_flip_of_the_switches() {
+        let mut session = standing(&history(&["newer", "older"], &["older"]));
+        assert_eq!(session.declarations().len(), 1);
+
+        session.flip(&switches::Flip::Analyzer(analyzer()));
+
+        assert!(session.declarations().is_empty());
+    }
+
+    #[test]
+    fn the_story_follows_the_selection() {
+        let mut session = standing(&history(&["newer", "older"], &[]));
+        assert!(matches!(*session.story(), Story::Whole(_)));
+
+        session.selection = Some(Selection::Node(ElementId::root()));
+
+        assert!(matches!(*session.story(), Story::Boundary { .. }));
     }
 
     #[test]
@@ -1231,7 +1899,7 @@ mod tests {
     fn opening_a_box_leaves_its_corner_where_it_stood_on_the_screen() {
         let history = History::new(
             vec![version("newer"), version("older")],
-            Box::new(|_: &VersionId| {
+            Box::new(|_: &VersionId, _: &dyn ProgressObserver| {
                 Ok(Inspection {
                     graph: wired(
                         &["a", "b", "a/one.rs", "a/two.rs", "b/one.rs"],
@@ -1242,7 +1910,7 @@ mod tests {
                 })
             }),
         );
-        let mut session = CompareSession::build(&history).expect("the history lists a version");
+        let mut session = standing(&history);
         let camera = session
             .camera
             .hold(TSTransform::new(vec2(-40.0, 25.0), 0.6));
@@ -1273,7 +1941,7 @@ mod tests {
     fn a_file_moved_between_versions_counts_twice_in_its_closed_parent() {
         let history = History::new(
             vec![version("newer"), version("older")],
-            Box::new(|version: &VersionId| {
+            Box::new(|version: &VersionId, _: &dyn ProgressObserver| {
                 let folder = if version.as_str() == "older" {
                     "x"
                 } else {
@@ -1291,7 +1959,7 @@ mod tests {
                 })
             }),
         );
-        let session = CompareSession::build(&history).expect("the history lists a version");
+        let session = standing(&history);
 
         let label = Labels::of(session.comparison.union())
             .counting(&session.counts)

@@ -89,24 +89,20 @@ impl Plan {
     /// States how one element changes. A subject that already carries a
     /// modification takes this one instead: one element, one future.
     pub fn plan_modification(&mut self, modification: Modification) {
-        self.discard_modification(&modification.subject);
-        self.modifications.push(modification);
+        self.modifications.replace(modification);
     }
 
     pub fn discard_modification(&mut self, subject: &ElementId) {
-        self.modifications
-            .retain(|modification| &modification.subject != subject);
+        self.modifications.remove(subject);
     }
 
     #[must_use]
     pub fn modification_of(&self, subject: &ElementId) -> Option<&Modification> {
-        self.modifications
-            .iter()
-            .find(|modification| &modification.subject == subject)
+        self.modifications.get(subject)
     }
 
     pub fn modifications(&self) -> impl Iterator<Item = &Modification> {
-        self.modifications.iter()
+        self.modifications.as_slice().iter()
     }
 }
 

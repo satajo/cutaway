@@ -3,6 +3,7 @@ use cutaway_architecture::{ArchitectureGraph, Relation};
 use crate::annotation::{Annotation, Note, Subject};
 use crate::change_set::{ChangeSet, ProposedChange};
 use crate::modification::Modification;
+use crate::ordered::{Changes, Ordered};
 
 /// A complete markup of an architecture: the proposed changes, each with an
 /// optional rationale, the modifications of elements that stay, and
@@ -12,11 +13,12 @@ use crate::modification::Modification;
 /// checks against after the work lands.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Plan {
-    changes: Vec<PlannedChange>,
-    annotations: Vec<Annotation>,
-    /// At most one per subject. The modification API lives beside the type
-    /// it stores, in [`crate::modification`].
-    pub(crate) modifications: Vec<Modification>,
+    /// The whole-element questions are answered in [`crate::element`].
+    pub(crate) changes: Changes,
+    annotations: Ordered<Annotation>,
+    /// The modification API lives beside the type it stores, in
+    /// [`crate::modification`].
+    pub(crate) modifications: Ordered<Modification>,
 }
 
 /// One proposed change and why it is proposed.
@@ -34,38 +36,46 @@ impl Plan {
 
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.changes.is_empty() && self.annotations.is_empty() && self.modifications.is_empty()
+        self.changes.as_slice().is_empty()
+            && self.annotations.as_slice().is_empty()
+            && self.modifications.as_slice().is_empty()
     }
 
     #[must_use]
     pub fn changes(&self) -> &[PlannedChange] {
-        &self.changes
+        self.changes.as_slice()
     }
 
     #[must_use]
     pub fn annotations(&self) -> &[Annotation] {
-        &self.annotations
+        self.annotations.as_slice()
     }
 
     pub fn propose(&mut self, change: ProposedChange) -> Result<(), PlanError> {
-        if self.changes.iter().any(|planned| planned.change == change) {
-            return Err(PlanError::AlreadyPlanned { change });
-        }
-        self.changes.push(PlannedChange { change, note: None });
-        Ok(())
+        self.changes
+            .push(PlannedChange { change, note: None })
+            .map_err(|refused| PlanError::AlreadyPlanned {
+                change: refused.change,
+            })
     }
 
     /// Withdraws a proposed change, note included.
     pub fn retract(&mut self, change: &ProposedChange) -> Result<(), PlanError> {
-        let index = self
-            .changes
-            .iter()
-            .position(|planned| &planned.change == change)
-            .ok_or_else(|| PlanError::NotPlanned {
-                change: change.clone(),
-            })?;
-        self.changes.remove(index);
-        Ok(())
+        self.retract_all([change])
+    }
+
+    /// Withdraws every change of `changes`, notes included, in one pass
+    /// over the plan. A change the plan does not hold, or one named twice,
+    /// is refused as [`PlanError::NotPlanned`] and the plan stays as it was.
+    pub fn retract_all<'a>(
+        &mut self,
+        changes: impl IntoIterator<Item = &'a ProposedChange>,
+    ) -> Result<(), PlanError> {
+        self.changes
+            .remove_all(changes)
+            .map_err(|refused| PlanError::NotPlanned {
+                change: refused.clone(),
+            })
     }
 
     /// Sets or clears the rationale of an already proposed change.
@@ -76,8 +86,7 @@ impl Plan {
     ) -> Result<(), PlanError> {
         let planned = self
             .changes
-            .iter_mut()
-            .find(|planned| &planned.change == change)
+            .get_mut(change)
             .ok_or_else(|| PlanError::NotPlanned {
                 change: change.clone(),
             })?;
@@ -87,50 +96,42 @@ impl Plan {
 
     /// Sets or replaces the annotation of a subject.
     pub fn annotate(&mut self, subject: Subject, note: Note) {
-        self.clear_annotation(&subject);
-        self.annotations.push(Annotation { subject, note });
+        self.annotations.replace(Annotation { subject, note });
     }
 
     pub fn clear_annotation(&mut self, subject: &Subject) {
-        self.annotations
-            .retain(|annotation| &annotation.subject != subject);
+        self.annotations.remove(subject);
     }
 
     #[must_use]
     pub fn annotation_of(&self, subject: &Subject) -> Option<&Note> {
         self.annotations
-            .iter()
-            .find(|annotation| &annotation.subject == subject)
+            .get(subject)
             .map(|annotation| &annotation.note)
     }
 
     #[must_use]
     pub fn note_of(&self, change: &ProposedChange) -> Option<&Note> {
         self.changes
-            .iter()
-            .find(|planned| &planned.change == change)
+            .get(change)
             .and_then(|planned| planned.note.as_ref())
     }
 
     #[must_use]
     pub fn plans_removal_of(&self, relation: &Relation) -> bool {
-        self.changes.iter().any(|planned| {
-            matches!(&planned.change, ProposedChange::RemoveRelation(removed) if removed == relation)
-        })
+        self.changes.removes_relation(relation)
     }
 
     #[must_use]
     pub fn plans_addition_of(&self, relation: &Relation) -> bool {
-        self.changes.iter().any(|planned| {
-            matches!(&planned.change, ProposedChange::AddRelation(added) if added == relation)
-        })
+        self.changes.adds_relation(relation)
     }
 
     /// The plan's changes as a bare change set, ready to apply to a graph.
     #[must_use]
     pub fn change_set(&self) -> ChangeSet {
         let mut changes = ChangeSet::new();
-        for planned in &self.changes {
+        for planned in self.changes.as_slice() {
             changes.propose(planned.change.clone());
         }
         changes
@@ -154,12 +155,12 @@ impl Plan {
     #[must_use]
     pub fn viewed_architecture(&self, base: &ArchitectureGraph) -> ArchitectureGraph {
         let mut graph = base.clone();
-        for planned in &self.changes {
+        for planned in self.changes.as_slice() {
             if let ProposedChange::AddElement(element) = &planned.change {
                 let _ = graph.add_element(element.to_element());
             }
         }
-        for planned in &self.changes {
+        for planned in self.changes.as_slice() {
             if let ProposedChange::AddRelation(relation) = &planned.change {
                 let _ = graph.add_relation(relation.clone());
             }
@@ -283,6 +284,180 @@ mod tests {
             Some(&Note::new("second").unwrap())
         );
         assert_eq!(plan.annotations().len(), 1);
+    }
+
+    #[test]
+    fn retracting_a_change_leaves_every_later_change_and_its_note_in_reach() {
+        let mut plan = Plan::new();
+        let (first, second, third) = (
+            ProposedChange::RemoveRelation(relation("a", "b")),
+            ProposedChange::AddRelation(relation("a", "c")),
+            ProposedChange::RemoveRelation(relation("b", "c")),
+        );
+        for change in [&first, &second, &third] {
+            plan.propose(change.clone()).unwrap();
+        }
+        plan.explain(&third, Some(Note::new("last").unwrap()))
+            .unwrap();
+        plan.retract(&first).unwrap();
+
+        assert_eq!(plan.note_of(&third), Some(&Note::new("last").unwrap()));
+        plan.explain(&second, Some(Note::new("middle").unwrap()))
+            .unwrap();
+        assert_eq!(plan.changes()[0].note, Some(Note::new("middle").unwrap()));
+        plan.retract(&third).unwrap();
+        assert!(!plan.plans_removal_of(&relation("b", "c")));
+        assert!(plan.plans_addition_of(&relation("a", "c")));
+    }
+
+    #[test]
+    fn a_change_retracted_and_proposed_again_is_planned_last() {
+        let mut replanned = Plan::new();
+        for change in [
+            ProposedChange::RemoveRelation(relation("a", "b")),
+            ProposedChange::AddRelation(relation("a", "c")),
+        ] {
+            replanned.propose(change).unwrap();
+        }
+        let change = ProposedChange::RemoveRelation(relation("a", "b"));
+        replanned.retract(&change).unwrap();
+        replanned.propose(change.clone()).unwrap();
+
+        let mut planned_once = Plan::new();
+        for change in [
+            ProposedChange::AddRelation(relation("a", "c")),
+            ProposedChange::RemoveRelation(relation("a", "b")),
+        ] {
+            planned_once.propose(change).unwrap();
+        }
+        assert!(replanned.plans_removal_of(&relation("a", "b")));
+        assert_eq!(replanned, planned_once);
+    }
+
+    #[test]
+    fn annotating_a_subject_again_moves_its_note_last_and_leaves_the_others_in_reach() {
+        let (first, second) = (
+            Subject::Relation(relation("a", "b")),
+            Subject::Relation(relation("a", "c")),
+        );
+        let mut reannotated = Plan::new();
+        reannotated.annotate(first.clone(), Note::new("one").unwrap());
+        reannotated.annotate(second.clone(), Note::new("two").unwrap());
+        reannotated.annotate(first.clone(), Note::new("three").unwrap());
+
+        let mut annotated_once = Plan::new();
+        annotated_once.annotate(second.clone(), Note::new("two").unwrap());
+        annotated_once.annotate(first.clone(), Note::new("three").unwrap());
+        assert_eq!(reannotated, annotated_once);
+
+        reannotated.clear_annotation(&second);
+        assert_eq!(
+            reannotated.annotation_of(&first),
+            Some(&Note::new("three").unwrap())
+        );
+    }
+
+    #[test]
+    fn two_planned_elements_sharing_an_id_are_retracted_one_at_a_time() {
+        use cutaway_architecture::ElementName;
+
+        use crate::element::{PlannedElement, PlannedKind};
+
+        let [directory, file] = [PlannedKind::Directory, PlannedKind::File].map(|kind| {
+            ProposedChange::AddElement(
+                PlannedElement::within(
+                    &ElementId::new("a").unwrap(),
+                    kind,
+                    ElementName::new("x").unwrap(),
+                )
+                .unwrap(),
+            )
+        });
+        let mut plan = Plan::new();
+        plan.propose(directory.clone()).unwrap();
+        plan.propose(file.clone()).unwrap();
+
+        plan.retract(&directory).unwrap();
+        assert!(plan.plans_addition_of_element(&ElementId::new("a/x").unwrap()));
+        plan.retract(&file).unwrap();
+        assert!(!plan.plans_addition_of_element(&ElementId::new("a/x").unwrap()));
+        assert!(plan.is_empty());
+    }
+
+    fn five_changes_with_notes() -> (Plan, Vec<ProposedChange>) {
+        use cutaway_architecture::ElementName;
+
+        use crate::element::{PlannedElement, PlannedKind};
+
+        let [directory, file] = [PlannedKind::Directory, PlannedKind::File].map(|kind| {
+            ProposedChange::AddElement(
+                PlannedElement::within(
+                    &ElementId::new("a").unwrap(),
+                    kind,
+                    ElementName::new("x").unwrap(),
+                )
+                .unwrap(),
+            )
+        });
+        let changes = vec![
+            ProposedChange::RemoveRelation(relation("a", "b")),
+            directory,
+            ProposedChange::AddRelation(relation("a", "c")),
+            file,
+            ProposedChange::RemoveElement(ElementId::new("b").unwrap()),
+        ];
+        let mut plan = Plan::new();
+        for (number, change) in changes.iter().enumerate() {
+            plan.propose(change.clone()).unwrap();
+            plan.explain(change, Some(Note::new(format!("note {number}")).unwrap()))
+                .unwrap();
+        }
+        (plan, changes)
+    }
+
+    #[test]
+    fn retracting_many_changes_at_once_leaves_the_plan_equal_to_retracting_them_one_at_a_time() {
+        let (plan, changes) = five_changes_with_notes();
+        let leaving = [&changes[3], &changes[0], &changes[2]];
+
+        let mut one_at_a_time = plan.clone();
+        for change in leaving {
+            one_at_a_time.retract(change).unwrap();
+        }
+        let mut at_once = plan;
+        at_once.retract_all(leaving).unwrap();
+
+        assert_eq!(at_once, one_at_a_time);
+        assert_eq!(
+            at_once.note_of(&changes[4]),
+            Some(&Note::new("note 4").unwrap())
+        );
+        assert!(at_once.plans_addition_of_element(&ElementId::new("a/x").unwrap()));
+        assert!(!at_once.plans_removal_of(&relation("a", "b")));
+        at_once.retract_all([&changes[1], &changes[4]]).unwrap();
+        assert!(at_once.is_empty());
+    }
+
+    #[test]
+    fn retracting_many_changes_refuses_them_all_when_one_is_not_in_the_plan() {
+        let (plan, changes) = five_changes_with_notes();
+        let stranger = ProposedChange::AddRelation(relation("c", "a"));
+
+        let mut retracted = plan.clone();
+        assert_eq!(
+            retracted.retract_all([&changes[0], &stranger, &changes[2]]),
+            Err(PlanError::NotPlanned { change: stranger })
+        );
+        assert_eq!(retracted, plan);
+
+        assert_eq!(
+            retracted.retract_all([&changes[0], &changes[0]]),
+            Err(PlanError::NotPlanned {
+                change: changes[0].clone()
+            }),
+            "a change named twice is not in the plan the second time"
+        );
+        assert_eq!(retracted, plan);
     }
 
     #[test]

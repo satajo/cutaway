@@ -1,11 +1,14 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use cutaway_architecture::{
     AnalyzerName, ArchitectureGraph, DependencyOrigin, Element, ElementId, ElementKind, GraphError,
     Mark, Relation, RelationKind,
 };
 
+use crate::analysis::{WorkerUnavailable, available_workers};
+use crate::ports::progress::{InspectionStep, ProgressObserver};
 use crate::ports::source_analyzer::{
     AnySourceAnalyzer, DeclarationRef, DependencyEnd, DependencyStart, GapReason, SourceStructure,
     write_directory, write_gap,
@@ -30,22 +33,44 @@ use crate::tree::Tree;
 /// stands there, its reading is thin rather than absent, and every such
 /// place comes out declared beside the graph.
 ///
-/// Inspection fails when the sources cannot be read, when a result names a
-/// directory, file or declaration the tree does not hold, when a
-/// declaration lies inside itself, and when two declarations share one id.
+/// Inspection fails when the sources cannot be read, when the machine will
+/// not start a thread to read them on, when a result names a directory,
+/// file or declaration the tree does not hold, when a declaration lies
+/// inside itself, and when two declarations share one id.
+///
+/// The analyzers run one after another in the order of the list, each
+/// reading its files on every core of the machine; what comes out is what
+/// reading on one core yields. The observer is told each step as it begins
+/// and each file as it is read.
 pub fn inspect(
     tree: &dyn SourceTree,
     analyzers: &[&dyn AnySourceAnalyzer],
+    observer: &dyn ProgressObserver,
 ) -> Result<Inspection, InspectionError> {
+    inspect_on(tree, analyzers, available_workers(), observer)
+}
+
+/// Inspects as [`inspect`] does, each analyzer reading its files on
+/// `workers` threads.
+pub(crate) fn inspect_on(
+    tree: &dyn SourceTree,
+    analyzers: &[&dyn AnySourceAnalyzer],
+    workers: NonZeroUsize,
+    observer: &dyn ProgressObserver,
+) -> Result<Inspection, InspectionError> {
+    observer.step(InspectionStep::ReadingTree);
     let files = tree.files()?;
     let readings: Vec<Reading> = analyzers
         .iter()
-        .map(|analyzer| Reading {
-            analyzer: analyzer.name(),
-            structure: analyzer.analyze(&files),
+        .map(|analyzer| {
+            Ok(Reading {
+                analyzer: analyzer.name(),
+                structure: analyzer.analyze(&files, workers, observer)?,
+            })
         })
-        .collect();
+        .collect::<Result<_, WorkerUnavailable>>()?;
 
+    observer.step(InspectionStep::Assembling);
     let mut skeleton = Tree::of(&files);
     for reading in &readings {
         reading.mark(&mut skeleton)?;
@@ -71,7 +96,7 @@ pub fn inspect(
 /// The two travel together because they answer one question. A picture built
 /// on a partial read is still a picture worth showing, and it may only be
 /// shown by someone who can say where it is thin.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Inspection {
     pub graph: ArchitectureGraph,
     pub gaps: Vec<DeclaredGap>,
@@ -98,6 +123,8 @@ impl fmt::Display for DeclaredGap {
 pub enum InspectionError {
     #[error(transparent)]
     Source(#[from] SourceTreeError),
+    #[error(transparent)]
+    Worker(#[from] WorkerUnavailable),
     #[error("the {analyzer} analyzer {missing}, which the sources do not hold")]
     Missing {
         analyzer: AnalyzerName,
@@ -304,12 +331,14 @@ fn end_kind(end: &DependencyEnd) -> ElementKind {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeSet;
+    use std::sync::Mutex;
 
     use cutaway_architecture::{
         Colour, DeclarationKind, DependencyKind, ElementName, Fingerprint, MarkLabel, PackageName,
     };
 
     use super::*;
+    use crate::ports::progress::Unobserved;
     use crate::ports::source_analyzer::{
         AnalysisGap, Declaration, DeclaredEnd, Dependency, DirectoryMark, Enclosing, FileReading,
         SourceAnalyzer, Surveyed,
@@ -391,6 +420,8 @@ mod tests {
     impl SourceAnalyzer for FakeAnalyzer {
         type Survey = ();
         type Reading = ();
+        type Index = ();
+        type Witness = ();
 
         fn name(&self) -> AnalyzerName {
             AnalyzerName::new(self.name).unwrap()
@@ -411,7 +442,19 @@ mod tests {
             unreachable!("the fake analyzer reads no file")
         }
 
-        fn resolve(&self, (): (), _readings: Vec<()>) -> SourceStructure {
+        fn index(&self, (): &(), _readings: &[()]) {}
+
+        fn witness(&self, (): &(), (): &(), (): &()) {
+            unreachable!("the fake analyzer reads no file")
+        }
+
+        fn resolve(
+            &self,
+            (): (),
+            (): (),
+            _readings: Vec<()>,
+            _witnesses: Vec<()>,
+        ) -> SourceStructure {
             self.structure.clone()
         }
     }
@@ -470,7 +513,7 @@ mod tests {
     }
 
     fn inspected(tree: &FakeTree, analyzers: &[&dyn AnySourceAnalyzer]) -> ArchitectureGraph {
-        inspect(tree, analyzers).unwrap().graph
+        inspect(tree, analyzers, &Unobserved).unwrap().graph
     }
 
     fn contains(graph: &ArchitectureGraph, from: &str, to: &str) -> bool {
@@ -819,7 +862,7 @@ mod tests {
                 DependencyEnd::File(path("engine/Cargo.toml")),
             ))
             .missing_out("engine/lib.rs");
-        let inspection = inspect(&tree, &[&rust]).unwrap();
+        let inspection = inspect(&tree, &[&rust], &Unobserved).unwrap();
         let graph = &inspection.graph;
 
         let rust = analyzer("Rust");
@@ -852,7 +895,7 @@ mod tests {
         let tree = FakeTree::holding(&[("a/x", "")]);
         let one = FakeAnalyzer::named("One").missing_out("a/x");
         let two = FakeAnalyzer::named("Two");
-        let inspection = inspect(&tree, &[&one, &two]).unwrap();
+        let inspection = inspect(&tree, &[&one, &two], &Unobserved).unwrap();
 
         assert_eq!(
             inspection.gaps,
@@ -877,7 +920,11 @@ mod tests {
         let rust = FakeAnalyzer::named("Rust").marking("crates/gone", "gone");
 
         assert_eq!(
-            missing(inspect(&FakeTree::holding(&[("crates/a/x", "")]), &[&rust])),
+            missing(inspect(
+                &FakeTree::holding(&[("crates/a/x", "")]),
+                &[&rust],
+                &Unobserved
+            )),
             (
                 analyzer("Rust"),
                 Missing::MarkedDirectory(directory("crates/gone"))
@@ -890,7 +937,11 @@ mod tests {
         let rust = FakeAnalyzer::named("Rust").marking("Cargo.toml", "acme");
 
         assert_eq!(
-            missing(inspect(&FakeTree::holding(&[("Cargo.toml", "")]), &[&rust])),
+            missing(inspect(
+                &FakeTree::holding(&[("Cargo.toml", "")]),
+                &[&rust],
+                &Unobserved
+            )),
             (
                 analyzer("Rust"),
                 Missing::MarkedDirectory(directory("Cargo.toml"))
@@ -903,7 +954,11 @@ mod tests {
         let rust = FakeAnalyzer::named("Rust").declaring(function("src/gone.rs", "run"));
 
         assert_eq!(
-            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            missing(inspect(
+                &FakeTree::holding(&[("src/lib.rs", "")]),
+                &[&rust],
+                &Unobserved
+            )),
             (
                 analyzer("Rust"),
                 Missing::DeclaringFile(path("src/gone.rs"))
@@ -920,7 +975,11 @@ mod tests {
         ));
 
         assert_eq!(
-            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            missing(inspect(
+                &FakeTree::holding(&[("src/lib.rs", "")]),
+                &[&rust],
+                &Unobserved
+            )),
             (
                 analyzer("Rust"),
                 Missing::EnclosingDeclaration(reference(
@@ -947,7 +1006,7 @@ mod tests {
             ));
 
         assert!(matches!(
-            inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust]),
+            inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust], &Unobserved),
             Err(InspectionError::InsideItself { analyzer, .. }) if analyzer.as_str() == "Rust"
         ));
     }
@@ -965,7 +1024,11 @@ mod tests {
         ));
 
         assert_eq!(
-            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            missing(inspect(
+                &FakeTree::holding(&[("src/lib.rs", "")]),
+                &[&rust],
+                &Unobserved
+            )),
             (analyzer("Rust"), Missing::DependencyStart(start))
         );
     }
@@ -978,7 +1041,11 @@ mod tests {
         });
 
         assert_eq!(
-            missing(inspect(&FakeTree::holding(&[("Cargo.toml", "")]), &[&rust])),
+            missing(inspect(
+                &FakeTree::holding(&[("Cargo.toml", "")]),
+                &[&rust],
+                &Unobserved
+            )),
             (
                 analyzer("Rust"),
                 Missing::DependencyEnd(DependencyEnd::Directory(directory("crates/gone")))
@@ -994,7 +1061,11 @@ mod tests {
         ));
 
         assert_eq!(
-            missing(inspect(&FakeTree::holding(&[("src/lib.rs", "")]), &[&rust])),
+            missing(inspect(
+                &FakeTree::holding(&[("src/lib.rs", "")]),
+                &[&rust],
+                &Unobserved
+            )),
             (
                 analyzer("Rust"),
                 Missing::DependencyEnd(DependencyEnd::File(path("src")))
@@ -1009,7 +1080,7 @@ mod tests {
         let two = FakeAnalyzer::named("Two").declaring(function("src/lib.rs", "run"));
 
         assert!(matches!(
-            inspect(&tree, &[&one, &two]),
+            inspect(&tree, &[&one, &two], &Unobserved),
             Err(InspectionError::Inconsistent { .. })
         ));
     }
@@ -1025,5 +1096,214 @@ mod tests {
             error.to_string(),
             "the Rust analyzer marks the directory crates/gone, which the sources do not hold"
         );
+    }
+
+    /// Reads every file ending in `.src`. A file names a function in its
+    /// contents, and contents ending in `!` also declare a gap at the file;
+    /// contents starting with `slow ` take a while to read and to witness.
+    /// The index holds the first file of each name in file order, and a
+    /// file's witness is the first file holding its name. Resolving pairs
+    /// each reading with the witness at its position: a file that is its own
+    /// first declares the function, any other declares a gap naming the
+    /// first. So the order of the readings and of the witnesses shows in the
+    /// graph and in the gaps.
+    struct FirstOfEachName;
+
+    struct Named {
+        file: SourcePath,
+        name: String,
+        slow: bool,
+    }
+
+    fn take_a_while(slow: bool) {
+        if slow {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    impl SourceAnalyzer for FirstOfEachName {
+        type Survey = ();
+        type Reading = Named;
+        type Index = BTreeMap<String, SourcePath>;
+        type Witness = SourcePath;
+
+        fn name(&self) -> AnalyzerName {
+            analyzer("FirstOfEachName")
+        }
+
+        fn survey(&self, _files: &[SourceFile]) -> Surveyed<()> {
+            Surveyed {
+                survey: (),
+                gaps: Vec::new(),
+            }
+        }
+
+        fn reads(&self, (): &(), path: &SourcePath) -> bool {
+            path.extension() == Some("src")
+        }
+
+        fn read(&self, (): &(), file: &SourceFile) -> FileReading<Named> {
+            let contents = std::str::from_utf8(&file.contents).unwrap();
+            let (contents, slow) = match contents.strip_prefix("slow ") {
+                Some(rest) => (rest, true),
+                None => (contents, false),
+            };
+            take_a_while(slow);
+            let (name, gaps) = match contents.strip_suffix('!') {
+                Some(name) => (
+                    name,
+                    vec![AnalysisGap {
+                        path: file.path.clone(),
+                        reason: GapReason::NonUtf8Text,
+                    }],
+                ),
+                None => (contents, Vec::new()),
+            };
+            FileReading {
+                reading: Named {
+                    file: file.path.clone(),
+                    name: name.to_owned(),
+                    slow,
+                },
+                gaps,
+            }
+        }
+
+        fn index(&self, (): &(), readings: &[Named]) -> BTreeMap<String, SourcePath> {
+            let mut first = BTreeMap::new();
+            for reading in readings {
+                first
+                    .entry(reading.name.clone())
+                    .or_insert_with(|| reading.file.clone());
+            }
+            first
+        }
+
+        fn witness(
+            &self,
+            (): &(),
+            first: &BTreeMap<String, SourcePath>,
+            reading: &Named,
+        ) -> SourcePath {
+            take_a_while(reading.slow);
+            first[&reading.name].clone()
+        }
+
+        fn resolve(
+            &self,
+            (): (),
+            _first: BTreeMap<String, SourcePath>,
+            readings: Vec<Named>,
+            witnesses: Vec<SourcePath>,
+        ) -> SourceStructure {
+            let mut structure = SourceStructure::default();
+            for (reading, first) in readings.into_iter().zip(witnesses) {
+                if first == reading.file {
+                    structure
+                        .declarations
+                        .push(function(reading.file.as_str(), &reading.name));
+                } else {
+                    structure.gaps.push(AnalysisGap {
+                        path: reading.file,
+                        reason: GapReason::ConflictingDefinitions { other: first },
+                    });
+                }
+            }
+            structure
+        }
+    }
+
+    /// Fifty files the first-of-each-name analyzer reads, twenty names among
+    /// them, every seventh file with a gap and the first ten slow to read
+    /// and to witness, beside one file it does not read.
+    fn numbered_sources() -> FakeTree {
+        let files: Vec<(String, String)> = (0..50)
+            .map(|index| {
+                let slow = if index < 10 { "slow " } else { "" };
+                let gap = if index % 7 == 0 { "!" } else { "" };
+                (
+                    format!("src/file{index:02}.src"),
+                    format!("{slow}name{}{gap}", index % 20),
+                )
+            })
+            .chain([("README".to_owned(), String::new())])
+            .collect();
+        let borrowed: Vec<(&str, &str)> = files
+            .iter()
+            .map(|(path, contents)| (path.as_str(), contents.as_str()))
+            .collect();
+        FakeTree::holding(&borrowed)
+    }
+
+    fn workers(count: usize) -> NonZeroUsize {
+        NonZeroUsize::new(count).unwrap()
+    }
+
+    #[test]
+    fn reading_and_witnessing_on_many_workers_yields_what_one_worker_yields() {
+        let tree = numbered_sources();
+        let silent = FakeAnalyzer::named("Silent").missing_out("README");
+        let analyzers: [&dyn AnySourceAnalyzer; 2] = [&FirstOfEachName, &silent];
+
+        let on_one = inspect_on(&tree, &analyzers, workers(1), &Unobserved).unwrap();
+        let on_many = inspect_on(&tree, &analyzers, workers(8), &Unobserved).unwrap();
+
+        assert_eq!(
+            on_one.gaps.len(),
+            8 + 30 + 1,
+            "the fixture reads as intended"
+        );
+        assert_eq!(on_many, on_one);
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Heard {
+        Step(InspectionStep),
+        FileRead,
+    }
+
+    #[derive(Default)]
+    struct Listener(Mutex<Vec<Heard>>);
+
+    impl ProgressObserver for Listener {
+        fn step(&self, step: InspectionStep) {
+            self.0.lock().unwrap().push(Heard::Step(step));
+        }
+
+        fn file_read(&self) {
+            self.0.lock().unwrap().push(Heard::FileRead);
+        }
+    }
+
+    #[test]
+    fn the_observer_hears_each_step_and_as_many_files_read_as_each_analyzer_has_to_read() {
+        let silent = FakeAnalyzer::named("Silent");
+        let listener = Listener::default();
+
+        inspect(&numbered_sources(), &[&FirstOfEachName, &silent], &listener).unwrap();
+
+        let reading = analyzer("FirstOfEachName");
+        let mut expected = vec![
+            Heard::Step(InspectionStep::ReadingTree),
+            Heard::Step(InspectionStep::Surveying {
+                analyzer: reading.clone(),
+            }),
+            Heard::Step(InspectionStep::Analyzing {
+                analyzer: reading,
+                files: 50,
+            }),
+        ];
+        expected.extend((0..50).map(|_| Heard::FileRead));
+        expected.extend([
+            Heard::Step(InspectionStep::Surveying {
+                analyzer: analyzer("Silent"),
+            }),
+            Heard::Step(InspectionStep::Analyzing {
+                analyzer: analyzer("Silent"),
+                files: 0,
+            }),
+            Heard::Step(InspectionStep::Assembling),
+        ]);
+        assert_eq!(listener.0.into_inner().unwrap(), expected);
     }
 }

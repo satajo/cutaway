@@ -5,6 +5,7 @@
 //! implement these traits; the core never learns which technology sits
 //! behind them.
 
+pub mod progress;
 pub mod project_history;
 pub mod source_analyzer;
 pub mod source_tree;

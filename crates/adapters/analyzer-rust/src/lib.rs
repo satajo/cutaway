@@ -116,6 +116,8 @@ impl SourceAnalyzer for RustSourceAnalyzer {
     type Survey = Survey;
     /// Nothing for a file that is not UTF-8.
     type Reading = Option<ParsedFile>;
+    type Index = Index;
+    type Witness = Witnessed;
 
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Rust").expect("the analyzer's name is not empty")
@@ -165,36 +167,49 @@ impl SourceAnalyzer for RustSourceAnalyzer {
         }
     }
 
-    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
+    /// Imports resolve against the declarations and re-exports of every
+    /// file, indexed in file order so the first file to state a name answers
+    /// for it.
+    fn index(&self, _survey: &Survey, readings: &[Option<ParsedFile>]) -> Index {
+        let mut index = Index::default();
+        for file in readings.iter().flatten() {
+            index.declarations.add(&file.declarations);
+            index.reexports.add(file.path(), &file.imports);
+        }
+        index
+    }
+
+    fn witness(&self, survey: &Survey, index: &Index, reading: &Option<ParsedFile>) -> Witnessed {
+        reading.as_ref().map_or_else(Witnessed::default, |file| {
+            witness_dependencies(file, &survey.catalog, index.surface())
+        })
+    }
+
+    fn resolve(
+        &self,
+        survey: Survey,
+        _index: Index,
+        readings: Vec<Option<ParsedFile>>,
+        witnesses: Vec<Witnessed>,
+    ) -> SourceStructure {
         let Survey { catalog, declared } = survey;
-        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
-
-        // Imports resolve against the declarations and re-exports of every
-        // file, indexed in file order so the first file to state a name
-        // answers for it.
-        let mut declaration_index = DeclarationIndex::default();
-        let mut reexports = ReexportTable::default();
-        for file in &parsed {
-            declaration_index.add(&file.declarations);
-            reexports.add(file.path(), &file.imports);
-        }
-        let surface = ModuleSurface {
-            declarations: &declaration_index,
-            reexports: &reexports,
-        };
-
-        let mut declarations = Vec::new();
-        let mut witnessed = Witnessed::default();
-        for file in &parsed {
-            declarations.extend(file.declarations.declared());
-            witness_dependencies(file, &catalog, surface, &mut witnessed);
-        }
+        let declarations = readings
+            .iter()
+            .flatten()
+            .flat_map(|file| file.declarations.declared())
+            .collect();
+        let (dependencies, shared_names): (Vec<_>, Vec<_>) = witnesses
+            .into_iter()
+            .map(|witnessed| (witnessed.dependencies, witnessed.shared_names))
+            .unzip();
+        let dependencies: BTreeSet<Dependency> = dependencies.into_iter().flatten().collect();
+        let shared_names: BTreeSet<String> = shared_names.into_iter().flatten().collect();
 
         SourceStructure {
             marks: catalog.packages().iter().map(crate_mark).collect(),
             declarations,
-            dependencies: declared.into_iter().chain(witnessed.dependencies).collect(),
-            gaps: shared_name_gaps(catalog.packages(), &witnessed.shared_names),
+            dependencies: declared.into_iter().chain(dependencies).collect(),
+            gaps: shared_name_gaps(catalog.packages(), &shared_names),
         }
     }
 }
@@ -209,10 +224,27 @@ fn crate_mark(package: &DiscoveredPackage) -> DirectoryMark {
     }
 }
 
-/// What the sources witness across all files: the dependencies drawn, and
-/// the crate names imports went through that several packages share.
+/// The declarations and re-exports of every file, which imports resolve
+/// against.
 #[derive(Default)]
-struct Witnessed {
+pub struct Index {
+    declarations: DeclarationIndex,
+    reexports: ReexportTable,
+}
+
+impl Index {
+    fn surface(&self) -> ModuleSurface<'_> {
+        ModuleSurface {
+            declarations: &self.declarations,
+            reexports: &self.reexports,
+        }
+    }
+}
+
+/// What one file's sources witness: the dependencies drawn, and the crate
+/// names imports went through that several packages share.
+#[derive(Default)]
+pub struct Witnessed {
     dependencies: BTreeSet<Dependency>,
     shared_names: BTreeSet<String>,
 }
@@ -224,8 +256,8 @@ fn witness_dependencies(
     file: &ParsedFile,
     catalog: &ModuleCatalog,
     surface: ModuleSurface<'_>,
-    witnessed: &mut Witnessed,
-) {
+) -> Witnessed {
+    let mut witnessed = Witnessed::default();
     let module = catalog
         .module_of(file.path())
         .expect("only files the catalog holds are read");
@@ -282,6 +314,7 @@ fn witness_dependencies(
             );
         depend(from, target);
     }
+    witnessed
 }
 
 /// Whether a dependency only restates where its ends stand in this file: an

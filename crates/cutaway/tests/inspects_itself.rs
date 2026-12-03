@@ -16,6 +16,7 @@ use cutaway_architecture::{
     ArchitectureGraph, DependencyKind, ElementId, ElementKind, Relation, RelationKind,
 };
 use cutaway_inspection::inspect;
+use cutaway_inspection::ports::progress::Unobserved;
 use cutaway_lenses::{BoundaryView, Cut, ResultKind, Setting, Switchboard, boundary_view};
 use cutaway_source_git::GitSourceTree;
 
@@ -37,6 +38,7 @@ fn cutaways_own_architecture() -> ArchitectureGraph {
             &PythonSourceAnalyzer,
             &BazelSourceAnalyzer,
         ],
+        &Unobserved,
     )
     .unwrap()
     .graph

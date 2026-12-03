@@ -4,6 +4,7 @@ use cutaway_architecture::{
     AnalyzerName, ArchitectureGraph, Colour, DeclarationKind, DependencyKind, DependencyOrigin,
     ElementId, ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
+use cutaway_inspection::ports::progress::Unobserved;
 use cutaway_inspection::ports::source_analyzer::{
     DeclarationRef, DeclaredEnd, Dependency, GapReason, ImportCandidate, ImportCandidates,
     OtherManifests,
@@ -41,7 +42,12 @@ impl SourceTree for Fixture {
 /// on a result naming anything the tree does not hold, so every test going
 /// through here also proves the analyzer names only what exists.
 fn inspection(files: &[(&str, &str)]) -> Inspection {
-    inspect(&Fixture(sources(files)), &[&PythonSourceAnalyzer]).expect("the sources inspect")
+    inspect(
+        &Fixture(sources(files)),
+        &[&PythonSourceAnalyzer],
+        &Unobserved,
+    )
+    .expect("the sources inspect")
 }
 
 fn path(text: &str) -> SourcePath {
@@ -156,7 +162,8 @@ fn inspection_of(files: &[(String, String)]) -> Inspection {
 #[test]
 fn a_tree_holding_nothing_the_analyzer_reads_yields_nothing() {
     let files = [("README.md", "# fixture\n"), ("docs/notes.txt", "notes\n")];
-    let tree_alone = inspect(&Fixture(sources(&files)), &[]).expect("the sources inspect");
+    let tree_alone =
+        inspect(&Fixture(sources(&files)), &[], &Unobserved).expect("the sources inspect");
 
     let inspection = inspection(&files);
 
@@ -385,7 +392,8 @@ fn a_package_named_in_several_lists_is_one_dependency() {
                 "[project]\nname = \"core\"\n",
             ),
         ]),
-    );
+    )
+    .expect("the machine starts threads");
 
     assert_eq!(
         structure.dependencies,
@@ -749,8 +757,8 @@ fn a_manifest_that_is_not_utf8_is_a_gap() {
         contents: b"[project]\nname = \"app\xff\"\n".to_vec(),
     });
 
-    let inspection =
-        inspect(&Fixture(files), &[&PythonSourceAnalyzer]).expect("the sources inspect");
+    let inspection = inspect(&Fixture(files), &[&PythonSourceAnalyzer], &Unobserved)
+        .expect("the sources inspect");
 
     assert_eq!(
         all_marks(&inspection.graph),
@@ -998,8 +1006,8 @@ fn a_source_file_that_is_not_utf8_is_a_gap_and_the_other_files_are_read() {
         contents: b"class Broken: pass\n# \xff\n".to_vec(),
     });
 
-    let inspection =
-        inspect(&Fixture(files), &[&PythonSourceAnalyzer]).expect("the sources inspect");
+    let inspection = inspect(&Fixture(files), &[&PythonSourceAnalyzer], &Unobserved)
+        .expect("the sources inspect");
 
     assert_eq!(
         all_declarations(&inspection.graph),
@@ -3291,7 +3299,8 @@ fn a_name_used_several_times_is_one_dependency() {
                 "from engine.body import make\n\ndef run():\n    make()\n    make()\n",
             ),
         ]),
-    );
+    )
+    .expect("the machine starts threads");
 
     assert_eq!(
         structure.dependencies.len(),

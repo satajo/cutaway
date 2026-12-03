@@ -1,12 +1,15 @@
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::fmt;
+use std::num::NonZeroUsize;
 
 use cutaway_architecture::{
     AnalyzerName, Colour, DeclarationKind, DependencyKind, ElementId, ElementName, MarkLabel,
     PackageName,
 };
 
+use crate::analysis::WorkerUnavailable;
+use crate::ports::progress::ProgressObserver;
 use crate::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 
 /// Driven port: reads one language ecosystem out of one version of a
@@ -18,25 +21,35 @@ use crate::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 /// only adds to that tree, and it says what it read in terms of the tree -
 /// directories, files, and declarations in files.
 ///
-/// An analyzer reads in three parts, and the core runs them:
+/// An analyzer reads in five parts, and the core runs them:
 ///
 /// ```text
-///   survey   all files       -> what the project declares, which files
-///                               the analyzer reads
-///   read     one file each   -> what that file says, knowing the survey
-///                               and nothing any other file says
-///   resolve  survey and every reading, in file order
-///                            -> the structure: marks, declarations,
-///                               dependencies
+///   survey   all files        -> what the project declares, which files
+///                                the analyzer reads
+///   read     one file each    -> what that file says, knowing the survey
+///                                and nothing any other file says
+///   index    survey and every reading, in file order
+///                             -> what the files say across each other
+///   witness  one reading each -> what that file depends on, knowing the
+///                                survey and the index and nothing any
+///                                other file witnesses
+///   resolve  survey, index, every reading and every witness, in file order
+///                             -> the structure: marks, declarations,
+///                                dependencies
 /// ```
 ///
 /// The survey reads the project as a whole - manifests, which files are the
 /// ecosystem's own and where each belongs. Reading one file uses the survey
-/// and nothing else, so files are read independently of each other.
+/// and nothing else, so files are read independently of each other, on
+/// several threads at once.
 /// Resolving needs project-wide knowledge (which packages exist, which file
-/// a module path leads to, what every file declares), so it comes last and
-/// sees every reading. The gaps of an analysis are the survey's, then each
-/// read file's in file order, then the resolution's.
+/// a module path leads to, what every file declares). The index gathers
+/// what only the readings together say; witnessing then works out each
+/// file's dependencies against the survey and the index alone, so files are
+/// witnessed independently of each other, on several threads at once, too.
+/// Resolving comes last and folds every witness together in file order.
+/// The gaps of an analysis are the survey's, then each read file's in file
+/// order, then the resolution's.
 ///
 /// Contract, enforced by the inspector where possible:
 /// - An analyzer never mints an element id and never names itself on a
@@ -72,8 +85,17 @@ pub trait SourceAnalyzer: Send + Sync {
     /// any one file. Every file's reading consults it at once.
     type Survey: Sync;
 
-    /// What the analyzer read out of one file.
-    type Reading: Send;
+    /// What the analyzer read out of one file. Every file is witnessed from
+    /// its own reading at once.
+    type Reading: Send + Sync;
+
+    /// What the files say across each other, gathered from every reading
+    /// before any file is witnessed. Every file's witness consults it at
+    /// once.
+    type Index: Sync;
+
+    /// What the analyzer witnessed in one file's reading.
+    type Witness: Send;
 
     /// The name every result of this analyzer carries: "Rust", "Go".
     fn name(&self) -> AnalyzerName;
@@ -88,10 +110,31 @@ pub trait SourceAnalyzer: Send + Sync {
     /// Reads one file, knowing the survey and nothing any other file says.
     fn read(&self, survey: &Self::Survey, file: &SourceFile) -> FileReading<Self::Reading>;
 
-    /// Turns the survey and the reading of every file read, in file order,
-    /// into the structure. The gaps it returns are those only the whole
-    /// shows; the survey's and the files' own come before them.
-    fn resolve(&self, survey: Self::Survey, readings: Vec<Self::Reading>) -> SourceStructure;
+    /// Gathers what the readings of every file read, in file order, say
+    /// across each other.
+    fn index(&self, survey: &Self::Survey, readings: &[Self::Reading]) -> Self::Index;
+
+    /// Witnesses one file's reading, knowing the survey and the index and
+    /// nothing any other file witnesses.
+    fn witness(
+        &self,
+        survey: &Self::Survey,
+        index: &Self::Index,
+        reading: &Self::Reading,
+    ) -> Self::Witness;
+
+    /// Turns the survey, the index, and the reading and the witness of every
+    /// file read, in file order, into the structure: the witness at each
+    /// position is that of the reading at the same position. The gaps it
+    /// returns are those only the whole shows; the survey's and the files'
+    /// own come before them.
+    fn resolve(
+        &self,
+        survey: Self::Survey,
+        index: Self::Index,
+        readings: Vec<Self::Reading>,
+        witnesses: Vec<Self::Witness>,
+    ) -> SourceStructure;
 }
 
 /// A [`SourceAnalyzer`] whatever its survey and its readings are, so one
@@ -101,8 +144,14 @@ pub trait AnySourceAnalyzer: Send + Sync {
     fn name(&self) -> AnalyzerName;
 
     /// Everything the analyzer reads out of the files, as
-    /// [`crate::analyze`] runs it.
-    fn analyze(&self, files: &[SourceFile]) -> SourceStructure;
+    /// [`crate::analyze`] runs it, reading and witnessing files on `workers`
+    /// threads and telling the observer each step and each file read.
+    fn analyze(
+        &self,
+        files: &[SourceFile],
+        workers: NonZeroUsize,
+        observer: &dyn ProgressObserver,
+    ) -> Result<SourceStructure, WorkerUnavailable>;
 }
 
 impl<A: SourceAnalyzer> AnySourceAnalyzer for A {
@@ -110,8 +159,13 @@ impl<A: SourceAnalyzer> AnySourceAnalyzer for A {
         SourceAnalyzer::name(self)
     }
 
-    fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
-        crate::analyze(self, files)
+    fn analyze(
+        &self,
+        files: &[SourceFile],
+        workers: NonZeroUsize,
+        observer: &dyn ProgressObserver,
+    ) -> Result<SourceStructure, WorkerUnavailable> {
+        crate::analysis::run(self, files, workers, observer)
     }
 }
 

@@ -4,6 +4,7 @@ use cutaway_architecture::{
     AnalyzerName, ArchitectureGraph, Colour, DeclarationKind, DependencyKind, DependencyOrigin,
     ElementId, ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
+use cutaway_inspection::ports::progress::Unobserved;
 use cutaway_inspection::ports::source_analyzer::{DeclarationRef, GapReason, OtherManifests};
 use cutaway_inspection::ports::source_tree::{
     DirectoryPath, ProjectName, SourceFile, SourcePath, SourceTree, SourceTreeError,
@@ -38,7 +39,8 @@ impl SourceTree for Fixture {
 /// on any result naming something the tree does not hold, so every test
 /// going through here also pins that the analyzer states only what exists.
 fn inspection(files: &[(&str, &str)]) -> Inspection {
-    inspect(&Fixture(sources(files)), &[&GoSourceAnalyzer]).expect("the sources inspect")
+    inspect(&Fixture(sources(files)), &[&GoSourceAnalyzer], &Unobserved)
+        .expect("the sources inspect")
 }
 
 fn inspected(files: &[(&str, &str)]) -> ArchitectureGraph {
@@ -1534,7 +1536,8 @@ fn the_same_dependency_witnessed_by_import_and_reference_is_stated_once() {
                 "package server\n\nfunc unexported() {}\n",
             ),
         ]),
-    );
+    )
+    .expect("the machine starts threads");
     assert_eq!(
         structure.dependencies.len(),
         1,

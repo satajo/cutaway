@@ -12,6 +12,7 @@ use cutaway_architecture::{
     Relation, RelationKind,
 };
 use cutaway_comparison::{Comparison, ElementChange, Presence};
+use cutaway_inspection::ports::progress::Unobserved;
 use cutaway_inspection::ports::source_analyzer::AnySourceAnalyzer;
 use cutaway_inspection::ports::source_tree::{DirectoryPath, SourcePath};
 use cutaway_inspection::{DeclaredGap, Inspection, inspect};
@@ -303,7 +304,7 @@ impl InProcessDriver {
     fn reading_of_version(&self, version: &str) -> Result<Inspection, String> {
         let nothing = InMemorySourceTree::default();
         let sources = self.versioned_sources.get(version).unwrap_or(&nothing);
-        inspect(sources, &ANALYZERS).map_err(|error| error.to_string())
+        inspect(sources, &ANALYZERS, &Unobserved).map_err(|error| error.to_string())
     }
 
     /// The boxes the picture draws, by id. A comparison reads a change at
@@ -524,15 +525,16 @@ impl InProcessDriver {
     /// relation touching them and the notes on them, then the view anew,
     /// then the plan on disk.
     fn erase_addition(&mut self, id: &ElementId) -> Result<(), String> {
-        for change in self.plan.planned_addition_of_element(id, self.viewed()) {
-            if let ProposedChange::AddElement(element) = &change {
+        let planned = self.plan.planned_addition_of_element(id, self.viewed());
+        for change in &planned {
+            if let ProposedChange::AddElement(element) = change {
                 self.plan
                     .clear_annotation(&Subject::Element(element.id.clone()));
             }
-            self.plan
-                .retract(&change)
-                .map_err(|error| error.to_string())?;
         }
+        self.plan
+            .retract_all(&planned)
+            .map_err(|error| error.to_string())?;
         self.rebuild_view()?;
         self.save()
     }
@@ -553,7 +555,8 @@ impl ApplicationDriver for InProcessDriver {
     }
 
     fn inspect_project(&mut self) -> Result<(), String> {
-        let inspection = inspect(&self.sources, &ANALYZERS).map_err(|error| error.to_string())?;
+        let inspection =
+            inspect(&self.sources, &ANALYZERS, &Unobserved).map_err(|error| error.to_string())?;
         // Inspecting a project is reading its present, so whatever comparison
         // stood before it ends here.
         self.comparing = None;
@@ -889,11 +892,9 @@ impl ApplicationDriver for InProcessDriver {
         if planned.is_empty() {
             return Err(format!("no removal is planned for {name}"));
         }
-        for change in planned {
-            self.plan
-                .retract(&change)
-                .map_err(|error| error.to_string())?;
-        }
+        self.plan
+            .retract_all(&planned)
+            .map_err(|error| error.to_string())?;
         self.save()
     }
 
