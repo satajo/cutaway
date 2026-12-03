@@ -1141,15 +1141,11 @@ mod tests {
             .collect()
     }
 
-    fn within(path: &[&str]) -> String {
-        path.join(glyph::CONTAINER_STEP)
-    }
-
     #[test]
     fn a_connection_lists_each_dependency_with_what_happened_to_it_and_its_kind() {
         let arrow = glyph::OUTWARD;
-        let (a_one, a_two) = (within(&["a", "one.rs"]), within(&["a", "two.rs"]));
-        let (b_one, b_two) = (within(&["b", "one.rs"]), within(&["b", "two.rs"]));
+        let (a_one, a_two) = ("a/one.rs", "a/two.rs");
+        let (b_one, b_two) = ("b/one.rs", "b/two.rs");
         assert_eq!(
             rows_from_a_to_b(&Cut::whole()),
             [
@@ -1181,8 +1177,8 @@ mod tests {
             cutaway_lenses::Setting::Off,
         );
         let arrow = glyph::OUTWARD;
-        let (a_one, a_two) = (within(&["a", "one.rs"]), within(&["a", "two.rs"]));
-        let (b_one, b_two) = (within(&["b", "one.rs"]), within(&["b", "two.rs"]));
+        let (a_one, a_two) = ("a/one.rs", "a/two.rs");
+        let (b_one, b_two) = ("b/one.rs", "b/two.rs");
         assert_eq!(
             rows_from_a_to_b(&cut),
             [

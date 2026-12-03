@@ -1147,11 +1147,11 @@ mod tests {
     /// Two partners named `one.rs` stand in one list, so each reads with
     /// the directory that holds it.
     fn in_b() -> String {
-        ["b", "one.rs"].join(glyph::CONTAINER_STEP)
+        "b/one.rs".to_owned()
     }
 
     fn in_c() -> String {
-        ["c", "one.rs"].join(glyph::CONTAINER_STEP)
+        "c/one.rs".to_owned()
     }
 
     #[test]
@@ -1197,7 +1197,7 @@ mod tests {
             texts(&rows),
             [
                 format!("{} {} (3)", glyph::OUTWARD, in_b()),
-                format!("{} c (1)", glyph::OUTWARD),
+                format!("{} c/ (1)", glyph::OUTWARD),
                 format!("{} {} (1)", glyph::OUTWARD, in_c())
             ],
             "the edge attached to the frame itself is one row among the others"
@@ -1298,16 +1298,8 @@ mod tests {
         assert_eq!(
             texts(&rows_of(&view, "app/lib.rs").depends_on),
             [
-                format!(
-                    "{} {} (1)",
-                    glyph::OUTWARD,
-                    ["engine", "lib.rs"].join(glyph::CONTAINER_STEP)
-                ),
-                format!(
-                    "{} {} (1)",
-                    glyph::OUTWARD,
-                    ["store", "lib.rs"].join(glyph::CONTAINER_STEP)
-                )
+                format!("{} {} (1)", glyph::OUTWARD, "engine/lib.rs".to_owned()),
+                format!("{} {} (1)", glyph::OUTWARD, "store/lib.rs".to_owned())
             ]
         );
     }
@@ -1394,7 +1386,7 @@ mod tests {
     #[test]
     fn a_concrete_dependency_leads_to_the_boundary_its_source_shows_up_as() {
         let rows = provenance_of_a_to_b(&cutaway_planning::Plan::new(), &Cut::whole());
-        let in_a = ["a", "one.rs"].join(glyph::CONTAINER_STEP);
+        let in_a = "a/one.rs".to_owned();
         assert_eq!(
             texts(&rows),
             [
@@ -1416,7 +1408,7 @@ mod tests {
         )))
         .unwrap();
         let rows = provenance_of_a_to_b(&plan, &Cut::whole());
-        let in_a = ["a", "one.rs"].join(glyph::CONTAINER_STEP);
+        let in_a = "a/one.rs".to_owned();
         assert_eq!(
             texts(&rows),
             [
@@ -1439,7 +1431,7 @@ mod tests {
             kind: ResultKind::Imports,
         });
         let rows = provenance_of_a_to_b(&cutaway_planning::Plan::new(), &cut);
-        let in_a = ["a", "one.rs"].join(glyph::CONTAINER_STEP);
+        let in_a = "a/one.rs".to_owned();
         assert_eq!(
             texts(&rows),
             [format!("{in_a} {} {} (declared)", glyph::OUTWARD, in_b())],
@@ -1480,9 +1472,9 @@ mod tests {
         );
         let drawn = format!(
             "(planned addition) {} {} {}",
-            ["a", "one.rs"].join(glyph::CONTAINER_STEP),
+            "a/one.rs".to_owned(),
             glyph::OUTWARD,
-            ["b", "two.rs"].join(glyph::CONTAINER_STEP)
+            "b/two.rs".to_owned()
         );
         assert!(texts(&rows).contains(&drawn), "{:?}", texts(&rows));
     }
@@ -1644,7 +1636,7 @@ mod tests {
                 &ModificationKind::Merge { with: id("b") },
                 &Labels::of(&graph)
             ),
-            "Planned merge into b."
+            "Planned merge into b/."
         );
     }
 

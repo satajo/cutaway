@@ -20,7 +20,7 @@ use eframe::egui::text::{CCursor, CCursorRange};
 
 use crate::focus::Containment;
 use crate::glyph;
-use crate::label::{self, kind_symbol};
+use crate::label::{self, Step, kind_symbol};
 
 /// How many results one glance reads. Past this a reader types another
 /// letter rather than looks further down.
@@ -71,7 +71,8 @@ impl Palette {
 struct Found {
     hit: Hit,
     /// The element's own name: a directory or a file as it is named on
-    /// disk, a declaration as its source names it.
+    /// disk, a directory with a trailing slash, a declaration as its source
+    /// names it.
     name: String,
     kind: ElementKind,
     /// The mark that answered, as a text beside the picture writes it, in
@@ -96,7 +97,7 @@ fn results(graph: &ArchitectureGraph, query: &str) -> Vec<Found> {
                 AnsweredBy::Mark(mark) => Some(mark),
             };
             Some(Found {
-                name: element.name().to_string(),
+                name: label::written_name(element),
                 kind: element.kind(),
                 mark: answering.map(|mark| (label::mark_text(mark), label::mark_ink(mark))),
                 container: container_of(graph, &containment, hit.id()),
@@ -112,7 +113,7 @@ fn results(graph: &ArchitectureGraph, query: &str) -> Vec<Found> {
 /// so it stays out.
 fn container_of(graph: &ArchitectureGraph, containment: &Containment, id: &ElementId) -> String {
     let root = ElementId::root();
-    let mut names = Vec::new();
+    let mut steps = Vec::new();
     // Containment is a tree, but a walk that trusts that and meets a cycle
     // never ends; the seen set bounds it.
     let mut seen = BTreeSet::new();
@@ -124,12 +125,11 @@ fn container_of(graph: &ArchitectureGraph, containment: &Containment, id: &Eleme
         if *frame != root
             && let Some(element) = graph.element(frame)
         {
-            names.push(element.name().to_string());
+            steps.push(Step::of(element));
         }
         current = containment.parent(frame);
     }
-    names.reverse();
-    names.join(glyph::CONTAINER_STEP)
+    label::path(steps.iter().rev())
 }
 
 /// What a key asks of an open palette.
@@ -382,10 +382,7 @@ mod tests {
     #[test]
     fn a_result_names_the_boxes_above_it_and_never_the_root() {
         let answers = results(&graph(), "SourceTree");
-        assert_eq!(
-            answers[0].container,
-            ["inspection", "ports", "source_tree.rs"].join(glyph::CONTAINER_STEP),
-        );
+        assert_eq!(answers[0].container, "inspection/ports/source_tree.rs",);
         let top = results(&graph(), "inspection");
         assert_eq!(
             top[0].container, "",
@@ -427,7 +424,7 @@ mod tests {
 
         let answers = results(&graph, "acme-inspection");
         assert_eq!(answers[0].hit.id(), &id("inspection"));
-        assert_eq!(answers[0].name, "inspection", "a mark never names the box");
+        assert_eq!(answers[0].name, "inspection/", "a mark never names the box");
         assert_eq!(
             answers[0].mark,
             Some((

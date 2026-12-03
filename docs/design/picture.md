@@ -7,7 +7,8 @@ them. What the model is, and what analyzers add to it, is in
 ## Boxes
 
 There is one box for every directory and every file, named as on disk and
-nested as on disk.
+nested as on disk. A directory's name ends in a slash (`crates/`), so a
+directory reads as one wherever its name is written.
 
 Everything stands inside one root box, named after the repository's directory.
 The root box ties every item of the repository into one outline. It starts
@@ -22,13 +23,13 @@ directory is the way to see less of it.
 ## Folding
 
 A directory whose only content is one directory folds with it into a single
-box named by both segments (`crates/app`).
+box named by both segments (`crates/app/`).
 
 A directory is never folded into a file. A directory holding a single file is
 a box containing that file, so that files and directories always read apart.
 
 The root box never folds: a repository holding only `src/` shows the root box
-containing `src`.
+containing `src/`.
 
 A folded box stands for every directory in it: an arrow ending at any of them
 attaches to the box, and the box shows the marks of all of them. Acting on the

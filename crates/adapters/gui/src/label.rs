@@ -2,15 +2,16 @@
 //!
 //! A box names one element by the name the view gives it: a directory or a
 //! file as it is named on disk, a folded chain of directories by all of its
-//! segments (`crates/app`), and a declaration by the name its source gives
-//! it. A kind glyph in front of a leaf says what the element is, so a
+//! segments (`crates/app/`), and a declaration by the name its source gives
+//! it. A directory's name ends in a slash, so a directory reads as one
+//! wherever its name is written, in a box, a panel or a search result. A kind glyph in front of a leaf says what the element is, so a
 //! function never reads like a type; a frame needs no glyph, because its
 //! form already says that it holds other boxes.
 //!
 //! A declaration inside a declaration drops the part of its name the frame
 //! around it already spells, so the method `Config::new` inside the type
 //! `Config` reads as `new`. A directory or a file keeps its name whole
-//! wherever it stands: the tree names it, and `config.go` inside `config`
+//! wherever it stands: the tree names it, and `config.go` inside `config/`
 //! is `config.go`. The panels still name every box in full; only the
 //! picture shortens.
 //!
@@ -191,7 +192,7 @@ impl<'a> Labels<'a> {
             .into_iter()
             .map(|id| Entry {
                 id: id.clone(),
-                name: self.qualified(id),
+                name: self.step(id),
                 above: self.above(id),
             })
             .collect();
@@ -203,7 +204,7 @@ impl<'a> Labels<'a> {
     /// The boxes above the one a name speaks of, nearest first. The root
     /// holds the whole repository and therefore tells nothing apart; it
     /// stays out.
-    fn above(&self, id: &ElementId) -> Vec<String> {
+    fn above(&self, id: &ElementId) -> Vec<Step> {
         let root = ElementId::root();
         let mut names = Vec::new();
         // Containment is a tree, but a walk that trusts that and meets a
@@ -215,11 +216,25 @@ impl<'a> Labels<'a> {
                 break;
             }
             if *frame != root {
-                names.push(self.qualified(frame));
+                names.push(self.step(frame));
             }
             current = self.containment.parent(frame);
         }
         names
+    }
+
+    /// An element as one step of a path. A renamed directory reads "old »
+    /// new", and a name joined straight onto that would read as part of the
+    /// new name: it stands apart by the container step instead.
+    fn step(&self, id: &ElementId) -> Step {
+        let joint = match self.graph.element(id) {
+            Some(element) if self.renames.new_name(id).is_none() => Joint::of(element.kind()),
+            _ => Joint::Container,
+        };
+        Step {
+            name: self.qualified(id),
+            joint,
+        }
     }
 
     /// The kind glyph a box carries. A frame carries none: the box around
@@ -257,10 +272,17 @@ impl<'a> Labels<'a> {
         })
     }
 
-    /// A name with what the plan makes of it written after it.
+    /// A name with what the plan makes of it written after it. The new name
+    /// is written as the old one is: a renamed directory stays a directory.
     fn renamed(&self, id: &ElementId, name: String) -> String {
         match self.renames.new_name(id) {
-            Some(new) => format!("{name} {} {new}", glyph::BECOMES),
+            Some(new) => {
+                let new = match self.graph.element(id) {
+                    Some(element) => written(element.kind(), new),
+                    None => new.to_owned(),
+                };
+                format!("{name} {} {new}", glyph::BECOMES)
+            }
             None => name,
         }
     }
@@ -271,8 +293,77 @@ impl<'a> Labels<'a> {
     pub(crate) fn source_name(&self, id: &ElementId) -> String {
         self.graph
             .element(id)
-            .map_or_else(|| id.to_string(), |element| element.name().to_string())
+            .map_or_else(|| id.to_string(), written_name)
     }
+}
+
+/// The name an element is written under wherever the interface names it.
+pub(crate) fn written_name(element: &Element) -> String {
+    written(element.kind(), element.name().as_str())
+}
+
+/// A name as an element of one kind writes it: a directory's name ends in a
+/// slash, so it reads as a directory and apart from a file of the same name.
+fn written(kind: ElementKind, name: &str) -> String {
+    match kind {
+        ElementKind::Directory => format!("{name}/"),
+        ElementKind::File | ElementKind::Module | ElementKind::Type | ElementKind::Function => {
+            name.to_owned()
+        }
+    }
+}
+
+/// One element on a path through the picture: the name it is written under,
+/// and how the name inside it joins on.
+pub(crate) struct Step {
+    name: String,
+    joint: Joint,
+}
+
+/// What stands between a name on a path and the name inside it.
+#[derive(Clone, Copy)]
+enum Joint {
+    /// Nothing: a directory's name already ends in the slash that joins
+    /// what it holds, `crates/app/lib.rs`.
+    Slash,
+    /// The container step: a file or a declaration has no slash of its own
+    /// to hold a name by, `lib.rs › Config`.
+    Container,
+}
+
+impl Joint {
+    fn of(kind: ElementKind) -> Self {
+        match kind {
+            ElementKind::Directory => Joint::Slash,
+            ElementKind::File | ElementKind::Module | ElementKind::Type | ElementKind::Function => {
+                Joint::Container
+            }
+        }
+    }
+}
+
+impl Step {
+    /// An element as the sources name it.
+    pub(crate) fn of(element: &Element) -> Self {
+        Self {
+            name: written_name(element),
+            joint: Joint::of(element.kind()),
+        }
+    }
+}
+
+/// Steps written as one path, outermost first.
+pub(crate) fn path<'s>(steps: impl IntoIterator<Item = &'s Step>) -> String {
+    let mut text = String::new();
+    let mut joint = None;
+    for step in steps {
+        if let Some(Joint::Container) = joint {
+            text.push_str(glyph::CONTAINER_STEP);
+        }
+        text.push_str(&step.name);
+        joint = Some(step.joint);
+    }
+    text
 }
 
 /// The names of one list, each standing apart from the rest of that list.
@@ -301,21 +392,15 @@ impl Distinct {
 /// it, and the boxes above it, nearest first, to fall back on.
 struct Entry {
     id: ElementId,
-    name: String,
-    above: Vec<String>,
+    name: Step,
+    above: Vec<Step>,
 }
 
 impl Entry {
     /// The name behind its nearest `steps` boxes, outermost first, as a path
     /// through the picture reads.
     fn text(&self, steps: usize) -> String {
-        self.above[..steps]
-            .iter()
-            .rev()
-            .map(String::as_str)
-            .chain([self.name.as_str()])
-            .collect::<Vec<&str>>()
-            .join(glyph::CONTAINER_STEP)
+        path(self.above[..steps].iter().rev().chain([&self.name]))
     }
 }
 
@@ -404,7 +489,7 @@ mod tests {
     use cutaway_lenses::{Cut, boundary_view};
 
     use super::*;
-    use crate::fixture::{analyzer, graph_of, id, name};
+    use crate::fixture::{ROOT_NAME, analyzer, graph_of, id, name};
 
     /// A file holding the type `Analyzer`, which holds its method
     /// `Analyzer::analyze`, inside the directory `core`.
@@ -508,7 +593,34 @@ mod tests {
         let view = boundary_view(&graph, &Cut::whole()).unwrap();
         assert_eq!(
             Labels::of(&view.graph).label(&id("crates/app")).name,
-            "crates/app"
+            "crates/app/"
+        );
+    }
+
+    #[test]
+    fn a_directory_reads_with_a_trailing_slash_and_a_file_without() {
+        let view = graph_of(
+            &[".", "config", "config/config.go"],
+            &[(".", "config"), ("config", "config/config.go")],
+            &[],
+        );
+        let labels = Labels::of(&view);
+        assert_eq!(
+            labels.label(&ElementId::root()).name,
+            format!("{ROOT_NAME}/")
+        );
+        assert_eq!(labels.label(&id("config")).name, "config/");
+        assert_eq!(labels.qualified(&id("config")), "config/");
+        assert_eq!(labels.label(&id("config/config.go")).name, "config.go");
+    }
+
+    #[test]
+    fn a_renamed_directory_reads_as_a_directory_on_both_sides() {
+        let view = view();
+        let renames = renaming("core", "engine");
+        assert_eq!(
+            Labels::renaming(&view, &renames).label(&id("core")).name,
+            format!("core/ {} engine/", glyph::BECOMES)
         );
     }
 
@@ -610,13 +722,54 @@ mod tests {
         let labels = Labels::of(&view);
         let listed = [id("gui/lib.rs"), id("lenses/lib.rs")];
         let names = labels.distinct(&listed);
+        assert_eq!(names.name(&listed[0]), "gui/lib.rs");
+        assert_eq!(names.name(&listed[1]), "lenses/lib.rs");
+    }
+
+    #[test]
+    fn a_name_inside_a_file_stands_apart_from_it_by_the_container_step() {
+        let view = graph_of(
+            &[
+                "core",
+                "core/ports.rs",
+                "core/ports.rs#type:Analyzer",
+                "core/model.rs",
+                "core/model.rs#type:Analyzer",
+            ],
+            &[
+                ("core", "core/ports.rs"),
+                ("core", "core/model.rs"),
+                ("core/ports.rs", "core/ports.rs#type:Analyzer"),
+                ("core/model.rs", "core/model.rs#type:Analyzer"),
+            ],
+            &[],
+        );
+        let listed = [
+            id("core/ports.rs#type:Analyzer"),
+            id("core/model.rs#type:Analyzer"),
+        ];
+        let labels = Labels::of(&view);
+        let names = labels.distinct(&listed);
         assert_eq!(
             names.name(&listed[0]),
-            ["gui", "lib.rs"].join(glyph::CONTAINER_STEP)
+            ["ports.rs", "Analyzer"].join(glyph::CONTAINER_STEP)
         );
+    }
+
+    #[test]
+    fn a_name_inside_a_renamed_directory_stands_apart_from_the_rename() {
+        let view = libraries();
+        let renames = renaming("gui", "shell");
+        let labels = Labels::renaming(&view, &renames);
+        let listed = [id("gui/lib.rs"), id("lenses/lib.rs")];
         assert_eq!(
-            names.name(&listed[1]),
-            ["lenses", "lib.rs"].join(glyph::CONTAINER_STEP)
+            labels.distinct(&listed).name(&listed[0]),
+            [
+                format!("gui/ {} shell/", glyph::BECOMES),
+                "lib.rs".to_owned()
+            ]
+            .join(glyph::CONTAINER_STEP),
+            "lib.rs joined onto the new name would read as shell/lib.rs"
         );
     }
 

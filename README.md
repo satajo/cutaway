@@ -24,7 +24,7 @@ directory tree of its `HEAD` commit as nested boxes: one box for every
 directory and every file, named and nested as on disk, all inside one root
 box. Opening a box reveals one layer of its contents; a file opens to show
 the types, functions and inline modules declared in it. A directory holding
-only one directory folds with it into a single box (`crates/app`).
+only one directory folds with it into a single box (`crates/app/`).
 
 Analyzers for Rust, Go, TypeScript/JavaScript, Python, and Bazel add to that
 tree without changing it. A directory whose manifest or BUILD file declares a

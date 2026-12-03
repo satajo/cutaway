@@ -55,7 +55,8 @@ glyphs! {
     KEY_UP = "⏶";
     KEY_DOWN = "⏷";
 
-    /// One step down the containment above a search result.
+    /// One step down a path into a file or a declaration, where no slash of
+    /// a directory joins the name inside.
     CONTAINER_STEP = " › ";
     /// What stands between two parts of one hint.
     HINT_STEP = "·";
