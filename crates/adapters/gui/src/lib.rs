@@ -1949,6 +1949,7 @@ mod tests {
 
     use super::*;
     use crate::fixture::{depends, graph_of, id};
+    use crate::layout::Nested;
 
     /// Whatever an adapter puts behind a step of the opening, however deep
     /// its own causes go. The GUI never learns these types; the walker must
@@ -2068,7 +2069,16 @@ mod tests {
                 ),
             ]),
             containers: Vec::new(),
-            leaves: vec![id("a"), id("b")],
+            leaves: vec![
+                Nested {
+                    id: id("a"),
+                    depth: 0,
+                },
+                Nested {
+                    id: id("b"),
+                    depth: 0,
+                },
+            ],
         }
     }
 

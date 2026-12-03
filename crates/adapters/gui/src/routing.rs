@@ -952,6 +952,7 @@ impl Path {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::layout::Nested;
 
     fn id(text: &str) -> ElementId {
         ElementId::new(text).unwrap()
@@ -972,7 +973,13 @@ mod tests {
                 .map(|(name, rect)| (id(name), *rect))
                 .collect(),
             containers: Vec::new(),
-            leaves: placed.iter().map(|(name, _)| id(name)).collect(),
+            leaves: placed
+                .iter()
+                .map(|(name, _)| Nested {
+                    id: id(name),
+                    depth: 0,
+                })
+                .collect(),
         }
     }
 

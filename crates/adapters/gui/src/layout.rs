@@ -115,15 +115,16 @@ impl Flow {
 pub struct Layout {
     pub rects: BTreeMap<ElementId, Rect>,
     /// Boundaries with children, outermost first: paint these as boxes.
-    pub containers: Vec<Frame>,
+    pub containers: Vec<Nested>,
     /// Boundaries without children: paint these as nodes.
-    pub leaves: Vec<ElementId>,
+    pub leaves: Vec<Nested>,
 }
 
-/// A boundary that holds others, and how deep it nests. A boundary on the
-/// canvas itself has depth zero; every frame inside one counts one more.
-/// The canvas shades by depth, so nested frames never share a shade.
-pub struct Frame {
+/// A boundary on the canvas, and how deep it nests. A boundary on the
+/// canvas itself has depth zero; every boundary inside a frame counts one
+/// more than the frame. The canvas shades frames by depth, so nested
+/// frames never share a shade.
+pub struct Nested {
     pub id: ElementId,
     pub depth: usize,
 }
@@ -286,7 +287,7 @@ fn arrange(
         // Columns center on a shared axis so edges cross the gap squarely.
         let mut y = -height / 2.0;
         for root in column {
-            place(root, pos2(x, y), 0, orders, &measures, &mut layout);
+            place(root, pos2(x, y), 0, &measures, &mut layout);
             y += sizes[root].y + ROW_GAP;
         }
         x += width + COLUMN_GAP;
@@ -294,12 +295,21 @@ fn arrange(
     layout
 }
 
-/// What one arrangement pass measured: the extent of every box, and how
-/// each container bands its children.
+/// What one arrangement pass measured: the extent of every box, and the
+/// arrangement of every container's content. An element is a container
+/// exactly when it has an arrangement.
 #[derive(Default)]
 struct Measures {
     sizes: BTreeMap<ElementId, Vec2>,
-    bands: BTreeMap<ElementId, Bands>,
+    arrangements: BTreeMap<ElementId, Arrangement>,
+}
+
+/// The content of a frame: where each child sits relative to the
+/// content's top left, in the order the children are placed, and the
+/// extent the children cover together.
+struct Arrangement {
+    offsets: Vec<(ElementId, Vec2)>,
+    extent: Vec2,
 }
 
 fn measure(
@@ -328,8 +338,12 @@ fn measure(
                 })
                 .collect();
             let bands = Bands::new(&sized, Flow::at(depth));
-            let size = framed(bands.extent, label);
-            measures.bands.insert(id.clone(), bands);
+            let arrangement = Arrangement {
+                offsets: inner.iter().flatten().cloned().zip(bands.offsets).collect(),
+                extent: bands.extent,
+            };
+            let size = framed(arrangement.extent, label);
+            measures.arrangements.insert(id.clone(), arrangement);
             size
         }
     };
@@ -337,29 +351,21 @@ fn measure(
     size
 }
 
-fn place(
-    id: &ElementId,
-    origin: Pos2,
-    depth: usize,
-    orders: &BTreeMap<ElementId, Vec<Vec<ElementId>>>,
-    measures: &Measures,
-    layout: &mut Layout,
-) {
+fn place(id: &ElementId, origin: Pos2, depth: usize, measures: &Measures, layout: &mut Layout) {
     layout
         .rects
         .insert(id.clone(), Rect::from_min_size(origin, measures.sizes[id]));
-    match orders.get(id) {
-        None => layout.leaves.push(id.clone()),
-        Some(inner) => {
-            layout.containers.push(Frame {
-                id: id.clone(),
-                depth,
-            });
-            let bands = &measures.bands[id];
+    let nested = Nested {
+        id: id.clone(),
+        depth,
+    };
+    match measures.arrangements.get(id) {
+        None => layout.leaves.push(nested),
+        Some(arrangement) => {
+            layout.containers.push(nested);
             let content = pos2(origin.x + PADDING, origin.y + HEADER + PADDING);
-            for (index, child) in inner.iter().flatten().enumerate() {
-                let offset = bands.offsets[index];
-                place(child, content + offset, depth + 1, orders, measures, layout);
+            for (child, offset) in &arrangement.offsets {
+                place(child, content + *offset, depth + 1, measures, layout);
             }
         }
     }

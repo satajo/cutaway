@@ -127,7 +127,7 @@ fn shown(layout: &Layout) -> Vec<&ElementId> {
         .iter()
         .filter(|frame| frame.depth < OUTER_LEVELS)
         .map(|frame| &frame.id);
-    let leaves = layout.leaves.iter().filter(|id| {
+    let leaves = layout.leaves.iter().map(|leaf| &leaf.id).filter(|id| {
         layout
             .rects
             .get(*id)
@@ -143,7 +143,7 @@ mod tests {
     use eframe::egui::pos2;
 
     use super::*;
-    use crate::layout::Frame;
+    use crate::layout::Nested;
 
     fn id(text: &str) -> ElementId {
         ElementId::new(text).unwrap()
@@ -305,24 +305,36 @@ mod tests {
                 ),
             ]),
             containers: vec![
-                Frame {
+                Nested {
                     id: id("a"),
                     depth: 0,
                 },
-                Frame {
+                Nested {
                     id: id("a/inner"),
                     depth: 1,
                 },
-                Frame {
+                Nested {
                     id: id("a/inner/deep"),
                     depth: 2,
                 },
             ],
             leaves: vec![
-                id("a/leaf"),
-                id("a/inner/leaf"),
-                id("a/inner/deep/leaf"),
-                id("b"),
+                Nested {
+                    id: id("a/leaf"),
+                    depth: 1,
+                },
+                Nested {
+                    id: id("a/inner/leaf"),
+                    depth: 2,
+                },
+                Nested {
+                    id: id("a/inner/deep/leaf"),
+                    depth: 3,
+                },
+                Nested {
+                    id: id("b"),
+                    depth: 0,
+                },
             ],
         }
     }

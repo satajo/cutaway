@@ -649,6 +649,7 @@ fn targets<'a>(layout: &'a Layout, summary: &Summary) -> Vec<(&'a ElementId, Rec
         layout
             .leaves
             .iter()
+            .map(|leaf| &leaf.id)
             .filter(|id| !summary.hides(id))
             .map(|id| (id, layout.rects[id])),
     );
@@ -1364,7 +1365,7 @@ fn paint_leaves(
     summary: &Summary,
     hovered: Option<&ElementId>,
 ) {
-    for id in &content.layout.leaves {
+    for id in content.layout.leaves.iter().map(|leaf| &leaf.id) {
         if summary.hides(id) {
             continue;
         }
@@ -1536,7 +1537,7 @@ mod tests {
 
     use super::*;
     use crate::fixture::add;
-    use crate::layout::Frame;
+    use crate::layout::Nested;
 
     fn id(text: &str) -> ElementId {
         ElementId::new(text).unwrap()
@@ -1573,11 +1574,20 @@ mod tests {
                     Rect::from_min_size(pos2(20.0, 100.0), vec2(100.0, 30.0)),
                 ),
             ]),
-            containers: vec![Frame {
+            containers: vec![Nested {
                 id: id("a"),
                 depth: 0,
             }],
-            leaves: vec![id("a/one.rs"), id("a/two.rs")],
+            leaves: vec![
+                Nested {
+                    id: id("a/one.rs"),
+                    depth: 1,
+                },
+                Nested {
+                    id: id("a/two.rs"),
+                    depth: 1,
+                },
+            ],
         };
         (graph, layout)
     }
@@ -2047,7 +2057,10 @@ mod tests {
                 id("b"),
                 Rect::from_min_size(pos2(400.0, 0.0), vec2(120.0, 60.0)),
             );
-            layout.leaves.push(id("b"));
+            layout.leaves.push(Nested {
+                id: id("b"),
+                depth: 0,
+            });
             Self::of(graph, layout, edges)
         }
 
@@ -2093,16 +2106,25 @@ mod tests {
                     ),
                 ]),
                 containers: vec![
-                    Frame {
+                    Nested {
                         id: id("a"),
                         depth: 0,
                     },
-                    Frame {
+                    Nested {
                         id: id("a/inner"),
                         depth: 1,
                     },
                 ],
-                leaves: vec![id("a/inner/one.rs"), id("a/inner/two.rs")],
+                leaves: vec![
+                    Nested {
+                        id: id("a/inner/one.rs"),
+                        depth: 2,
+                    },
+                    Nested {
+                        id: id("a/inner/two.rs"),
+                        depth: 2,
+                    },
+                ],
             };
             Self::of(graph, layout, edges)
         }

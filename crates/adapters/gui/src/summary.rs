@@ -140,7 +140,7 @@ mod tests {
     use eframe::egui::{Rect, Vec2, pos2, vec2};
 
     use super::*;
-    use crate::layout::Frame;
+    use crate::layout::Nested;
 
     fn id(text: &str) -> ElementId {
         ElementId::new(text).unwrap()
@@ -185,11 +185,20 @@ mod tests {
                 ("a/one", vec2(100.0, child)),
                 ("a/two", vec2(100.0, child)),
             ]),
-            containers: vec![Frame {
+            containers: vec![Nested {
                 id: id("a"),
                 depth: 0,
             }],
-            leaves: vec![id("a/one"), id("a/two")],
+            leaves: vec![
+                Nested {
+                    id: id("a/one"),
+                    depth: 1,
+                },
+                Nested {
+                    id: id("a/two"),
+                    depth: 1,
+                },
+            ],
         };
         (graph, layout)
     }
@@ -212,16 +221,25 @@ mod tests {
                 ("a/inner/two", vec2(100.0, 10.0)),
             ]),
             containers: vec![
-                Frame {
+                Nested {
                     id: id("a"),
                     depth: 0,
                 },
-                Frame {
+                Nested {
                     id: id("a/inner"),
                     depth: 1,
                 },
             ],
-            leaves: vec![id("a/inner/one"), id("a/inner/two")],
+            leaves: vec![
+                Nested {
+                    id: id("a/inner/one"),
+                    depth: 2,
+                },
+                Nested {
+                    id: id("a/inner/two"),
+                    depth: 2,
+                },
+            ],
         };
         (graph, layout)
     }
@@ -269,11 +287,20 @@ mod tests {
                 ("a/one", vec2(8.0, 300.0)),
                 ("a/two", vec2(8.0, 300.0)),
             ]),
-            containers: vec![Frame {
+            containers: vec![Nested {
                 id: id("a"),
                 depth: 0,
             }],
-            leaves: vec![id("a/one"), id("a/two")],
+            leaves: vec![
+                Nested {
+                    id: id("a/one"),
+                    depth: 1,
+                },
+                Nested {
+                    id: id("a/two"),
+                    depth: 1,
+                },
+            ],
         };
         let summary = summarize(&Containment::of(&graph), &layout, 1.0);
 
@@ -303,16 +330,29 @@ mod tests {
                 ("a/config", vec2(100.0, NODE_HEIGHT)),
             ]),
             containers: vec![
-                Frame {
+                Nested {
                     id: id("a"),
                     depth: 0,
                 },
-                Frame {
+                Nested {
                     id: id("a/src"),
                     depth: 1,
                 },
             ],
-            leaves: vec![id("a/src/one"), id("a/src/two"), id("a/config")],
+            leaves: vec![
+                Nested {
+                    id: id("a/src/one"),
+                    depth: 2,
+                },
+                Nested {
+                    id: id("a/src/two"),
+                    depth: 2,
+                },
+                Nested {
+                    id: id("a/config"),
+                    depth: 1,
+                },
+            ],
         };
         (graph, layout)
     }
