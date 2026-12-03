@@ -1,0 +1,16 @@
+[package]
+name = "cutaway-syntax-treesitter"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cutaway-inspection.workspace = true
+tree-sitter.workspace = true
+
+[dev-dependencies]
+tree-sitter-rust.workspace = true

@@ -311,7 +311,7 @@ mod tests {
 
     use super::*;
     use crate::ports::source_analyzer::{
-        AnalysisGap, Declaration, Dependency, DirectoryMark, Enclosing,
+        AnalysisGap, Declaration, DeclaredEnd, Dependency, DirectoryMark, Enclosing,
     };
     use crate::ports::source_tree::{ProjectName, SourceFile};
 
@@ -716,13 +716,28 @@ mod tests {
             .marking("engine", "acme-engine")
             .depending(Dependency::Declared {
                 manifest: path("app/Cargo.toml"),
-                package: directory("engine"),
+                to: DeclaredEnd::Package(directory("engine")),
             });
         let graph = inspected(&tree, &[&rust]);
 
         assert_eq!(
             origins(&graph, "app/Cargo.toml", "engine"),
             BTreeSet::from([origin("Rust", DependencyKind::Declared)])
+        );
+    }
+
+    #[test]
+    fn a_declared_dependency_on_a_file_runs_from_the_manifest_to_that_file() {
+        let tree = FakeTree::holding(&[("app/BUILD", ""), ("engine/lib.py", "")]);
+        let bazel = FakeAnalyzer::named("Bazel").depending(Dependency::Declared {
+            manifest: path("app/BUILD"),
+            to: DeclaredEnd::File(path("engine/lib.py")),
+        });
+        let graph = inspected(&tree, &[&bazel]);
+
+        assert_eq!(
+            origins(&graph, "app/BUILD", "engine/lib.py"),
+            BTreeSet::from([origin("Bazel", DependencyKind::Declared)])
         );
     }
 
@@ -759,7 +774,7 @@ mod tests {
             .marking("lib", "example.com/lib")
             .depending(Dependency::Declared {
                 manifest: path("go.mod"),
-                package: directory("lib"),
+                to: DeclaredEnd::Package(directory("lib")),
             })
             .depending(import(
                 DependencyStart::File(path("go.mod")),
@@ -942,7 +957,7 @@ mod tests {
     fn a_dependency_on_something_the_tree_does_not_hold_fails_the_inspection() {
         let rust = FakeAnalyzer::named("Rust").depending(Dependency::Declared {
             manifest: path("Cargo.toml"),
-            package: directory("crates/gone"),
+            to: DeclaredEnd::Package(directory("crates/gone")),
         });
 
         assert_eq!(

@@ -35,7 +35,8 @@ use crate::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 /// - An import starts at a file or at a declaration in a file, and ends at
 ///   the most specific thing it names: a declaration, else a file, else a
 ///   directory. A declared dependency starts at its manifest and ends at the
-///   directory marked as the package it names. Only what lies in the tree is
+///   directory marked as the package it names, or at a file where the
+///   manifest names one. Only what lies in the tree is
 ///   the end of a dependency. The same dependency read twice is one
 ///   dependency with two origins.
 /// - Every directory, file and declaration a result names must stand in the
@@ -153,10 +154,10 @@ pub enum Dependency {
         to: DependencyEnd,
     },
     /// A manifest declares that its package depends on the package of a
-    /// marked directory, in any section of the manifest.
+    /// marked directory, or on a file, in any section of the manifest.
     Declared {
         manifest: SourcePath,
-        package: DirectoryPath,
+        to: DeclaredEnd,
     },
 }
 
@@ -181,9 +182,20 @@ impl Dependency {
     pub fn end(&self) -> DependencyEnd {
         match self {
             Self::Import { to, .. } => to.clone(),
-            Self::Declared { package, .. } => DependencyEnd::Directory(package.clone()),
+            Self::Declared { to, .. } => match to {
+                DeclaredEnd::Package(directory) => DependencyEnd::Directory(directory.clone()),
+                DeclaredEnd::File(path) => DependencyEnd::File(path.clone()),
+            },
         }
     }
+}
+
+/// Where a declared dependency ends: what a manifest names, a package by its
+/// marked directory or a file. A manifest never names a declaration.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum DeclaredEnd {
+    Package(DirectoryPath),
+    File(SourcePath),
 }
 
 /// Where a dependency starts: the file that says it, or the declaration in
@@ -519,7 +531,7 @@ mod tests {
     fn a_declared_dependency_runs_from_its_manifest_to_the_package_directory() {
         let dependency = Dependency::Declared {
             manifest: path("app/Cargo.toml"),
-            package: DirectoryPath::new("engine").unwrap(),
+            to: DeclaredEnd::Package(DirectoryPath::new("engine").unwrap()),
         };
 
         assert_eq!(dependency.kind(), DependencyKind::Declared);
@@ -531,5 +543,17 @@ mod tests {
             dependency.end(),
             DependencyEnd::Directory(DirectoryPath::new("engine").unwrap())
         );
+    }
+
+    #[test]
+    fn a_declared_dependency_on_a_file_runs_from_its_manifest_to_that_file() {
+        let dependency = Dependency::Declared {
+            manifest: path("app/BUILD"),
+            to: DeclaredEnd::File(path("engine/lib.py")),
+        };
+
+        assert_eq!(dependency.kind(), DependencyKind::Declared);
+        assert_eq!(dependency.start(), DependencyStart::File(path("app/BUILD")));
+        assert_eq!(dependency.end(), DependencyEnd::File(path("engine/lib.py")));
     }
 }

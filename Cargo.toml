@@ -12,6 +12,7 @@ members = [
   "crates/adapters/gui",
   "crates/adapters/plan-file",
   "crates/adapters/source-git",
+  "crates/adapters/syntax-treesitter",
   "crates/cutaway",
   "crates/e2e",
 ]
@@ -34,6 +35,7 @@ cutaway-analyzer-typescript = { path = "crates/adapters/analyzer-typescript" }
 cutaway-gui = { path = "crates/adapters/gui" }
 cutaway-plan-file = { path = "crates/adapters/plan-file" }
 cutaway-source-git = { path = "crates/adapters/source-git" }
+cutaway-syntax-treesitter = { path = "crates/adapters/syntax-treesitter" }
 
 cucumber = "0.23"
 eframe = "0.35"

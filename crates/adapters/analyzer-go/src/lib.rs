@@ -65,8 +65,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cutaway_architecture::{AnalyzerName, PackageName};
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, DeclarationRef, Dependency, DependencyEnd, DependencyStart, GapReason,
-    SourceAnalyzer, SourceStructure,
+    AnalysisGap, DeclarationRef, DeclaredEnd, Dependency, DependencyEnd, DependencyStart,
+    GapReason, SourceAnalyzer, SourceStructure,
 };
 use cutaway_inspection::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 
@@ -178,7 +178,11 @@ impl SourceAnalyzer for GoSourceAnalyzer {
                 });
                 continue;
             };
-            let (tree, gap) = parse(text, &file.path);
+            let (tree, gap) = cutaway_syntax_treesitter::parse(
+                text,
+                &file.path,
+                &tree_sitter_go::LANGUAGE.into(),
+            );
             gaps.extend(gap);
             let root = tree.root_node();
             // The go tool forbids importing a test file, so nothing a test
@@ -252,7 +256,7 @@ impl Project<'_> {
                     RequiredModule::Unique(index) => {
                         witnessed.dependencies.insert(Dependency::Declared {
                             manifest: module.manifest.clone(),
-                            package: self.modules.get(index).directory(),
+                            to: DeclaredEnd::Package(self.modules.get(index).directory()),
                         });
                     }
                     RequiredModule::Shared => {
@@ -360,66 +364,6 @@ impl Project<'_> {
 /// Whether the go tool treats the file as test-only code.
 fn is_test_file(path: &SourcePath) -> bool {
     path.file_name().as_str().ends_with("_test.go")
-}
-
-/// The syntax tree of one file, and the gap where the grammar lost the
-/// thread.
-///
-/// A syntax error is no reason to drop a file: tree-sitter answers with a
-/// whole tree whatever it meets, marking what it could not read and parsing
-/// everything around it, so the file still contributes what it holds and the
-/// gap declares the rest.
-fn parse(text: &str, path: &SourcePath) -> (tree_sitter::Tree, Option<AnalysisGap>) {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_go::LANGUAGE.into())
-        .expect("the bundled Go grammar matches the linked tree-sitter version");
-    // tree-sitter answers with nothing only when no language is set - ruled
-    // out by the line above - or when a cancellation flag or a timeout it was
-    // never given fires. Any of those is this adapter miswiring the parser,
-    // never something a source file can do.
-    let tree = parser
-        .parse(text, None)
-        .expect("a parser with a language set and no deadline always answers");
-    let gap = unreadable_regions(tree.root_node()).map(|(first, regions)| AnalysisGap {
-        path: path.clone(),
-        reason: GapReason::SyntaxErrors {
-            // tree-sitter counts rows and columns from zero; a reader hunting
-            // the construct counts from one.
-            line: first.row + 1,
-            column: first.column + 1,
-            regions,
-        },
-    });
-    (tree, gap)
-}
-
-/// Where the grammar first lost the thread, and how many such regions the
-/// file holds.
-///
-/// tree-sitter marks what it could not read as an error node and what it had
-/// to invent to keep going as a missing one. A region is the outermost of
-/// either: what stands inside a broken region was recovered by guesswork
-/// rather than read, so it is part of the same wound and not another one.
-fn unreadable_regions(root: tree_sitter::Node<'_>) -> Option<(tree_sitter::Point, usize)> {
-    let mut found = Vec::new();
-    collect_unreadable(root, &mut found);
-    Some((*found.first()?, found.len()))
-}
-
-fn collect_unreadable(node: tree_sitter::Node<'_>, out: &mut Vec<tree_sitter::Point>) {
-    if node.is_error() || node.is_missing() {
-        out.push(node.start_position());
-        return;
-    }
-    // A subtree holding nothing broken cannot hide a broken region.
-    if !node.has_error() {
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_unreadable(child, out);
-    }
 }
 
 #[cfg(test)]

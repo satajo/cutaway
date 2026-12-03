@@ -87,6 +87,10 @@ crates/
                        the planned repository. The format is the agent contract.
     source-git/        Driven adapter: git repository as a SourceTree and as a
                        ProjectHistory (gix); a version is a commit.
+    syntax-treesitter/ Support for the analyzer adapters, no adapter of a
+                       port: the tree-sitter parse and the syntax gap built
+                       from what it could not read, taking the grammar as an
+                       argument and naming no language.
     gui/               Driving adapter: eframe/egui shell with the boundary
                        canvas. Two modes on a left rail: Explore (read and
                        annotate one architecture) and Compare (two versions

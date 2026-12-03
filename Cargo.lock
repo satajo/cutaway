@@ -1086,6 +1086,7 @@ version = "0.1.0"
 dependencies = [
  "cutaway-architecture",
  "cutaway-inspection",
+ "cutaway-syntax-treesitter",
  "thiserror 2.0.19",
  "tree-sitter",
  "tree-sitter-go",
@@ -1097,6 +1098,7 @@ version = "0.1.0"
 dependencies = [
  "cutaway-architecture",
  "cutaway-inspection",
+ "cutaway-syntax-treesitter",
  "thiserror 2.0.19",
  "toml",
  "tree-sitter",
@@ -1109,6 +1111,7 @@ version = "0.1.0"
 dependencies = [
  "cutaway-architecture",
  "cutaway-inspection",
+ "cutaway-syntax-treesitter",
  "serde_json",
  "thiserror 2.0.19",
  "tree-sitter",
@@ -1204,6 +1207,15 @@ dependencies = [
  "gix",
  "tempfile",
  "thiserror 2.0.19",
+]
+
+[[package]]
+name = "cutaway-syntax-treesitter"
+version = "0.1.0"
+dependencies = [
+ "cutaway-inspection",
+ "tree-sitter",
+ "tree-sitter-rust",
 ]
 
 [[package]]

@@ -5,8 +5,8 @@ use cutaway_architecture::{
     ElementId, ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, DeclarationRef, Dependency, DependencyEnd, DependencyStart, GapReason,
-    OtherManifests, SourceAnalyzer, SourceStructure,
+    AnalysisGap, DeclarationRef, DeclaredEnd, Dependency, DependencyEnd, DependencyStart,
+    GapReason, OtherManifests, SourceAnalyzer, SourceStructure,
 };
 use cutaway_inspection::ports::source_tree::{
     DirectoryPath, ProjectName, SourceFile, SourcePath, SourceTree, SourceTreeError,
@@ -1038,7 +1038,7 @@ fn a_package_named_in_two_sections_is_one_dependency() {
         structure.dependencies,
         [Dependency::Declared {
             manifest: path("packages/app/package.json"),
-            package: DirectoryPath::new("packages/core").unwrap(),
+            to: DeclaredEnd::Package(DirectoryPath::new("packages/core").unwrap()),
         }]
     );
 }

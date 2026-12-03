@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cutaway_architecture::{PackageName, PathSegment};
-use cutaway_inspection::ports::source_analyzer::{AnalysisGap, Dependency, GapReason};
+use cutaway_inspection::ports::source_analyzer::{AnalysisGap, DeclaredEnd, Dependency, GapReason};
 use cutaway_inspection::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 
 /// One package a Cargo.toml declares.
@@ -212,7 +212,7 @@ impl Manifest<'_> {
                     Ok(Some(package)) if package != directory && packages.contains(&package) => {
                         dependencies.insert(Dependency::Declared {
                             manifest: self.path.clone(),
-                            package,
+                            to: DeclaredEnd::Package(package),
                         });
                     }
                     Ok(_) => {}
