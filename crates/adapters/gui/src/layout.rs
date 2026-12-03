@@ -255,25 +255,16 @@ pub fn compute(
         .map(|r| (r.from.clone(), r.to.clone()))
         .collect();
 
-    let root_of = |id: &ElementId| -> ElementId {
-        let mut current = id.clone();
-        while let Some(parent) = parents.get(&current) {
-            current = parent.clone();
-        }
-        current
-    };
-
     let roots: BTreeSet<ElementId> = view
         .elements()
         .map(|e| e.id.clone())
         .filter(|id| !parents.contains_key(id))
         .collect();
 
-    let root_edges: Lifted = depends
-        .iter()
-        .map(|(from, to)| (root_of(from), root_of(to)))
-        .filter(|(from, to)| from != to)
-        .collect();
+    let LiftedDependencies {
+        roots: root_edges,
+        mut inside,
+    } = LiftedDependencies::of(&depends, &parents);
     let root_layers = layers(&roots, &root_edges);
 
     let mut grouped: BTreeMap<usize, Vec<ElementId>> = BTreeMap::new();
@@ -288,7 +279,10 @@ pub fn compute(
 
     let blocks: BTreeMap<ElementId, Blocks> = children
         .iter()
-        .map(|(parent, kids)| (parent.clone(), Blocks::of(view, kids, &depends, &parents)))
+        .map(|(parent, kids)| {
+            let lifted = inside.remove(parent).unwrap_or_default();
+            (parent.clone(), Blocks::of(view, kids, &lifted))
+        })
         .collect();
 
     // A box must fit the label the canvas writes on it, glyph, shortened
@@ -307,6 +301,63 @@ pub fn compute(
 /// in what is open lifts the same pairs, so what is built from them is the
 /// same in every such cut.
 type Lifted = BTreeSet<(ElementId, ElementId)>;
+
+/// Every dependency of the view lifted to the one set of siblings it
+/// orders: each end becomes its ancestor-or-self among the children of the
+/// deepest frame holding both ends, or among the roots when no frame holds
+/// both. A frame further out holds both ends inside one of its children,
+/// and a frame further in holds only one end, so the dependency orders the
+/// children of no other frame. A dependency between an element and its own
+/// descendant orders nothing. An edge between deeply nested descendants
+/// thus still orders the frames that enclose them.
+struct LiftedDependencies {
+    roots: Lifted,
+    inside: BTreeMap<ElementId, Lifted>,
+}
+
+impl LiftedDependencies {
+    fn of(depends: &[(ElementId, ElementId)], parents: &BTreeMap<ElementId, ElementId>) -> Self {
+        let mut lifted = Self {
+            roots: Lifted::new(),
+            inside: BTreeMap::new(),
+        };
+        for (from, to) in depends {
+            let from_line = ancestry(from, parents);
+            let to_line = ancestry(to, parents);
+            let shared = from_line
+                .iter()
+                .zip(&to_line)
+                .take_while(|(a, b)| a == b)
+                .count();
+            let (Some(&from_sibling), Some(&to_sibling)) =
+                (from_line.get(shared), to_line.get(shared))
+            else {
+                continue;
+            };
+            let pair = (from_sibling.clone(), to_sibling.clone());
+            match shared.checked_sub(1).map(|frame| from_line[frame]) {
+                None => lifted.roots.insert(pair),
+                Some(frame) => lifted.inside.entry(frame.clone()).or_default().insert(pair),
+            };
+        }
+        lifted
+    }
+}
+
+/// An element and every frame containing it, outermost first.
+fn ancestry<'a>(
+    id: &'a ElementId,
+    parents: &'a BTreeMap<ElementId, ElementId>,
+) -> Vec<&'a ElementId> {
+    let mut line = vec![id];
+    let mut current = id;
+    while let Some(parent) = parents.get(current) {
+        line.push(parent);
+        current = parent;
+    }
+    line.reverse();
+    line
+}
 
 /// What the size of a box rests on: the label the canvas writes on it and
 /// the number of concepts it holds in the full graph.
@@ -667,33 +718,10 @@ struct Blocks {
 }
 
 impl Blocks {
-    /// Every dependency of the view lifts each endpoint to its
-    /// ancestor-or-self among the siblings, exactly as the top level lifts
-    /// to the roots, so an edge between deeply nested descendants still
-    /// layers the frames that enclose them. Only a pair inside one block
-    /// bands that block; a pair between the blocks decides nothing.
-    fn of(
-        view: &ArchitectureGraph,
-        siblings: &[ElementId],
-        depends: &[(ElementId, ElementId)],
-        parents: &BTreeMap<ElementId, ElementId>,
-    ) -> Self {
+    /// Only a lifted pair inside one block bands that block; a pair between
+    /// the blocks decides nothing.
+    fn of(view: &ArchitectureGraph, siblings: &[ElementId], lifted: &Lifted) -> Self {
         let set: BTreeSet<ElementId> = siblings.iter().cloned().collect();
-        let lift = |id: &ElementId| -> Option<ElementId> {
-            let mut current = id.clone();
-            loop {
-                if set.contains(&current) {
-                    return Some(current);
-                }
-                current = parents.get(&current)?.clone();
-            }
-        };
-        let lifted: Lifted = depends
-            .iter()
-            .filter_map(|(from, to)| Some((lift(from)?, lift(to)?)))
-            .filter(|(from, to)| from != to)
-            .collect();
-
         let (subdirectories, files): (BTreeSet<ElementId>, BTreeSet<ElementId>) =
             set.iter().cloned().partition(|id| {
                 view.element(id)
@@ -702,8 +730,8 @@ impl Blocks {
                     == ElementKind::Directory
             });
         Self {
-            files: banded(view, &files, &lifted),
-            subdirectories: banded(view, &subdirectories, &lifted),
+            files: banded(view, &files, lifted),
+            subdirectories: banded(view, &subdirectories, lifted),
         }
     }
 }
