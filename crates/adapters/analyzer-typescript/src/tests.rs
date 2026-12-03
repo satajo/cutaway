@@ -6,7 +6,7 @@ use cutaway_architecture::{
 };
 use cutaway_inspection::ports::source_analyzer::{
     AnalysisGap, DeclarationRef, DeclaredEnd, Dependency, DependencyEnd, DependencyStart,
-    GapReason, OtherManifests, SourceAnalyzer, SourceStructure,
+    GapReason, OtherManifests, SourceStructure,
 };
 use cutaway_inspection::ports::source_tree::{
     DirectoryPath, ProjectName, SourceFile, SourcePath, SourceTree, SourceTreeError,
@@ -26,7 +26,7 @@ fn sources(files: &[(&str, &str)]) -> Vec<SourceFile> {
 }
 
 fn analyze(files: &[(&str, &str)]) -> SourceStructure {
-    TypeScriptSourceAnalyzer.analyze(&sources(files))
+    cutaway_inspection::analyze(&TypeScriptSourceAnalyzer, &sources(files))
 }
 
 /// Everywhere the analyzer could not read what the sources hold.

@@ -88,12 +88,12 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cutaway_architecture::{AnalyzerName, PackageName};
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, DeclaredEnd, Dependency, DependencyEnd, DependencyStart, GapReason,
-    SourceAnalyzer, SourceStructure,
+    AnalysisGap, DeclaredEnd, Dependency, DependencyEnd, DependencyStart, DirectoryMark,
+    FileReading, GapReason, SourceAnalyzer, SourceStructure, Surveyed,
 };
 use cutaway_inspection::ports::source_tree::{SourceFile, SourcePath};
 
-use crate::declarations::{Attributions, Declaration, DeclarationIndex, NestedDeclaration};
+use crate::declarations::{Attributions, DeclarationIndex, FileSurface, NestedDeclaration};
 use crate::imports::{Import, Reference};
 use crate::manifest::{DiscoveredPackage, Manifests, Requirement};
 use crate::modules::{ModuleCatalog, ModuleSurface, RequiredPackage, ResolvedSpecifier, Specified};
@@ -101,10 +101,19 @@ use crate::reexports::ReexportTable;
 
 pub struct TypeScriptSourceAnalyzer;
 
+/// What the manifests say of the project as a whole, and which files are its
+/// modules.
+pub struct Survey {
+    marks: Vec<DirectoryMark>,
+    requirements: Vec<Requirement>,
+    catalog: ModuleCatalog,
+}
+
 /// What one source file contributes before specifiers resolve.
-struct ParsedFile {
+pub struct ParsedFile {
     path: SourcePath,
-    declarations: Vec<Declaration>,
+    /// The file's top-level declarations and what it exports as its default.
+    surface: FileSurface,
     /// The public methods the file's exported classes declare.
     nested: Vec<NestedDeclaration>,
     imports: Vec<Import>,
@@ -197,59 +206,86 @@ impl Witnessed {
 }
 
 impl SourceAnalyzer for TypeScriptSourceAnalyzer {
+    type Survey = Survey;
+    /// Nothing for a file that is not UTF-8.
+    type Reading = Option<ParsedFile>;
+
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("TypeScript").expect("the analyzer name is not empty")
     }
 
-    fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
+    fn survey(&self, files: &[SourceFile]) -> Surveyed<Survey> {
         let Manifests {
             packages,
             requirements,
-            mut gaps,
+            gaps,
         } = manifest::read_manifests(files);
         let marks = packages.iter().map(DiscoveredPackage::mark).collect();
         let catalog = ModuleCatalog::build(packages, files);
+        Surveyed {
+            survey: Survey {
+                marks,
+                requirements,
+                catalog,
+            },
+            gaps,
+        }
+    }
 
-        // Two passes over the sources: a name resolves against the
-        // declarations and re-exports of every file, so all files parse
-        // before any specifier resolves.
-        let mut parsed = Vec::new();
-        let mut declaration_index = DeclarationIndex::default();
-        let mut reexports = ReexportTable::default();
-        for file in files {
-            if !catalog.holds(&file.path) {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&file.contents) else {
-                gaps.push(AnalysisGap {
+    fn reads(&self, survey: &Survey, path: &SourcePath) -> bool {
+        survey.catalog.holds(path)
+    }
+
+    fn read(&self, _survey: &Survey, file: &SourceFile) -> FileReading<Option<ParsedFile>> {
+        let Ok(text) = std::str::from_utf8(&file.contents) else {
+            return FileReading {
+                reading: None,
+                gaps: vec![AnalysisGap {
                     path: file.path.clone(),
                     reason: GapReason::NonUtf8Text,
-                });
-                continue;
+                }],
             };
-            let (tree, gap) =
-                cutaway_syntax_treesitter::parse(text, &file.path, &grammar(file.path.extension()));
-            gaps.extend(gap);
-            let root = tree.root_node();
-            let surface = declarations::top_level(root, text, &file.path);
-            declaration_index.add(&file.path, &surface);
-            let nested = declarations::nested(root, text, &file.path, &surface.declarations);
-            let imports = imports::declared(root, text);
-            reexports.add(&file.path, &imports);
-            parsed.push(ParsedFile {
+        };
+        let (tree, gap) =
+            cutaway_syntax_treesitter::parse(text, &file.path, &grammar(file.path.extension()));
+        let root = tree.root_node();
+        let surface = declarations::top_level(root, text, &file.path);
+        let nested = declarations::nested(root, text, &file.path, &surface.declarations);
+        FileReading {
+            reading: Some(ParsedFile {
                 path: file.path.clone(),
                 attributions: Attributions::of(&surface.declarations, &nested),
-                declarations: surface.declarations,
+                surface,
                 nested,
-                imports,
+                imports: imports::declared(root, text),
                 references: imports::referenced(root, text),
-            });
+            }),
+            gaps: gap.into_iter().collect(),
         }
+    }
 
+    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
+        let Survey {
+            marks,
+            requirements,
+            catalog,
+        } = survey;
+        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
+
+        // A name resolves against the declarations and re-exports of every
+        // file, indexed in file order so the first file to state a name
+        // answers for it.
+        let mut declaration_index = DeclarationIndex::default();
+        let mut reexports = ReexportTable::default();
+        for file in &parsed {
+            declaration_index.add(&file.path, &file.surface);
+            reexports.add(&file.path, &file.imports);
+        }
         let surface = ModuleSurface {
             declarations: &declaration_index,
             reexports: &reexports,
         };
+
         let mut declarations = Vec::new();
         let mut stated = BTreeSet::new();
         let mut witnessed = Witnessed::default();
@@ -259,6 +295,7 @@ impl SourceAnalyzer for TypeScriptSourceAnalyzer {
             // name twice; the first binding in source order answers, as the
             // declaration index does.
             let exported = file
+                .surface
                 .declarations
                 .iter()
                 .filter(|declaration| declaration.exported)
@@ -274,13 +311,12 @@ impl SourceAnalyzer for TypeScriptSourceAnalyzer {
         for requirement in &requirements {
             witnessed.require(requirement, &catalog);
         }
-        gaps.extend(catalog.shared_name_gaps(&witnessed.shared_names));
 
         SourceStructure {
             marks,
             declarations,
             dependencies: witnessed.dependencies.into_iter().collect(),
-            gaps,
+            gaps: catalog.shared_name_gaps(&witnessed.shared_names),
         }
     }
 }

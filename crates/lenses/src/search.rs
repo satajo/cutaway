@@ -42,15 +42,11 @@
 //! [`BoundaryView::box_showing`] names that box.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
 use std::iter;
 
-use cutaway_architecture::{ArchitectureGraph, Element, ElementId, Mark, RelationKind};
+use cutaway_architecture::{ArchitectureGraph, Element, ElementId, Mark};
 
-use crate::{
-    BoundaryView, Cut, Folding, LensError, Scoped, Setting, Switch, ancestors, contained_children,
-    containment_parents,
-};
+use crate::{BoundaryView, Cut, Folding, Scoped, Setting, Switch};
 
 /// One element answering a query, and what of it answered. Only [`find`]
 /// makes one, so a hit a mark answered names a mark the element carries.
@@ -117,30 +113,26 @@ impl Cut {
     /// boundary above it opens, its own switch and the switch of the mark
     /// that answered switch on, and a scope it lies outside drops. A hit
     /// naming an element the graph does not hold reveals nothing, as an open
-    /// flag naming one opens nothing. Fails where the containment of the
-    /// graph is not a tree, as [`crate::boundary_view`] does.
-    pub fn reveal(&mut self, graph: &ArchitectureGraph, hit: &Hit) -> Result<(), LensError> {
+    /// flag naming one opens nothing.
+    pub fn reveal(&mut self, graph: &ArchitectureGraph, hit: &Hit) {
         let Some(target) = graph.element(&hit.id) else {
-            return Ok(());
+            return;
         };
-        let parents = containment_parents(graph)?;
         if let Some(scope) = &self.scope {
-            let children = contained_children(graph);
-            let folding = Folding::of(graph, &parents, &children);
+            let folding = Folding::of(graph);
             let outside = Scoped::of(graph, &folding, Some(scope), &[])
                 .is_some_and(|scoped| !scoped.holds(&target.id));
             if outside {
                 self.scope = None;
             }
         }
-        self.open.extend(ancestors(&parents, &target.id));
+        self.open.extend(graph.ancestors_of(&target.id).cloned());
         if let Some(switch) = Switch::of_element(target) {
             self.set(switch, Setting::On);
         }
         if let AnsweredBy::Mark(mark) = &hit.answered_by {
             self.set(Switch::of_mark(mark), Setting::On);
         }
-        Ok(())
     }
 }
 
@@ -152,26 +144,11 @@ impl BoundaryView {
     /// scoped picture.
     #[must_use]
     pub fn box_showing(&self, graph: &ArchitectureGraph, id: &ElementId) -> Option<ElementId> {
-        let parents: BTreeMap<&ElementId, &ElementId> = graph
-            .relations()
-            .filter(|relation| relation.kind == RelationKind::Contains)
-            .map(|relation| (&relation.to, &relation.from))
-            .collect();
-        // The view proves the containment of the graph it was cut from a
-        // tree; the seen set bounds the walk over any other graph.
-        let mut seen = BTreeSet::new();
-        let mut current = Some(id);
-        while let Some(id) = current {
-            if !seen.insert(id) {
-                return None;
-            }
-            let standing = self.folded.get(id).unwrap_or(id);
-            if self.graph.element(standing).is_some() {
-                return Some(standing.clone());
-            }
-            current = parents.get(id).copied();
-        }
-        None
+        iter::once(id)
+            .chain(graph.ancestors_of(id))
+            .map(|id| self.folded.get(id).unwrap_or(id))
+            .find(|standing| self.graph.element(standing).is_some())
+            .cloned()
     }
 }
 
@@ -342,8 +319,11 @@ fn folded(character: char) -> char {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use cutaway_architecture::{
         AnalyzerName, Colour, DeclarationKind, ElementName, MarkLabel, PackageName, Relation,
+        RelationKind,
     };
 
     use super::*;
@@ -539,7 +519,7 @@ mod tests {
     }
 
     fn revealed(graph: &ArchitectureGraph, mut cut: Cut, hit: &Hit) -> Cut {
-        cut.reveal(graph, hit).unwrap();
+        cut.reveal(graph, hit);
         cut
     }
 

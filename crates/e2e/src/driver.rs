@@ -12,7 +12,7 @@ use cutaway_architecture::{
     Relation, RelationKind,
 };
 use cutaway_comparison::{Comparison, ElementChange, Presence};
-use cutaway_inspection::ports::source_analyzer::SourceAnalyzer;
+use cutaway_inspection::ports::source_analyzer::AnySourceAnalyzer;
 use cutaway_inspection::ports::source_tree::{DirectoryPath, SourcePath};
 use cutaway_inspection::{DeclaredGap, Inspection, inspect};
 use cutaway_lenses::{
@@ -221,20 +221,11 @@ fn is_declaration(element: &Element) -> bool {
 
 /// The file a declaration is written in: the nearest file holding it.
 fn file_of<'g>(graph: &'g ArchitectureGraph, id: &ElementId) -> Option<&'g ElementId> {
-    let mut current = id;
-    loop {
-        let holder = graph
-            .relations()
-            .find(|relation| relation.kind == RelationKind::Contains && relation.to == *current)
-            .map(|relation| &relation.from)?;
-        if graph
+    graph.ancestors_of(id).find(|holder| {
+        graph
             .element(holder)
             .is_some_and(|element| element.kind() == ElementKind::File)
-        {
-            return Some(holder);
-        }
-        current = holder;
-    }
+    })
 }
 
 /// The kind of dependency as a scenario speaks it.
@@ -248,7 +239,7 @@ fn spoken_dependency_kind(kind: DependencyKind) -> &'static str {
 /// Every analyzer the application reads with, in the order the composition
 /// root asks them. Every inspection a scenario triggers reads through this
 /// set.
-const ANALYZERS: [&dyn SourceAnalyzer; 5] = [
+const ANALYZERS: [&dyn AnySourceAnalyzer; 5] = [
     &RustSourceAnalyzer,
     &GoSourceAnalyzer,
     &TypeScriptSourceAnalyzer,
@@ -819,8 +810,7 @@ impl ApplicationDriver for InProcessDriver {
             .find(|candidate| self.scenario_name(candidate.id()) == hit)
             .ok_or_else(|| format!("searching for {query} finds no {hit}"))?;
         let cut = self.cut.as_mut().ok_or("no boundary view yet")?;
-        cut.reveal(viewed, &taken)
-            .map_err(|error| error.to_string())?;
+        cut.reveal(viewed, &taken);
         self.rebuild_view()?;
         let shown = self
             .view()
@@ -999,9 +989,8 @@ impl ApplicationDriver for InProcessDriver {
         let id = self.boundary(name);
         self.view()
             .graph
-            .relations()
-            .filter(|relation| relation.kind == RelationKind::Contains && relation.from == id)
-            .map(|relation| self.scenario_name(&relation.to))
+            .contents_of(&id)
+            .map(|child| self.scenario_name(child))
             .collect()
     }
 

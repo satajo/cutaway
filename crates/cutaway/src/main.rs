@@ -82,7 +82,7 @@ fn reading_the_repository<E: Error + Send + Sync + 'static>(error: E) -> OpenPro
 
 /// Every ecosystem Cutaway reads. One inspection of one version asks all of
 /// them, so every version of a project is read through the same set.
-fn analyzers() -> [&'static dyn cutaway_inspection::ports::source_analyzer::SourceAnalyzer; 5] {
+fn analyzers() -> [&'static dyn cutaway_inspection::ports::source_analyzer::AnySourceAnalyzer; 5] {
     [
         &RustSourceAnalyzer,
         &GoSourceAnalyzer,

@@ -20,10 +20,10 @@ use cutaway_planning::{ModificationKind, PlannedKind};
 use eframe::egui;
 
 use crate::canvas::{self, EdgeStatus};
-use crate::focus::Containment;
+use crate::focus::subtree;
 use crate::glyph;
 use crate::label::{self, Labels, kind_name, kind_symbol};
-use crate::{Modifying, Scene, Selection, Session, Standing, focus};
+use crate::{Modifying, Scene, Selection, Session, Standing};
 
 /// How many rows one list shows before it names the rest. The cap is a
 /// display limit and not a data limit: the count above every list still
@@ -635,8 +635,7 @@ fn can_deepen(view: &BoundaryView, id: &ElementId) -> bool {
     if !view.open.contains(id) {
         return false;
     }
-    let containment = Containment::of(&view.graph);
-    let inside = containment.subtree(id);
+    let inside = subtree(&view.graph, id);
     view.openable.iter().any(|deeper| inside.contains(deeper))
 }
 
@@ -835,8 +834,7 @@ fn planned(plan: &cutaway_planning::Plan, dependency: &Relation) -> Fate {
 
 /// The boundaries a frame directly holds.
 fn contents_rows(view: &ArchitectureGraph, labels: &Labels<'_>, id: &ElementId) -> Vec<Row> {
-    focus::contents_of(view, id)
-        .into_iter()
+    view.contents_of(id)
         .map(|child| Row {
             glyph: None,
             ink: None,
@@ -869,8 +867,7 @@ impl Connections {
 /// boundary stands selected, so a row and the line it names are read as one
 /// answer.
 fn connection_rows(view: &BoundaryView, labels: &Labels<'_>, id: &ElementId) -> Connections {
-    let containment = Containment::of(&view.graph);
-    let crossing = crossings(view, &containment.subtree(id));
+    let crossing = crossings(view, &subtree(&view.graph, id));
     let names = labels.distinct(
         crossing
             .outward

@@ -1,6 +1,4 @@
-use std::collections::BTreeSet;
-
-use cutaway_architecture::{ArchitectureGraph, ElementId, Relation, RelationKind};
+use cutaway_architecture::{ArchitectureGraph, Relation};
 
 use crate::annotation::{Annotation, Note, Subject};
 use crate::change_set::{ChangeSet, ProposedChange};
@@ -145,12 +143,10 @@ impl Plan {
     ///
     /// The planned elements enter first, so the containment that puts them
     /// where they belong finds them. An addition the graph rejects - an
-    /// endpoint the base does not hold, an id it already carries - stays out
-    /// of the picture without failing it: the plan may run ahead of the
-    /// architecture, and a picture must still stand. A containment naming an
-    /// element the base already holds a parent for stays out for the same
-    /// reason: a second parent makes "the boundary that holds this" have two
-    /// answers, and no lens can draw that.
+    /// endpoint the base does not hold, an id it already carries, a second
+    /// container for an element, a containment that places an element
+    /// inside itself - stays out of the picture without failing it: the plan
+    /// may run ahead of the architecture, and a picture must still stand.
     ///
     /// Removals stay out: a severed dependency and an element planned for
     /// removal both still exist, and the picture marks them instead of
@@ -163,19 +159,10 @@ impl Plan {
                 let _ = graph.add_element(element.to_element());
             }
         }
-        let mut held: BTreeSet<ElementId> = graph
-            .relations()
-            .filter(|relation| relation.kind == RelationKind::Contains)
-            .map(|relation| relation.to.clone())
-            .collect();
         for planned in &self.changes {
-            let ProposedChange::AddRelation(relation) = &planned.change else {
-                continue;
-            };
-            if relation.kind == RelationKind::Contains && !held.insert(relation.to.clone()) {
-                continue;
+            if let ProposedChange::AddRelation(relation) = &planned.change {
+                let _ = graph.add_relation(relation.clone());
             }
-            let _ = graph.add_relation(relation.clone());
         }
         graph
     }
@@ -248,6 +235,8 @@ pub enum PlanError {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use cutaway_architecture::{ElementId, RelationKind};
 
     use super::*;
@@ -404,6 +393,40 @@ mod tests {
             plan.viewed_architecture(&base),
             base,
             "one boundary holds an element, and a second answer draws no picture"
+        );
+    }
+
+    #[test]
+    fn a_plan_placing_a_container_inside_its_own_content_still_yields_its_viewed_architecture() {
+        let mut base = graph_of(&["a", "b"], &[]);
+        base.add_relation(Relation {
+            from: ElementId::new("a").unwrap(),
+            to: ElementId::new("b").unwrap(),
+            kind: RelationKind::Contains,
+        })
+        .unwrap();
+        let mut plan = Plan::new();
+        plan.propose(ProposedChange::AddRelation(Relation {
+            from: ElementId::new("b").unwrap(),
+            to: ElementId::new("a").unwrap(),
+            kind: RelationKind::Contains,
+        }))
+        .unwrap();
+        plan.propose(ProposedChange::AddRelation(relation("b", "a")))
+            .unwrap();
+
+        let viewed = plan.viewed_architecture(&base);
+        assert!(
+            !viewed.holds(&Relation {
+                from: ElementId::new("b").unwrap(),
+                to: ElementId::new("a").unwrap(),
+                kind: RelationKind::Contains,
+            }),
+            "an element inside itself draws no picture"
+        );
+        assert!(
+            viewed.holds(&relation("b", "a")),
+            "the rest of the plan still stands"
         );
     }
 

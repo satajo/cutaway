@@ -4,13 +4,11 @@ use cutaway_architecture::{
     AnalyzerName, Colour, DeclarationKind, DependencyKind, DependencyOrigin, ElementId,
     ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
-use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, DeclarationRef, GapReason, SourceAnalyzer,
-};
+use cutaway_inspection::ports::source_analyzer::{AnalysisGap, DeclarationRef, GapReason};
 use cutaway_inspection::ports::source_tree::{
     DirectoryPath, ProjectName, SourceFile, SourcePath, SourceTree, SourceTreeError,
 };
-use cutaway_inspection::{Inspection, inspect};
+use cutaway_inspection::{Inspection, analyze, inspect};
 
 use crate::BazelSourceAnalyzer;
 
@@ -49,7 +47,7 @@ fn inspection_of(files: Vec<SourceFile>) -> Inspection {
 
 /// Everywhere the analyzer could not read what the sources hold.
 fn gaps(files: &[SourceFile]) -> Vec<AnalysisGap> {
-    BazelSourceAnalyzer.analyze(files).gaps
+    analyze(&BazelSourceAnalyzer, files).gaps
 }
 
 fn path(text: &str) -> SourcePath {
@@ -565,7 +563,7 @@ fn the_same_package_named_twice_is_one_dependency() {
         ),
     ];
 
-    let structure = BazelSourceAnalyzer.analyze(&sources(&files));
+    let structure = analyze(&BazelSourceAnalyzer, &sources(&files));
 
     assert_eq!(structure.dependencies.len(), 1, "{structure:?}");
     assert_eq!(
@@ -2043,16 +2041,19 @@ fn a_load_of_the_loading_file_itself_draws_nothing() {
 
 #[test]
 fn the_same_load_read_twice_is_one_dependency() {
-    let structure = BazelSourceAnalyzer.analyze(&sources(&[
-        WORKSPACE_ROOT,
-        TOOLS,
-        SERVICE,
-        (
-            "app/BUILD",
-            "load(\"//tools:defs.bzl\", \"service\", \"service\")\n\
+    let structure = analyze(
+        &BazelSourceAnalyzer,
+        &sources(&[
+            WORKSPACE_ROOT,
+            TOOLS,
+            SERVICE,
+            (
+                "app/BUILD",
+                "load(\"//tools:defs.bzl\", \"service\", \"service\")\n\
              load(\"//tools:defs.bzl\", run = \"service\")\n",
-        ),
-    ]));
+            ),
+        ]),
+    );
 
     assert_eq!(structure.dependencies.len(), 1, "{structure:?}");
 }
@@ -2819,12 +2820,10 @@ fn a_use_of_a_loaded_name_passed_on_ends_at_the_declaration_behind_it() {
 #[test]
 fn the_same_use_read_twice_is_one_dependency() {
     let (macros, contents) = macros_using_helpers("def build():\n    helper()\n    helper()\n");
-    let structure = BazelSourceAnalyzer.analyze(&sources(&[
-        WORKSPACE_ROOT,
-        TOOLS,
-        HELPERS,
-        (macros, &contents),
-    ]));
+    let structure = analyze(
+        &BazelSourceAnalyzer,
+        &sources(&[WORKSPACE_ROOT, TOOLS, HELPERS, (macros, &contents)]),
+    );
 
     assert_eq!(
         structure.dependencies.len(),

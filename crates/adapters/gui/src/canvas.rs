@@ -19,7 +19,7 @@ use eframe::egui::{
 
 use crate::bundle::{self, Bundle};
 use crate::camera::{self, Camera};
-use crate::focus::{Containment, Direction, Focus, Selected, Strength, focus_of};
+use crate::focus::{Direction, Focus, Selected, Strength, focus_of};
 use crate::glyph;
 use crate::label::{Label, Labels, MarkTag, Renames};
 use crate::layout::{FileCounts, HEADER, Layout};
@@ -87,8 +87,6 @@ pub struct Content<'a> {
     pub generation: u64,
     pub view: &'a ArchitectureGraph,
     pub layout: &'a Layout,
-    /// The containment of the view, resolved with it.
-    pub containment: &'a Containment,
     /// The rectangle the whole picture occupies in world coordinates.
     pub world: Rect,
     pub edges: &'a [EdgeVisual],
@@ -304,8 +302,7 @@ pub fn show(
     };
     // One reading of the labels answers the whole frame: the tooltip over a
     // stroke and every box of the picture name the same boundaries.
-    let labels =
-        Labels::over(content.view, content.containment, content.renames).counting(content.counts);
+    let labels = Labels::renaming(content.view, content.renames).counting(content.counts);
     if let Some(index) = hovered_edge {
         ui.ctx()
             .output_mut(|output| output.cursor_icon = CursorIcon::PointingHand);
@@ -399,7 +396,7 @@ impl Strokes {
         }
         let same_scene = self.vantage.is_some_and(|held| held.scene == vantage.scene);
         self.vantage = Some(vantage);
-        let summary = summarize(content.containment, content.layout, vantage.zoom);
+        let summary = summarize(content.view, content.layout, vantage.zoom);
         let stands = same_scene && summary.stands_for() == self.summary.stands_for();
         self.summary = summary;
         if stands {
@@ -932,7 +929,7 @@ fn focus<'a>(content: &Content<'a>) -> Option<Focus<'a>> {
         (None, None) => return None,
     };
     Some(focus_of(
-        content.containment,
+        content.view,
         content.edges.iter().map(|edge| &edge.relation),
         selected,
     ))
@@ -1828,7 +1825,7 @@ mod tests {
     #[test]
     fn no_interaction_target_hides_under_a_summary_block() {
         let (view, layout) = frame_of_leaves();
-        let summary = summarize(&Containment::of(&view), &layout, 0.1);
+        let summary = summarize(&view, &layout, 0.1);
 
         let targets = targets(&layout, &summary);
         assert_eq!(
@@ -1846,7 +1843,7 @@ mod tests {
     #[test]
     fn a_frame_that_shows_its_parts_answers_on_its_header_alone() {
         let (view, layout) = frame_of_leaves();
-        let summary = summarize(&Containment::of(&view), &layout, 1.0);
+        let summary = summarize(&view, &layout, 1.0);
 
         let targets = targets(&layout, &summary);
         assert_eq!(targets.len(), 3);
@@ -2413,8 +2410,7 @@ mod tests {
     fn direction_of(from: &str, to: &str, selected: &str) -> Option<Direction> {
         let (view, edges) = wired();
         let selection = id(selected);
-        focus_of(&Containment::of(&view), &edges, Selected::Node(&selection))
-            .direction(&depends(from, to))
+        focus_of(&view, &edges, Selected::Node(&selection)).direction(&depends(from, to))
     }
 
     #[test]
@@ -2594,7 +2590,6 @@ mod tests {
     struct Picture {
         graph: ArchitectureGraph,
         layout: Layout,
-        containment: Containment,
         edges: Vec<EdgeVisual>,
         nodes: BTreeMap<ElementId, NodeStatus>,
         renames: Renames,
@@ -2688,7 +2683,6 @@ mod tests {
 
         fn of(graph: ArchitectureGraph, layout: Layout, edges: Vec<Relation>) -> Self {
             Self {
-                containment: Containment::of(&graph),
                 counts: FileCounts::of(&graph),
                 graph,
                 layout,
@@ -2713,7 +2707,6 @@ mod tests {
                 generation,
                 view: &self.graph,
                 layout: &self.layout,
-                containment: &self.containment,
                 world: world_bounds(&self.layout),
                 edges: &self.edges,
                 nodes: &self.nodes,

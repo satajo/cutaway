@@ -11,14 +11,11 @@
 //! The rows are a pure function of the graph and the query. The painter at
 //! the end of this file only shows what they answer.
 
-use std::collections::BTreeSet;
-
 use cutaway_architecture::{ArchitectureGraph, ElementId, ElementKind};
 use cutaway_lenses::{AnsweredBy, Hit, find};
 use eframe::egui;
 use eframe::egui::text::{CCursor, CCursorRange};
 
-use crate::focus::Containment;
 use crate::glyph;
 use crate::label::{self, Step, kind_symbol};
 
@@ -87,7 +84,6 @@ struct Found {
 /// The most direct answers to a query, as many as one glance reads, in the
 /// order the lens ranks them.
 fn results(graph: &ArchitectureGraph, query: &str) -> Vec<Found> {
-    let containment = Containment::of(graph);
     find(graph, query)
         .into_iter()
         .filter_map(|hit| {
@@ -100,7 +96,7 @@ fn results(graph: &ArchitectureGraph, query: &str) -> Vec<Found> {
                 name: label::written_name(element),
                 kind: element.kind(),
                 mark: answering.map(|mark| (label::mark_text(mark), label::mark_ink(mark))),
-                container: container_of(graph, &containment, hit.id()),
+                container: container_of(graph, hit.id()),
                 hit,
             })
         })
@@ -111,24 +107,14 @@ fn results(graph: &ArchitectureGraph, query: &str) -> Vec<Found> {
 /// The names of the elements above one, outermost first. The root names the
 /// whole repository, and a line that says it of every result says nothing,
 /// so it stays out.
-fn container_of(graph: &ArchitectureGraph, containment: &Containment, id: &ElementId) -> String {
+fn container_of(graph: &ArchitectureGraph, id: &ElementId) -> String {
     let root = ElementId::root();
-    let mut steps = Vec::new();
-    // Containment is a tree, but a walk that trusts that and meets a cycle
-    // never ends; the seen set bounds it.
-    let mut seen = BTreeSet::new();
-    let mut current = containment.parent(id);
-    while let Some(frame) = current {
-        if !seen.insert(frame) {
-            break;
-        }
-        if *frame != root
-            && let Some(element) = graph.element(frame)
-        {
-            steps.push(Step::of(element));
-        }
-        current = containment.parent(frame);
-    }
+    let steps: Vec<Step> = graph
+        .ancestors_of(id)
+        .filter(|frame| **frame != root)
+        .filter_map(|frame| graph.element(frame))
+        .map(Step::of)
+        .collect();
     label::path(steps.iter().rev())
 }
 

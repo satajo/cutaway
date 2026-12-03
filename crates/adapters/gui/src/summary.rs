@@ -19,10 +19,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::ElementId;
+use cutaway_architecture::{ArchitectureGraph, ElementId};
 
 use crate::canvas::{HAIRLINE, LABEL_SIZE, LEGIBLE_FONT};
-use crate::focus::{Containment, Strength};
+use crate::focus::{Strength, subtree};
 use crate::layout::{Layout, NODE_HEIGHT};
 
 /// The screen height a box needs before its contents are worth painting.
@@ -92,17 +92,13 @@ impl Summary {
 /// what they hold. The walk runs outermost first, so the first frame that
 /// summarizes absorbs everything below it and no frame inside a block is
 /// weighed on its own.
-pub(crate) fn summarize(containment: &Containment, layout: &Layout, zoom: f32) -> Summary {
+pub(crate) fn summarize(view: &ArchitectureGraph, layout: &Layout, zoom: f32) -> Summary {
     let mut summary = Summary::default();
     for frame in &layout.containers {
-        if summary.hides(&frame.id) || !blurs(&frame.id, containment, layout, zoom) {
+        if summary.hides(&frame.id) || !blurs(&frame.id, view, layout, zoom) {
             continue;
         }
-        let covers: BTreeSet<ElementId> = containment
-            .subtree(&frame.id)
-            .into_iter()
-            .cloned()
-            .collect();
+        let covers: BTreeSet<ElementId> = subtree(view, &frame.id).into_iter().cloned().collect();
         for hidden in &covers {
             if *hidden != frame.id {
                 summary.stands_for.insert(hidden.clone(), frame.id.clone());
@@ -124,10 +120,9 @@ pub(crate) fn summarize(containment: &Containment, layout: &Layout, zoom: f32) -
 /// one huge sub-frame and a few small leaves opens early to show that
 /// structure - the small leaves paint tiny beside it, and any child frame
 /// whose own contents stay illegible blurs into a block of its own.
-fn blurs(frame: &ElementId, containment: &Containment, layout: &Layout, zoom: f32) -> bool {
-    let clearest = containment
-        .children(frame)
-        .iter()
+fn blurs(frame: &ElementId, view: &ArchitectureGraph, layout: &Layout, zoom: f32) -> bool {
+    let clearest = view
+        .contents_of(frame)
         .filter_map(|child| layout.rects.get(child))
         .map(|rect| rect.height().min(rect.width()) * zoom)
         .fold(f32::NEG_INFINITY, f32::max);
@@ -247,7 +242,7 @@ mod tests {
     #[test]
     fn a_frame_whose_children_would_blur_summarizes() {
         let (view, layout) = frame_of_leaves(NODE_HEIGHT);
-        let summary = summarize(&Containment::of(&view), &layout, 0.2);
+        let summary = summarize(&view, &layout, 0.2);
 
         assert!(summary.block(&id("a")).is_some());
         assert!(summary.hides(&id("a/one")));
@@ -267,7 +262,7 @@ mod tests {
     #[test]
     fn a_frame_whose_children_still_read_keeps_showing_them() {
         let (view, layout) = frame_of_leaves(NODE_HEIGHT);
-        let summary = summarize(&Containment::of(&view), &layout, 1.0);
+        let summary = summarize(&view, &layout, 1.0);
 
         assert!(summary.block(&id("a")).is_none());
         assert!(!summary.hides(&id("a/one")));
@@ -302,7 +297,7 @@ mod tests {
                 },
             ],
         };
-        let summary = summarize(&Containment::of(&graph), &layout, 1.0);
+        let summary = summarize(&graph, &layout, 1.0);
 
         assert!(
             summary.block(&id("a")).is_some(),
@@ -362,7 +357,7 @@ mod tests {
         let (view, layout) = lopsided();
         // At this magnification the config leaf is far from legible, but the
         // src frame covers most of the screen: showing it says something.
-        let summary = summarize(&Containment::of(&view), &layout, 0.05);
+        let summary = summarize(&view, &layout, 0.05);
 
         assert!(
             summary.block(&id("a")).is_none(),
@@ -378,7 +373,7 @@ mod tests {
     #[test]
     fn a_summarized_frame_absorbs_the_frames_inside_it() {
         let (view, layout) = nested();
-        let summary = summarize(&Containment::of(&view), &layout, 0.05);
+        let summary = summarize(&view, &layout, 0.05);
 
         assert!(summary.block(&id("a")).is_some());
         assert!(
@@ -397,7 +392,7 @@ mod tests {
     #[test]
     fn only_the_frames_whose_own_detail_stopped_reading_summarize() {
         let (view, layout) = nested();
-        let summary = summarize(&Containment::of(&view), &layout, 0.5);
+        let summary = summarize(&view, &layout, 0.5);
 
         assert!(
             summary.block(&id("a")).is_none(),
@@ -410,7 +405,7 @@ mod tests {
     #[test]
     fn a_summarized_frame_carries_the_strength_of_what_it_hides() {
         let (view, layout) = frame_of_leaves(NODE_HEIGHT);
-        let summary = summarize(&Containment::of(&view), &layout, 0.2);
+        let summary = summarize(&view, &layout, 0.2);
         let block = summary.block(&id("a")).unwrap();
 
         let focused_leaf = |element: &ElementId| {

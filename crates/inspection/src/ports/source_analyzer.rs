@@ -16,9 +16,27 @@ use crate::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 /// it from the files alone: every directory and every file stands in the
 /// graph under its name on disk, whatever any analyzer reads. An analyzer
 /// only adds to that tree, and it says what it read in terms of the tree -
-/// directories, files, and declarations in files. The analyzer sees all
-/// files at once because resolving a dependency needs project-wide knowledge
-/// (which packages exist, which file a module path leads to).
+/// directories, files, and declarations in files.
+///
+/// An analyzer reads in three parts, and the core runs them:
+///
+/// ```text
+///   survey   all files       -> what the project declares, which files
+///                               the analyzer reads
+///   read     one file each   -> what that file says, knowing the survey
+///                               and nothing any other file says
+///   resolve  survey and every reading, in file order
+///                            -> the structure: marks, declarations,
+///                               dependencies
+/// ```
+///
+/// The survey reads the project as a whole - manifests, which files are the
+/// ecosystem's own and where each belongs. Reading one file uses the survey
+/// and nothing else, so files are read independently of each other.
+/// Resolving needs project-wide knowledge (which packages exist, which file
+/// a module path leads to, what every file declares), so it comes last and
+/// sees every reading. The gaps of an analysis are the survey's, then each
+/// read file's in file order, then the resolution's.
 ///
 /// Contract, enforced by the inspector where possible:
 /// - An analyzer never mints an element id and never names itself on a
@@ -47,12 +65,69 @@ use crate::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 /// - Analysis never fails. Input an analyzer cannot read is a gap in what it
 ///   read, declared as such ([`AnalysisGap`]) and never silently dropped:
 ///   whatever stands around the unreadable part is still read, and the
-///   picture says where it is thin.
-pub trait SourceAnalyzer {
+///   picture says where it is thin. A file the analyzer reads and cannot
+///   decode is still a file read: its reading is empty and carries the gap.
+pub trait SourceAnalyzer: Send + Sync {
+    /// What the analyzer knows of the project as a whole before it reads
+    /// any one file. Every file's reading consults it at once.
+    type Survey: Sync;
+
+    /// What the analyzer read out of one file.
+    type Reading: Send;
+
     /// The name every result of this analyzer carries: "Rust", "Go".
     fn name(&self) -> AnalyzerName;
 
+    /// Reads what the project declares as a whole, out of all of its files.
+    fn survey(&self, files: &[SourceFile]) -> Surveyed<Self::Survey>;
+
+    /// Whether the analyzer reads the file at this path. Only the files it
+    /// reads reach [`SourceAnalyzer::read`].
+    fn reads(&self, survey: &Self::Survey, path: &SourcePath) -> bool;
+
+    /// Reads one file, knowing the survey and nothing any other file says.
+    fn read(&self, survey: &Self::Survey, file: &SourceFile) -> FileReading<Self::Reading>;
+
+    /// Turns the survey and the reading of every file read, in file order,
+    /// into the structure. The gaps it returns are those only the whole
+    /// shows; the survey's and the files' own come before them.
+    fn resolve(&self, survey: Self::Survey, readings: Vec<Self::Reading>) -> SourceStructure;
+}
+
+/// A [`SourceAnalyzer`] whatever its survey and its readings are, so one
+/// list holds the analyzers of every ecosystem. Every source analyzer is one.
+pub trait AnySourceAnalyzer: Send + Sync {
+    /// The name every result of this analyzer carries.
+    fn name(&self) -> AnalyzerName;
+
+    /// Everything the analyzer reads out of the files, as
+    /// [`crate::analyze`] runs it.
     fn analyze(&self, files: &[SourceFile]) -> SourceStructure;
+}
+
+impl<A: SourceAnalyzer> AnySourceAnalyzer for A {
+    fn name(&self) -> AnalyzerName {
+        SourceAnalyzer::name(self)
+    }
+
+    fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
+        crate::analyze(self, files)
+    }
+}
+
+/// What a survey found, and everywhere it could not read the project as a
+/// whole.
+#[derive(Debug)]
+pub struct Surveyed<S> {
+    pub survey: S,
+    pub gaps: Vec<AnalysisGap>,
+}
+
+/// What one file said, and everywhere in it the analyzer could not read.
+#[derive(Debug)]
+pub struct FileReading<R> {
+    pub reading: R,
+    pub gaps: Vec<AnalysisGap>,
 }
 
 /// Everything one analyzer read out of a source tree, and everywhere it

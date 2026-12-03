@@ -112,12 +112,13 @@ pub struct Comparison {
     delta: ArchitectureDelta,
     elements: BTreeMap<ElementId, Presence>,
     relations: BTreeMap<Relation, Presence>,
-    /// The containment parents of every contained element of the union.
+    /// The containment parents of every contained element of either version.
     ///
-    /// Containment forks where an element moved: the union then holds a
-    /// `Contains` edge from the parent of each version. The climb to the
-    /// nearest rendered boundary walks every parent, so a moved element still
-    /// speaks from the nearest boundary that held it in either version.
+    /// Containment forks here where an element moved: this map holds the
+    /// parent of each version, while the union holds the newer one alone. The
+    /// climb to the nearest rendered boundary walks every parent, so a moved
+    /// element still speaks from the nearest boundary that held it in either
+    /// version.
     parents: BTreeMap<ElementId, BTreeSet<ElementId>>,
 }
 

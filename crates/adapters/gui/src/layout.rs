@@ -180,52 +180,27 @@ fn sum_beneath(
         id: &ElementId,
         graph: &ArchitectureGraph,
         worth: &impl Fn(&Element) -> usize,
-        children: &BTreeMap<&ElementId, Vec<&ElementId>>,
         memo: &mut BTreeMap<ElementId, usize>,
-        visiting: &mut BTreeSet<ElementId>,
     ) -> usize {
         if let Some(existing) = memo.get(id) {
             return *existing;
         }
-        if !visiting.insert(id.clone()) {
-            return 0;
-        }
-        let total = children
-            .get(id)
-            .into_iter()
-            .flatten()
+        let total = graph
+            .contents_of(id)
             .map(|child| {
                 let own = graph.element(child).map_or(0, worth);
-                own + sum(child, graph, worth, children, memo, visiting)
+                own + sum(child, graph, worth, memo)
             })
             .sum();
-        visiting.remove(id);
         memo.insert(id.clone(), total);
         total
     }
 
-    let mut children: BTreeMap<&ElementId, Vec<&ElementId>> = BTreeMap::new();
-    for relation in graph.relations() {
-        if relation.kind == RelationKind::Contains {
-            children
-                .entry(&relation.from)
-                .or_default()
-                .push(&relation.to);
-        }
-    }
     let mut memo = BTreeMap::new();
-    let mut visiting = BTreeSet::new();
     graph
         .elements()
         .map(|element| {
-            let total = sum(
-                &element.id,
-                graph,
-                &worth,
-                &children,
-                &mut memo,
-                &mut visiting,
-            );
+            let total = sum(&element.id, graph, &worth, &mut memo);
             (element.id.clone(), total)
         })
         .collect()
@@ -237,18 +212,6 @@ pub fn compute(
     counts: &FileCounts,
     renames: &Renames,
 ) -> Layout {
-    let mut parents: BTreeMap<ElementId, ElementId> = BTreeMap::new();
-    let mut children: BTreeMap<ElementId, Vec<ElementId>> = BTreeMap::new();
-    for relation in view.relations() {
-        if relation.kind == RelationKind::Contains {
-            parents.insert(relation.to.clone(), relation.from.clone());
-            children
-                .entry(relation.from.clone())
-                .or_default()
-                .push(relation.to.clone());
-        }
-    }
-
     let depends: Vec<(ElementId, ElementId)> = view
         .relations()
         .filter(|r| r.kind == RelationKind::DependsOn)
@@ -258,13 +221,13 @@ pub fn compute(
     let roots: BTreeSet<ElementId> = view
         .elements()
         .map(|e| e.id.clone())
-        .filter(|id| !parents.contains_key(id))
+        .filter(|id| view.container_of(id).is_none())
         .collect();
 
     let LiftedDependencies {
         roots: root_edges,
         mut inside,
-    } = LiftedDependencies::of(&depends, &parents);
+    } = LiftedDependencies::of(&depends, view);
     let root_layers = layers(&roots, &root_edges);
 
     let mut grouped: BTreeMap<usize, Vec<ElementId>> = BTreeMap::new();
@@ -277,11 +240,13 @@ pub fn compute(
     let mut columns: Vec<Vec<ElementId>> = grouped.into_values().collect();
     reduce_crossings(&mut columns, &root_edges);
 
-    let blocks: BTreeMap<ElementId, Blocks> = children
-        .iter()
-        .map(|(parent, kids)| {
-            let lifted = inside.remove(parent).unwrap_or_default();
-            (parent.clone(), Blocks::of(view, kids, &lifted))
+    let blocks: BTreeMap<ElementId, Blocks> = view
+        .elements()
+        .map(|element| &element.id)
+        .filter(|id| view.contents_of(id).next().is_some())
+        .map(|frame| {
+            let lifted = inside.remove(frame).unwrap_or_default();
+            (frame.clone(), Blocks::of(view, frame, &lifted))
         })
         .collect();
 
@@ -316,14 +281,14 @@ struct LiftedDependencies {
 }
 
 impl LiftedDependencies {
-    fn of(depends: &[(ElementId, ElementId)], parents: &BTreeMap<ElementId, ElementId>) -> Self {
+    fn of(depends: &[(ElementId, ElementId)], view: &ArchitectureGraph) -> Self {
         let mut lifted = Self {
             roots: Lifted::new(),
             inside: BTreeMap::new(),
         };
         for (from, to) in depends {
-            let from_line = ancestry(from, parents);
-            let to_line = ancestry(to, parents);
+            let from_line = ancestry(from, view);
+            let to_line = ancestry(to, view);
             let shared = from_line
                 .iter()
                 .zip(&to_line)
@@ -345,16 +310,8 @@ impl LiftedDependencies {
 }
 
 /// An element and every frame containing it, outermost first.
-fn ancestry<'a>(
-    id: &'a ElementId,
-    parents: &'a BTreeMap<ElementId, ElementId>,
-) -> Vec<&'a ElementId> {
-    let mut line = vec![id];
-    let mut current = id;
-    while let Some(parent) = parents.get(current) {
-        line.push(parent);
-        current = parent;
-    }
+fn ancestry<'a>(id: &'a ElementId, view: &'a ArchitectureGraph) -> Vec<&'a ElementId> {
+    let mut line: Vec<&ElementId> = std::iter::once(id).chain(view.ancestors_of(id)).collect();
     line.reverse();
     line
 }
@@ -720,10 +677,9 @@ struct Blocks {
 impl Blocks {
     /// Only a lifted pair inside one block bands that block; a pair between
     /// the blocks decides nothing.
-    fn of(view: &ArchitectureGraph, siblings: &[ElementId], lifted: &Lifted) -> Self {
-        let set: BTreeSet<ElementId> = siblings.iter().cloned().collect();
+    fn of(view: &ArchitectureGraph, frame: &ElementId, lifted: &Lifted) -> Self {
         let (subdirectories, files): (BTreeSet<ElementId>, BTreeSet<ElementId>) =
-            set.iter().cloned().partition(|id| {
+            view.contents_of(frame).cloned().partition(|id| {
                 view.element(id)
                     .expect("every sibling is an element of the view")
                     .kind()
@@ -1569,16 +1525,13 @@ mod tests {
 
     /// The children of every frame of a view, keyed by the frame.
     fn frames_of(view: &ArchitectureGraph) -> BTreeMap<ElementId, Vec<ElementId>> {
-        let mut frames: BTreeMap<ElementId, Vec<ElementId>> = BTreeMap::new();
-        for relation in view.relations() {
-            if relation.kind == RelationKind::Contains {
-                frames
-                    .entry(relation.from.clone())
-                    .or_default()
-                    .push(relation.to.clone());
-            }
-        }
-        frames
+        view.elements()
+            .map(|element| {
+                let children: Vec<ElementId> = view.contents_of(&element.id).cloned().collect();
+                (element.id.clone(), children)
+            })
+            .filter(|(_, children)| !children.is_empty())
+            .collect()
     }
 
     /// Asserts that every two siblings drawn in both cuts read in the same

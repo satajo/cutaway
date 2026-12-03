@@ -4,13 +4,11 @@ use cutaway_architecture::{
     AnalyzerName, ArchitectureGraph, Colour, DeclarationKind, DependencyKind, DependencyOrigin,
     ElementId, ElementKind, ElementName, Mark, MarkLabel, PackageName, RelationKind,
 };
-use cutaway_inspection::ports::source_analyzer::{
-    DeclarationRef, GapReason, OtherManifests, SourceAnalyzer,
-};
+use cutaway_inspection::ports::source_analyzer::{DeclarationRef, GapReason, OtherManifests};
 use cutaway_inspection::ports::source_tree::{
     DirectoryPath, ProjectName, SourceFile, SourcePath, SourceTree, SourceTreeError,
 };
-use cutaway_inspection::{DeclaredGap, Inspection, inspect};
+use cutaway_inspection::{DeclaredGap, Inspection, analyze, inspect};
 
 use crate::GoSourceAnalyzer;
 
@@ -1523,17 +1521,20 @@ fn go_files_outside_every_module_declare_nothing() {
 
 #[test]
 fn the_same_dependency_witnessed_by_import_and_reference_is_stated_once() {
-    let structure = GoSourceAnalyzer.analyze(&sources(&[
-        ALPHA,
-        (
-            "alpha/main.go",
-            "package main\n\nimport \"example.com/alpha/server\"\n\nfunc main() { server.unexported() }\n",
-        ),
-        (
-            "alpha/server/server.go",
-            "package server\n\nfunc unexported() {}\n",
-        ),
-    ]));
+    let structure = analyze(
+        &GoSourceAnalyzer,
+        &sources(&[
+            ALPHA,
+            (
+                "alpha/main.go",
+                "package main\n\nimport \"example.com/alpha/server\"\n\nfunc main() { server.unexported() }\n",
+            ),
+            (
+                "alpha/server/server.go",
+                "package server\n\nfunc unexported() {}\n",
+            ),
+        ]),
+    );
     assert_eq!(
         structure.dependencies.len(),
         1,

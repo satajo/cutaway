@@ -66,7 +66,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cutaway_architecture::{AnalyzerName, PackageName};
 use cutaway_inspection::ports::source_analyzer::{
     AnalysisGap, DeclarationRef, DeclaredEnd, Dependency, DependencyEnd, DependencyStart,
-    GapReason, SourceAnalyzer, SourceStructure,
+    FileReading, GapReason, SourceAnalyzer, SourceStructure, Surveyed,
 };
 use cutaway_inspection::ports::source_tree::{DirectoryPath, SourceFile, SourcePath};
 
@@ -77,11 +77,21 @@ use crate::packages::{PackageCatalog, Resolution};
 
 pub struct GoSourceAnalyzer;
 
+/// What the go.mod files and the package layout say of the project as a
+/// whole.
+pub struct Survey {
+    modules: Modules,
+    catalog: PackageCatalog,
+}
+
 /// What one source file contributes before import resolution.
-struct ParsedFile {
+pub struct ParsedFile {
     path: SourcePath,
     /// The directory of the package the file is built with.
     package: DirectoryPath,
+    /// The name the file's `package` clause gives its directory; None for a
+    /// test file, which speaks for no importable namespace.
+    package_name: Option<String>,
     top_level: Vec<TopLevel>,
     /// The exported methods the file declares for its exported types.
     methods: Vec<Method>,
@@ -153,61 +163,86 @@ struct Witnessed {
 }
 
 impl SourceAnalyzer for GoSourceAnalyzer {
+    type Survey = Survey;
+    /// Nothing for a file that is not UTF-8.
+    type Reading = Option<ParsedFile>;
+
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Go").expect("the analyzer name is not empty")
     }
 
-    fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
-        let (modules, mut gaps) = manifest::discover_modules(files);
+    fn survey(&self, files: &[SourceFile]) -> Surveyed<Survey> {
+        let (modules, gaps) = manifest::discover_modules(files);
         let catalog = PackageCatalog::build(&modules, files);
+        Surveyed {
+            survey: Survey { modules, catalog },
+            gaps,
+        }
+    }
 
-        // Two passes over the sources: an import binds the package clause
-        // name of its target and a reference resolves against that target's
-        // declarations, so all files parse before any import resolves.
-        let mut parsed = Vec::new();
-        let mut declaration_index = DeclarationIndex::default();
-        let mut package_names = PackageNames::default();
-        for file in files {
-            let Some(package) = catalog.package_of(&file.path) else {
-                continue;
-            };
-            let Ok(text) = std::str::from_utf8(&file.contents) else {
-                gaps.push(AnalysisGap {
+    fn reads(&self, survey: &Survey, path: &SourcePath) -> bool {
+        survey.catalog.package_of(path).is_some()
+    }
+
+    fn read(&self, survey: &Survey, file: &SourceFile) -> FileReading<Option<ParsedFile>> {
+        let package = survey
+            .catalog
+            .package_of(&file.path)
+            .expect("only files the catalog builds are read");
+        let Ok(text) = std::str::from_utf8(&file.contents) else {
+            return FileReading {
+                reading: None,
+                gaps: vec![AnalysisGap {
                     path: file.path.clone(),
                     reason: GapReason::NonUtf8Text,
-                });
-                continue;
+                }],
             };
-            let (tree, gap) = cutaway_syntax_treesitter::parse(
-                text,
-                &file.path,
-                &tree_sitter_go::LANGUAGE.into(),
-            );
-            gaps.extend(gap);
-            let root = tree.root_node();
-            // The go tool forbids importing a test file, so nothing a test
-            // file declares is surface, and its package clause names a
-            // namespace no import reaches.
-            let top_level = if is_test_file(&file.path) {
-                Vec::new()
-            } else {
-                let top_level = declarations::top_level(root, text, &file.path);
-                declaration_index.add(package, &top_level);
-                if let Some(name) = imports::package_clause(root, text) {
-                    package_names.add(package, name);
-                }
-                top_level
-            };
-            let methods = declarations::methods(root, text, &file.path, &top_level);
-            parsed.push(ParsedFile {
+        };
+        let (tree, gap) =
+            cutaway_syntax_treesitter::parse(text, &file.path, &tree_sitter_go::LANGUAGE.into());
+        let root = tree.root_node();
+        // The go tool forbids importing a test file, so nothing a test file
+        // declares is surface, and its package clause names a namespace no
+        // import reaches.
+        let (top_level, package_name) = if is_test_file(&file.path) {
+            (Vec::new(), None)
+        } else {
+            (
+                declarations::top_level(root, text, &file.path),
+                imports::package_clause(root, text).map(str::to_owned),
+            )
+        };
+        let methods = declarations::methods(root, text, &file.path, &top_level);
+        FileReading {
+            reading: Some(ParsedFile {
                 path: file.path.clone(),
                 package: package.clone(),
+                package_name,
                 attributions: declarations::attributions(root, text, &top_level, &methods),
                 top_level,
                 methods,
                 imports: imports::declared(root, text),
                 references: imports::referenced(root, text),
-            });
+            }),
+            gaps: gap.into_iter().collect(),
+        }
+    }
+
+    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
+        let Survey { modules, catalog } = survey;
+        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
+
+        // An import binds the package clause name of its target and a
+        // reference resolves against that target's declarations, so every
+        // file is indexed before any import resolves. The indexes fill in
+        // file order, so the first file to state a name answers for it.
+        let mut declaration_index = DeclarationIndex::default();
+        let mut package_names = PackageNames::default();
+        for file in &parsed {
+            declaration_index.add(&file.package, &file.top_level);
+            if let Some(name) = &file.package_name {
+                package_names.add(&file.package, name);
+            }
         }
 
         let project = Project {
@@ -231,13 +266,12 @@ impl SourceAnalyzer for GoSourceAnalyzer {
             project.witness(file, &mut witnessed);
         }
         project.witness_requires(&mut witnessed);
-        gaps.extend(modules.shared_path_gaps(&witnessed.shared));
 
         SourceStructure {
             marks: modules.marks(),
             declarations,
             dependencies: witnessed.dependencies.into_iter().collect(),
-            gaps,
+            gaps: modules.shared_path_gaps(&witnessed.shared),
         }
     }
 }

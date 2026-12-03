@@ -34,7 +34,7 @@ use cutaway_architecture::{
 };
 
 use crate::change_set::ProposedChange;
-use crate::containment::{containment_parents, lies_within};
+use crate::containment::lies_within;
 use crate::plan::Plan;
 
 /// The kinds of element a plan can add.
@@ -242,19 +242,10 @@ impl Plan {
     /// removal reaches it.
     #[must_use]
     pub fn removal_root_of(&self, id: &ElementId, base: &ArchitectureGraph) -> Option<ElementId> {
-        let parents = containment_parents(base);
-        let mut seen = BTreeSet::new();
-        let mut current = Some(id.clone());
-        while let Some(id) = current {
-            if self.plans_removal_of_element(&id) {
-                return Some(id);
-            }
-            if !seen.insert(id.clone()) {
-                return None;
-            }
-            current = parents.get(&id).cloned();
-        }
-        None
+        std::iter::once(id)
+            .chain(base.ancestors_of(id))
+            .find(|candidate| self.plans_removal_of_element(candidate))
+            .cloned()
     }
 
     /// What this plan must gain to remove `id`: the removal of every
@@ -273,7 +264,6 @@ impl Plan {
         id: &ElementId,
         base: &ArchitectureGraph,
     ) -> Vec<ProposedChange> {
-        let parents = containment_parents(base);
         let mut changes: Vec<ProposedChange> = base
             .relations()
             .filter(|relation| relation.kind == RelationKind::DependsOn)
@@ -281,7 +271,7 @@ impl Plan {
                 // A dependency with both ends inside is interior to the
                 // subtree and goes with it; one with neither end inside is
                 // no business of this removal.
-                lies_within(&relation.from, id, &parents) != lies_within(&relation.to, id, &parents)
+                lies_within(&relation.from, id, base) != lies_within(&relation.to, id, base)
             })
             .filter(|relation| !self.plans_removal_of(relation))
             .map(|relation| ProposedChange::RemoveRelation(relation.clone()))
@@ -302,15 +292,13 @@ impl Plan {
         id: &ElementId,
         base: &ArchitectureGraph,
     ) -> Vec<ProposedChange> {
-        let parents = containment_parents(base);
         self.changes()
             .iter()
             .map(|planned| &planned.change)
             .filter(|change| match change {
                 ProposedChange::RemoveElement(removed) => removed == id,
                 ProposedChange::RemoveRelation(relation) => {
-                    lies_within(&relation.from, id, &parents)
-                        || lies_within(&relation.to, id, &parents)
+                    lies_within(&relation.from, id, base) || lies_within(&relation.to, id, base)
                 }
                 _ => false,
             })
@@ -332,7 +320,6 @@ impl Plan {
         id: &ElementId,
         base: &ArchitectureGraph,
     ) -> Vec<ProposedChange> {
-        let parents = containment_parents(base);
         let inside: BTreeSet<ElementId> = self
             .changes()
             .iter()
@@ -340,7 +327,7 @@ impl Plan {
                 ProposedChange::AddElement(element) => Some(&element.id),
                 _ => None,
             })
-            .filter(|planned| lies_within(planned, id, &parents))
+            .filter(|planned| lies_within(planned, id, base))
             .cloned()
             .collect();
         self.changes()

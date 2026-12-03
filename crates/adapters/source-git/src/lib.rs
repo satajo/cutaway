@@ -21,7 +21,10 @@ use cutaway_inspection::ports::source_tree::{
 use gix::bstr::ByteSlice;
 
 pub struct GitSourceTree {
-    repo: gix::Repository,
+    /// The handle threads share; every read works through a thread-local
+    /// view of it taken for that one read, so reads on several threads run
+    /// side by side.
+    repo: gix::ThreadSafeRepository,
     name: ProjectName,
     at: Revision,
 }
@@ -58,16 +61,19 @@ impl GitSourceTree {
                 path: path.to_owned(),
             })?;
         Ok(Self {
-            repo,
+            repo: repo.into_sync(),
             name,
             at: Revision::Head,
         })
     }
 
-    fn commit(&self) -> Result<gix::Commit<'_>, SourceTreeError> {
+    fn commit<'repo>(
+        &self,
+        repo: &'repo gix::Repository,
+    ) -> Result<gix::Commit<'repo>, SourceTreeError> {
         match &self.at {
-            Revision::Head => self.repo.head_commit().map_err(unreadable_tree),
-            Revision::Pinned(id) => self.repo.find_commit(*id).map_err(unreadable_tree),
+            Revision::Head => repo.head_commit().map_err(unreadable_tree),
+            Revision::Pinned(id) => repo.find_commit(*id).map_err(unreadable_tree),
         }
     }
 }
@@ -78,7 +84,8 @@ impl SourceTree for GitSourceTree {
     }
 
     fn files(&self) -> Result<Vec<SourceFile>, SourceTreeError> {
-        let tree = self.commit()?.tree().map_err(unreadable_tree)?;
+        let repo = self.repo.to_thread_local();
+        let tree = self.commit(&repo)?.tree().map_err(unreadable_tree)?;
 
         let mut recorder = gix::traverse::tree::Recorder::default();
         tree.traverse()
@@ -95,7 +102,7 @@ impl SourceTree for GitSourceTree {
                     path: record.filepath.to_string(),
                 })
             })?;
-            let blob = self.repo.find_object(record.oid).map_err(unreadable_tree)?;
+            let blob = repo.find_object(record.oid).map_err(unreadable_tree)?;
             files.push(SourceFile {
                 path: SourcePath::new(path)?,
                 contents: blob.data.clone(),
@@ -108,13 +115,13 @@ impl SourceTree for GitSourceTree {
 
 impl ProjectHistory for GitSourceTree {
     fn recent(&self, limit: NonZeroUsize) -> Result<Vec<Version>, ProjectHistoryError> {
-        let head = self.repo.head_id().map_err(|source| {
+        let repo = self.repo.to_thread_local();
+        let head = repo.head_id().map_err(|source| {
             unreadable_history(UnusableGitData::NoCommit {
                 source: Box::new(source),
             })
         })?;
-        let walk = self
-            .repo
+        let walk = repo
             .rev_walk(Some(head.detach()))
             .first_parent_only()
             .all()
@@ -145,14 +152,16 @@ impl ProjectHistory for GitSourceTree {
         // unknown version, so the commit is looked up before it is pinned.
         let commit = self
             .repo
+            .to_thread_local()
             .find_commit(hash)
-            .map_err(|_| ProjectHistoryError::UnknownVersion { id: id.clone() })?;
+            .map_err(|_| ProjectHistoryError::UnknownVersion { id: id.clone() })?
+            .id;
         // The repository handle is a cheap, shareable view of the same object
         // database, so a pinned tree costs no reopening.
         Ok(Box::new(Self {
             repo: self.repo.clone(),
             name: self.name.clone(),
-            at: Revision::Pinned(commit.id),
+            at: Revision::Pinned(commit),
         }))
     }
 }

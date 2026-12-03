@@ -45,13 +45,11 @@
 //!   hold drops: a modification talks about code that exists, and an element
 //!   the plan merely proposes is edited as an addition instead of modified.
 
-use std::collections::BTreeMap;
-
 use cutaway_architecture::{ArchitectureGraph, ElementId, Relation, RelationKind};
 
 use crate::annotation::Subject;
 use crate::change_set::ProposedChange;
-use crate::containment::{containment_parents, lies_within};
+use crate::containment::lies_within;
 use crate::modification::{Modification, ModificationKind};
 use crate::plan::Plan;
 
@@ -66,10 +64,9 @@ impl Plan {
     /// a known architecture, before anything reads or extends it.
     #[must_use]
     pub fn normalized(&self, base: &ArchitectureGraph) -> Plan {
-        let parents = containment_parents(base);
         let mut normalized = Plan::new();
         for planned in self.changes() {
-            for change in concrete_changes(&planned.change, self, base, &parents) {
+            for change in concrete_changes(&planned.change, self, base) {
                 if normalized.propose(change.clone()).is_err() {
                     // The first occurrence of a change stands, note included.
                     continue;
@@ -87,7 +84,7 @@ impl Plan {
                     normalized.annotate(Subject::Element(stripped(id)), annotation.note.clone());
                 }
                 Subject::Relation(relation) => {
-                    for concrete in concrete_forms(relation, base, &parents) {
+                    for concrete in concrete_forms(relation, base) {
                         normalized.annotate(Subject::Relation(concrete), annotation.note.clone());
                     }
                 }
@@ -126,7 +123,6 @@ fn concrete_changes(
     change: &ProposedChange,
     plan: &Plan,
     base: &ArchitectureGraph,
-    parents: &BTreeMap<ElementId, ElementId>,
 ) -> Vec<ProposedChange> {
     match change {
         ProposedChange::AddElement(element) => {
@@ -148,7 +144,7 @@ fn concrete_changes(
         ProposedChange::AddRelation(relation) => {
             vec![ProposedChange::AddRelation(stripped_relation(relation))]
         }
-        ProposedChange::RemoveRelation(relation) => concrete_forms(relation, base, parents)
+        ProposedChange::RemoveRelation(relation) => concrete_forms(relation, base)
             .into_iter()
             .map(ProposedChange::RemoveRelation)
             .collect(),
@@ -159,11 +155,7 @@ fn concrete_changes(
 /// itself when the base carries it verbatim, and otherwise every concrete
 /// `DependsOn` relation between what its endpoints contain. Empty for a
 /// stale entry that covers nothing.
-fn concrete_forms(
-    relation: &Relation,
-    base: &ArchitectureGraph,
-    parents: &BTreeMap<ElementId, ElementId>,
-) -> Vec<Relation> {
+fn concrete_forms(relation: &Relation, base: &ArchitectureGraph) -> Vec<Relation> {
     let relation = stripped_relation(relation);
     if base.holds(&relation) {
         return vec![relation];
@@ -176,8 +168,8 @@ fn concrete_forms(
     base.relations()
         .filter(|concrete| {
             concrete.kind == RelationKind::DependsOn
-                && lies_within(&concrete.from, &relation.from, parents)
-                && lies_within(&concrete.to, &relation.to, parents)
+                && lies_within(&concrete.from, &relation.from, base)
+                && lies_within(&concrete.to, &relation.to, base)
         })
         .cloned()
         .collect()

@@ -1,47 +1,27 @@
-//! Walking the containment of an architecture.
+//! Whether one element of an architecture lies inside another.
 //!
 //! Several planning queries read a graph the same way: an entry names one
-//! boundary and means everything the boundary holds. The walk climbs the
-//! `Contains` relations from an element outward, so it answers "does this
-//! lie inside that" for elements at any depth.
+//! boundary and means everything the boundary holds, at any depth.
 
-use std::collections::{BTreeMap, BTreeSet};
-
-use cutaway_architecture::{ArchitectureGraph, ElementId, RelationKind};
-
-/// The containment parent of every contained element of a graph. A walk
-/// that climbs the containment of a whole graph asks this once instead of
-/// searching the relations per step.
-pub(crate) type Parents = BTreeMap<ElementId, ElementId>;
-
-pub(crate) fn containment_parents(base: &ArchitectureGraph) -> Parents {
-    base.relations()
-        .filter(|relation| relation.kind == RelationKind::Contains)
-        .map(|relation| (relation.to.clone(), relation.from.clone()))
-        .collect()
-}
+use cutaway_architecture::{ArchitectureGraph, ElementId};
 
 /// Whether an element is the boundary itself or sits anywhere inside it.
-pub(crate) fn lies_within(element: &ElementId, boundary: &ElementId, parents: &Parents) -> bool {
-    // Containment is a tree in every graph a lens accepts, but a walk that
-    // trusts that and meets a cycle never ends; the seen set bounds it.
-    let mut seen = BTreeSet::new();
-    let mut current = Some(element);
-    while let Some(id) = current {
-        if id == boundary {
-            return true;
-        }
-        if !seen.insert(id.clone()) {
-            return false;
-        }
-        current = parents.get(id);
-    }
-    false
+pub(crate) fn lies_within(
+    element: &ElementId,
+    boundary: &ElementId,
+    base: &ArchitectureGraph,
+) -> bool {
+    element == boundary
+        || base
+            .ancestors_of(element)
+            .any(|container| container == boundary)
 }
 
 #[cfg(test)]
 mod tests {
-    use cutaway_architecture::{DeclarationKind, Element, ElementName, Relation};
+    use std::collections::BTreeSet;
+
+    use cutaway_architecture::{DeclarationKind, Element, ElementName, Relation, RelationKind};
 
     use super::*;
 
@@ -83,21 +63,21 @@ mod tests {
 
     #[test]
     fn a_boundary_holds_everything_below_it_however_deep() {
-        let parents = containment_parents(&base());
-        assert!(lies_within(&id("a/lib.rs#type:X"), &id("a"), &parents));
-        assert!(lies_within(&id("a/lib.rs"), &id("a"), &parents));
+        let base = base();
+        assert!(lies_within(&id("a/lib.rs#type:X"), &id("a"), &base));
+        assert!(lies_within(&id("a/lib.rs"), &id("a"), &base));
     }
 
     #[test]
     fn a_boundary_holds_itself() {
-        let parents = containment_parents(&base());
-        assert!(lies_within(&id("a"), &id("a"), &parents));
+        let base = base();
+        assert!(lies_within(&id("a"), &id("a"), &base));
     }
 
     #[test]
     fn a_boundary_holds_nothing_beside_it() {
-        let parents = containment_parents(&base());
-        assert!(!lies_within(&id("b"), &id("a"), &parents));
-        assert!(!lies_within(&id("a"), &id("a/lib.rs"), &parents));
+        let base = base();
+        assert!(!lies_within(&id("b"), &id("a"), &base));
+        assert!(!lies_within(&id("a"), &id("a/lib.rs"), &base));
     }
 }

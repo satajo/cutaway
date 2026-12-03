@@ -389,13 +389,12 @@ impl Cut {
         if view.stubs.contains(boundary) {
             return false;
         }
-        let children = contained_children(graph);
         let mut subtree = BTreeSet::from([boundary.clone()]);
         let mut walking = vec![boundary.clone()];
         while let Some(frame) = walking.pop() {
-            for child in children.get(&frame).into_iter().flatten() {
-                if subtree.insert((*child).clone()) {
-                    walking.push((*child).clone());
+            for child in graph.contents_of(&frame) {
+                if subtree.insert(child.clone()) {
+                    walking.push(child.clone());
                 }
             }
         }
@@ -404,8 +403,11 @@ impl Cut {
         }
         // A flag on a childless element would open nothing, ever; only the
         // frames of the subtree join the frontier.
-        self.open
-            .extend(subtree.into_iter().filter(|id| children.contains_key(id)));
+        self.open.extend(
+            subtree
+                .into_iter()
+                .filter(|id| graph.contents_of(id).next().is_some()),
+        );
         true
     }
 
@@ -423,15 +425,12 @@ impl Cut {
     /// boundary of their own - so the frontier steps one layer back.
     /// Answers whether the cut changed.
     pub fn collapse_frontier(&mut self, view: &BoundaryView) -> bool {
-        let parents = rendered_parents(&view.graph);
         let mut holding_open: BTreeSet<ElementId> = BTreeSet::new();
         for id in &view.open {
-            let mut current = parents.get(id);
-            while let Some(parent) = current {
-                if view.open.contains(parent) {
-                    holding_open.insert(parent.clone());
+            for container in view.graph.ancestors_of(id) {
+                if view.open.contains(container) {
+                    holding_open.insert(container.clone());
                 }
-                current = parents.get(parent);
             }
         }
         let innermost: Vec<ElementId> = view
@@ -545,8 +544,7 @@ impl BoundaryView {
 
 /// Cuts `graph` where the cut asks for.
 pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryView, LensError> {
-    let children = contained_children(graph);
-    let folding = Folding::of(graph, &containment_parents(graph)?, &children);
+    let folding = Folding::of(graph);
     let parents = &folding.parents;
     let dependencies = cut.dependencies_taking_part(graph);
     let scoped = Scoped::of(graph, &folding, cut.scope.as_ref(), &dependencies);
@@ -582,7 +580,7 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
         .as_ref()
         .map(|scoped| scoped.stubs.clone())
         .unwrap_or_default();
-    let (open, openable) = frontier_of(graph, &children, cut, &visible, &stubs);
+    let (open, openable) = frontier_of(graph, cut, &visible, &stubs);
 
     let boundary_of = |id: &ElementId| -> Option<ElementId> {
         let id = folding.box_of(id);
@@ -658,7 +656,6 @@ pub fn boundary_view(graph: &ArchitectureGraph, cut: &Cut) -> Result<BoundaryVie
 /// open, out of the boxes it draws. A stub is neither.
 fn frontier_of(
     graph: &ArchitectureGraph,
-    children: &BTreeMap<&ElementId, Vec<&ElementId>>,
     cut: &Cut,
     visible: &BTreeSet<ElementId>,
     stubs: &BTreeSet<ElementId>,
@@ -668,7 +665,7 @@ fn frontier_of(
     for id in visible.difference(stubs) {
         if cut.open.contains(id) {
             open.insert(id.clone());
-        } else if reveals(graph, children, cut, id) {
+        } else if reveals(graph, cut, id) {
             openable.insert(id.clone());
         }
     }
@@ -715,42 +712,13 @@ fn shows_contents(
 /// holds an element the switches let draw, directly or behind transparent
 /// intermediates alone. What sits behind a drawn child stays out of the
 /// answer - that child arrives closed, and opening it is a step of its own.
-fn reveals(
-    graph: &ArchitectureGraph,
-    children: &BTreeMap<&ElementId, Vec<&ElementId>>,
-    cut: &Cut,
-    id: &ElementId,
-) -> bool {
-    children.get(id).into_iter().flatten().any(|child| {
+fn reveals(graph: &ArchitectureGraph, cut: &Cut, id: &ElementId) -> bool {
+    graph.contents_of(id).any(|child| {
         let rendered = graph
             .element(child)
             .is_some_and(|element| cut.lets_draw(element));
-        rendered || reveals(graph, children, cut, child)
+        rendered || reveals(graph, cut, child)
     })
-}
-
-/// The direct contents of every containing element.
-fn contained_children(graph: &ArchitectureGraph) -> BTreeMap<&ElementId, Vec<&ElementId>> {
-    let mut children: BTreeMap<&ElementId, Vec<&ElementId>> = BTreeMap::new();
-    for relation in graph.relations() {
-        if relation.kind == RelationKind::Contains {
-            children
-                .entry(&relation.from)
-                .or_default()
-                .push(&relation.to);
-        }
-    }
-    children
-}
-
-/// The containment parent of every contained element of a rendered view.
-/// The view nests as a tree by construction, so nothing is validated again.
-fn rendered_parents(graph: &ArchitectureGraph) -> BTreeMap<ElementId, ElementId> {
-    graph
-        .relations()
-        .filter(|relation| relation.kind == RelationKind::Contains)
-        .map(|relation| (relation.to.clone(), relation.from.clone()))
-        .collect()
 }
 
 /// How the directory chains of one graph fold, and the tree they leave: the
@@ -769,13 +737,7 @@ struct Folding {
 }
 
 impl Folding {
-    /// `parents` is the containment of `graph`, known to be a tree, and
-    /// `children` its inverse.
-    fn of(
-        graph: &ArchitectureGraph,
-        parents: &BTreeMap<ElementId, ElementId>,
-        children: &BTreeMap<&ElementId, Vec<&ElementId>>,
-    ) -> Self {
+    fn of(graph: &ArchitectureGraph) -> Self {
         let is_directory = |id: &ElementId| {
             graph
                 .element(id)
@@ -784,12 +746,16 @@ impl Folding {
         let root = ElementId::root();
         // One step of folding: a directory, never the root, whose whole
         // content is one directory.
-        let into: BTreeMap<&ElementId, &ElementId> = children
-            .iter()
-            .filter(|(upper, _)| ***upper != root && is_directory(upper))
-            .filter_map(|(upper, contents)| match contents.as_slice() {
-                [only] if is_directory(only) => Some((*upper, *only)),
-                _ => None,
+        let into: BTreeMap<&ElementId, &ElementId> = graph
+            .elements()
+            .map(|element| &element.id)
+            .filter(|upper| **upper != root && is_directory(upper))
+            .filter_map(|upper| {
+                let mut contents = graph.contents_of(upper);
+                match (contents.next(), contents.next()) {
+                    (Some(only), None) if is_directory(only) => Some((upper, only)),
+                    _ => None,
+                }
             })
             .collect();
 
@@ -806,8 +772,8 @@ impl Folding {
         for deepest in folded.values().collect::<BTreeSet<_>>() {
             let mut chain = vec![deepest];
             let mut lowest = deepest;
-            while let Some(upper) = parents
-                .get(lowest)
+            while let Some(upper) = graph
+                .container_of(lowest)
                 .filter(|upper| folded.contains_key(*upper))
             {
                 chain.push(upper);
@@ -838,13 +804,14 @@ impl Folding {
             );
         }
 
-        let parents = parents
-            .iter()
-            .filter(|(child, _)| !folded.contains_key(*child))
-            .filter_map(|(child, parent)| {
-                let mut above = parent;
+        let parents = graph
+            .elements()
+            .map(|element| &element.id)
+            .filter(|child| !folded.contains_key(*child))
+            .filter_map(|child| {
+                let mut above = graph.container_of(child)?;
                 while folded.contains_key(above) {
-                    above = parents.get(above)?;
+                    above = graph.container_of(above)?;
                 }
                 Some((child.clone(), above.clone()))
             })
@@ -1045,49 +1012,8 @@ fn roll_up<'r>(
     rolled
 }
 
-/// The containment parent of every contained element. Fails when containment
-/// is not a tree: an element with two parents makes "nearest enclosing
-/// boundary" ambiguous.
-fn containment_parents(
-    graph: &ArchitectureGraph,
-) -> Result<BTreeMap<ElementId, ElementId>, LensError> {
-    let mut parents = BTreeMap::new();
-    for relation in graph.relations() {
-        if relation.kind != RelationKind::Contains {
-            continue;
-        }
-        if let Some(existing) = parents.insert(relation.to.clone(), relation.from.clone()) {
-            return Err(LensError::AmbiguousContainment {
-                element: relation.to.clone(),
-                parents: [existing, relation.from.clone()],
-            });
-        }
-    }
-    // A cycle would make the ancestor walk endless; reject it outright.
-    for start in parents.keys() {
-        let mut seen = BTreeSet::from([start.clone()]);
-        let mut current = parents.get(start);
-        while let Some(parent) = current {
-            if !seen.insert(parent.clone()) {
-                return Err(LensError::CyclicContainment {
-                    element: parent.clone(),
-                });
-            }
-            current = parents.get(parent);
-        }
-    }
-    Ok(parents)
-}
-
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum LensError {
-    #[error("element {element} is contained by both {} and {}", parents[0], parents[1])]
-    AmbiguousContainment {
-        element: ElementId,
-        parents: [ElementId; 2],
-    },
-    #[error("containment of {element} is cyclic")]
-    CyclicContainment { element: ElementId },
     #[error("the rolled-up view is inconsistent")]
     Inconsistent {
         #[from]
@@ -2844,17 +2770,5 @@ mod tests {
             BTreeSet::from([dependency("cmd/tool/main.go", "cmd")]),
             "the directory holds the scope, so no stub can stand for it"
         );
-    }
-
-    #[test]
-    fn an_element_with_two_containers_is_rejected() {
-        let mut graph = fixture();
-        graph
-            .add_relation(containment("b", "a/lib/util.rs"))
-            .unwrap();
-        assert!(matches!(
-            boundary_view(&graph, &Cut::whole()),
-            Err(LensError::AmbiguousContainment { .. })
-        ));
     }
 }

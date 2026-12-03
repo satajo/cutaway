@@ -178,8 +178,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cutaway_architecture::AnalyzerName;
 use cutaway_inspection::ports::source_analyzer::{
-    AnalysisGap, DeclaredEnd, Dependency, DependencyEnd, DependencyStart, GapReason,
-    SourceAnalyzer, SourceStructure,
+    AnalysisGap, DeclaredEnd, Dependency, DependencyEnd, DependencyStart, FileReading, GapReason,
+    SourceAnalyzer, SourceStructure, Surveyed,
 };
 use cutaway_inspection::ports::source_tree::{SourceFile, SourcePath};
 
@@ -191,6 +191,11 @@ use crate::names::{FileNames, NameIndex};
 
 pub struct BazelSourceAnalyzer;
 
+/// What the manifests and the package layout say of the project as a whole.
+pub struct Survey {
+    catalogue: Catalogue,
+}
+
 /// A file this analyzer reads with the Starlark grammar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StarlarkFile {
@@ -201,7 +206,24 @@ enum StarlarkFile {
     Bzl,
 }
 
-/// What one file contributes before loaded names resolve.
+/// What one UTF-8 file read with the Starlark grammar holds, before loaded
+/// names resolve.
+pub struct StarlarkReading {
+    path: SourcePath,
+    loads: Vec<ResolvedLoad>,
+    content: StarlarkContent,
+}
+
+/// What one file holds besides its `load()` statements, by the kind of file
+/// it is.
+enum StarlarkContent {
+    /// The declared dependencies of a `BUILD` file.
+    Build { dependencies: Vec<Dependency> },
+    /// What a `.bzl` file binds, and the bare names its code uses.
+    Bzl { names: FileNames, uses: Vec<Use> },
+}
+
+/// What one file contributes once every file is read.
 struct ParsedFile {
     path: SourcePath,
     loads: Vec<ResolvedLoad>,
@@ -224,13 +246,83 @@ struct ResolvedLoad {
 }
 
 impl SourceAnalyzer for BazelSourceAnalyzer {
+    type Survey = Survey;
+    /// Nothing for a file that is not UTF-8.
+    type Reading = Option<StarlarkReading>;
+
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Bazel").expect("the analyzer name is not empty")
     }
 
-    fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
+    fn survey(&self, files: &[SourceFile]) -> Surveyed<Survey> {
         let mut gaps = Vec::new();
         let catalogue = Catalogue::build(files, &mut gaps);
+        Surveyed {
+            survey: Survey { catalogue },
+            gaps,
+        }
+    }
+
+    fn reads(&self, survey: &Survey, path: &SourcePath) -> bool {
+        starlark_file(&survey.catalogue, path).is_some()
+    }
+
+    fn read(&self, survey: &Survey, file: &SourceFile) -> FileReading<Option<StarlarkReading>> {
+        let catalogue = &survey.catalogue;
+        let role = starlark_file(catalogue, &file.path)
+            .expect("only files the analyzer reads with the Starlark grammar are read");
+        let Ok(text) = std::str::from_utf8(&file.contents) else {
+            return FileReading {
+                reading: None,
+                gaps: vec![AnalysisGap {
+                    path: file.path.clone(),
+                    reason: GapReason::NonUtf8Text,
+                }],
+            };
+        };
+        let (tree, gap) = cutaway_syntax_treesitter::parse(
+            text,
+            &file.path,
+            &tree_sitter_starlark::LANGUAGE.into(),
+        );
+        let root = tree.root_node();
+        let loads: Vec<ResolvedLoad> = loads::read(root, text)
+            .into_iter()
+            .filter_map(|load| {
+                Some(ResolvedLoad {
+                    file: loaded_file(catalogue, &file.path, &load.label)?,
+                    names: load.names,
+                })
+            })
+            .collect();
+        let content = match role {
+            StarlarkFile::Build => StarlarkContent::Build {
+                dependencies: build_file_dependencies(catalogue, &file.path, root, text),
+            },
+            StarlarkFile::Bzl => {
+                let mut names = FileNames {
+                    top_level: TopLevel::read(root, text),
+                    loaded: BTreeMap::new(),
+                };
+                for load in &loads {
+                    names.load(&load.file, &load.names);
+                }
+                let uses = attributed_uses(&file.path, &names.top_level, root, text);
+                StarlarkContent::Bzl { names, uses }
+            }
+        };
+        FileReading {
+            reading: Some(StarlarkReading {
+                path: file.path.clone(),
+                loads,
+                content,
+            }),
+            gaps: gap.into_iter().collect(),
+        }
+    }
+
+    fn resolve(&self, survey: Survey, readings: Vec<Option<StarlarkReading>>) -> SourceStructure {
+        let Survey { catalogue } = survey;
         let mut dependencies: BTreeSet<Dependency> = catalogue
             .module_dependencies()
             .map(|(manifest, directory)| Dependency::Declared {
@@ -239,64 +331,34 @@ impl SourceAnalyzer for BazelSourceAnalyzer {
             })
             .collect();
 
-        // Two passes over the files: a loaded name resolves against what
-        // every `.bzl` file binds, so all files parse before any load
-        // resolves.
+        // A loaded name resolves against what every `.bzl` file binds, so
+        // every file is indexed before any load resolves.
         let mut parsed = Vec::new();
         let mut names = NameIndex::default();
         let mut declarations = Vec::new();
-        for file in files {
-            let Some(role) = starlark_file(&catalogue, &file.path) else {
-                continue;
-            };
-            let Ok(text) = std::str::from_utf8(&file.contents) else {
-                gaps.push(AnalysisGap {
-                    path: file.path.clone(),
-                    reason: GapReason::NonUtf8Text,
-                });
-                continue;
-            };
-            let (tree, gap) = cutaway_syntax_treesitter::parse(
-                text,
-                &file.path,
-                &tree_sitter_starlark::LANGUAGE.into(),
-            );
-            gaps.extend(gap);
-            let root = tree.root_node();
-            let loads: Vec<ResolvedLoad> = loads::read(root, text)
-                .into_iter()
-                .filter_map(|load| {
-                    Some(ResolvedLoad {
-                        file: loaded_file(&catalogue, &file.path, &load.label)?,
-                        names: load.names,
-                    })
-                })
-                .collect();
-            let uses = match role {
-                StarlarkFile::Build => {
-                    dependencies
-                        .extend(build_file_dependencies(&catalogue, &file.path, root, text));
+        for reading in readings.into_iter().flatten() {
+            let StarlarkReading {
+                path,
+                loads,
+                content,
+            } = reading;
+            let uses = match content {
+                StarlarkContent::Build {
+                    dependencies: declared,
+                } => {
+                    dependencies.extend(declared);
                     Vec::new()
                 }
-                StarlarkFile::Bzl => {
-                    let mut file_names = FileNames {
-                        top_level: TopLevel::read(root, text),
-                        loaded: BTreeMap::new(),
-                    };
-                    for load in &loads {
-                        file_names.load(&load.file, &load.names);
-                    }
-                    declarations.extend(file_names.top_level.declarations(&file.path));
-                    let uses = attributed_uses(&file.path, &file_names.top_level, root, text);
-                    names.add(file.path.clone(), file_names);
+                StarlarkContent::Bzl {
+                    names: file_names,
+                    uses,
+                } => {
+                    declarations.extend(file_names.top_level.declarations(&path));
+                    names.add(path.clone(), file_names);
                     uses
                 }
             };
-            parsed.push(ParsedFile {
-                path: file.path.clone(),
-                loads,
-                uses,
-            });
+            parsed.push(ParsedFile { path, loads, uses });
         }
 
         for file in &parsed {
@@ -308,7 +370,7 @@ impl SourceAnalyzer for BazelSourceAnalyzer {
             marks: catalogue.marks(),
             declarations,
             dependencies: dependencies.into_iter().collect(),
-            gaps,
+            gaps: Vec::new(),
         }
     }
 }

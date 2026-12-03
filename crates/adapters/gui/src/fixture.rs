@@ -8,6 +8,9 @@
 //! path, the root by [`ROOT_NAME`], and a declaration by the name its id
 //! carries. Every declaration is read by the analyzer [`ANALYZER`], and a
 //! dependency written here has no origin, as a plan draws one.
+//!
+//! Beside them stands [`Nowhere`], the plan store an opened project saves
+//! into.
 
 use std::collections::BTreeSet;
 
@@ -15,6 +18,22 @@ use cutaway_architecture::{
     AnalyzerName, ArchitectureGraph, DeclarationKind, Element, ElementId, ElementName, Relation,
     RelationKind,
 };
+use cutaway_planning::Plan;
+use cutaway_planning::ports::plan_store::{PlanStore, PlanStoreError};
+
+/// A store that keeps nothing: a session must be able to save its plan
+/// somewhere, and what the picture shows does not depend on where.
+pub(crate) struct Nowhere;
+
+impl PlanStore for Nowhere {
+    fn load(&self) -> Result<Option<Plan>, PlanStoreError> {
+        Ok(None)
+    }
+
+    fn save(&self, _plan: &Plan) -> Result<(), PlanStoreError> {
+        Ok(())
+    }
+}
 
 /// The name of the analyzer that reads every declaration of a fixture.
 pub(crate) const ANALYZER: &str = "Alpha";

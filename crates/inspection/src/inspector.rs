@@ -7,7 +7,7 @@ use cutaway_architecture::{
 };
 
 use crate::ports::source_analyzer::{
-    DeclarationRef, DependencyEnd, DependencyStart, GapReason, SourceAnalyzer, SourceStructure,
+    AnySourceAnalyzer, DeclarationRef, DependencyEnd, DependencyStart, GapReason, SourceStructure,
     write_directory, write_gap,
 };
 use crate::ports::source_tree::{DirectoryPath, SourcePath, SourceTree, SourceTreeError};
@@ -35,7 +35,7 @@ use crate::tree::Tree;
 /// declaration lies inside itself, and when two declarations share one id.
 pub fn inspect(
     tree: &dyn SourceTree,
-    analyzers: &[&dyn SourceAnalyzer],
+    analyzers: &[&dyn AnySourceAnalyzer],
 ) -> Result<Inspection, InspectionError> {
     let files = tree.files()?;
     let readings: Vec<Reading> = analyzers
@@ -54,10 +54,10 @@ pub fn inspect(
     for reading in &readings {
         reading.declare(&mut graph)?;
     }
+    reject_declarations_inside_themselves(&readings)?;
     for reading in &readings {
         reading.nest(&mut graph)?;
     }
-    reject_declarations_inside_themselves(&readings)?;
     for reading in &readings {
         reading.depend(&mut graph)?;
     }
@@ -311,7 +311,8 @@ mod tests {
 
     use super::*;
     use crate::ports::source_analyzer::{
-        AnalysisGap, Declaration, DeclaredEnd, Dependency, DirectoryMark, Enclosing,
+        AnalysisGap, Declaration, DeclaredEnd, Dependency, DirectoryMark, Enclosing, FileReading,
+        SourceAnalyzer, Surveyed,
     };
     use crate::ports::source_tree::{ProjectName, SourceFile};
 
@@ -386,12 +387,31 @@ mod tests {
         }
     }
 
+    /// Reads no file; its whole structure is what it resolves to.
     impl SourceAnalyzer for FakeAnalyzer {
+        type Survey = ();
+        type Reading = ();
+
         fn name(&self) -> AnalyzerName {
             AnalyzerName::new(self.name).unwrap()
         }
 
-        fn analyze(&self, _files: &[SourceFile]) -> SourceStructure {
+        fn survey(&self, _files: &[SourceFile]) -> Surveyed<()> {
+            Surveyed {
+                survey: (),
+                gaps: Vec::new(),
+            }
+        }
+
+        fn reads(&self, (): &(), _path: &SourcePath) -> bool {
+            false
+        }
+
+        fn read(&self, (): &(), _file: &SourceFile) -> FileReading<()> {
+            unreachable!("the fake analyzer reads no file")
+        }
+
+        fn resolve(&self, (): (), _readings: Vec<()>) -> SourceStructure {
             self.structure.clone()
         }
     }
@@ -449,7 +469,7 @@ mod tests {
         Dependency::Import { from, to }
     }
 
-    fn inspected(tree: &FakeTree, analyzers: &[&dyn SourceAnalyzer]) -> ArchitectureGraph {
+    fn inspected(tree: &FakeTree, analyzers: &[&dyn AnySourceAnalyzer]) -> ArchitectureGraph {
         inspect(tree, analyzers).unwrap().graph
     }
 

@@ -99,8 +99,8 @@ impl Resolution {
 /// The re-export hops taken so far, as (module, name) pairs.
 type FollowedHops = BTreeSet<(SourcePath, String)>;
 
-pub struct ModuleCatalog<'p> {
-    packages: &'p [DiscoveredPackage],
+pub struct ModuleCatalog {
+    packages: Vec<DiscoveredPackage>,
     modules: Vec<Module>,
     by_path: BTreeMap<SourcePath, usize>,
     /// (package index, module path) -> module index, for `src/` trees.
@@ -110,11 +110,11 @@ pub struct ModuleCatalog<'p> {
     packages_by_import_name: BTreeMap<String, Vec<usize>>,
 }
 
-impl<'p> ModuleCatalog<'p> {
+impl ModuleCatalog {
     /// Places every `.rs` file of the tree in the module structure, and
     /// declares the gap where two files define one module.
     pub fn build(
-        packages: &'p [DiscoveredPackage],
+        packages: Vec<DiscoveredPackage>,
         files: &[SourceFile],
     ) -> (Self, Vec<AnalysisGap>) {
         let mut packages_by_import_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
@@ -147,10 +147,10 @@ impl<'p> ModuleCatalog<'p> {
             if file.path.extension() != Some("rs") {
                 continue;
             }
-            let package = owning_package(packages, path);
+            let package = owning_package(&catalog.packages, path);
 
             let segments = package.and_then(|package| {
-                let package_dir = packages[package].directory();
+                let package_dir = catalog.packages[package].directory();
                 let src_relative = strip_dir(path, package_dir.as_str())?.strip_prefix("src/")?;
                 if src_relative.starts_with("bin/") {
                     return None;
@@ -217,6 +217,11 @@ impl<'p> ModuleCatalog<'p> {
             self.by_segments.insert(module_path, only);
         }
         gaps
+    }
+
+    /// Every package of the project, ordered by name, then by manifest.
+    pub fn packages(&self) -> &[DiscoveredPackage] {
+        &self.packages
     }
 
     pub fn module_of(&self, path: &SourcePath) -> Option<&Module> {

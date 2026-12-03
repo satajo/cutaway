@@ -12,13 +12,13 @@
 //! edges and answers with a strength per element and per edge. The canvas
 //! only applies the answer.
 //!
-//! Every walk here reads containment, so the containment queries the rest of
-//! the shell needs - what a boundary holds and what holds it - live here
-//! too, and answer for the full graph as readily as for a view.
+//! Every walk here reads containment, so the subtree of a boundary, which
+//! the rest of the shell needs too, lives here, and answers for the full
+//! graph as readily as for a view.
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, Relation, RelationKind};
+use cutaway_architecture::{ArchitectureGraph, ElementId, Relation};
 
 /// How strongly one element or edge paints, ordered weakest to strongest: a
 /// box that stands for several elements paints as the strongest of them.
@@ -90,10 +90,9 @@ impl Focus<'_> {
     }
 }
 
-/// The focus of one selection over a view, given the edges the canvas draws
-/// and the containment of that view.
+/// The focus of one selection over a view, given the edges the canvas draws.
 pub(crate) fn focus_of<'a>(
-    containment: &'a Containment,
+    view: &'a ArchitectureGraph,
     edges: impl IntoIterator<Item = &'a Relation>,
     selected: Selected<'a>,
 ) -> Focus<'a> {
@@ -101,7 +100,7 @@ pub(crate) fn focus_of<'a>(
     let mut lit = BTreeMap::new();
     match selected {
         Selected::Node(id) => {
-            let inside = containment.subtree(id);
+            let inside = subtree(view, id);
             for edge in edges {
                 // The subtree holds everything below the selection, so an
                 // endpoint the picture hides inside a summary block answers
@@ -125,7 +124,7 @@ pub(crate) fn focus_of<'a>(
             subjects.insert(&relation.to);
         }
     }
-    let context = containment.ancestors_of(&subjects);
+    let context = context_of(view, &subjects);
     Focus {
         subjects,
         context,
@@ -133,102 +132,31 @@ pub(crate) fn focus_of<'a>(
     }
 }
 
-/// The containment of one graph, resolved once: what each boundary directly
-/// holds, and what holds it.
-///
-/// Every walk over containment - a subtree, a climb to the frames above, the
-/// name a box reads against - otherwise scans the whole relation list per
-/// question, and a picture asks these questions many times per frame. The
-/// index owns its ids rather than borrowing the graph, so a caller can hold
-/// it beside the graph it describes and answer from it for as long as that
-/// graph stands.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct Containment {
-    children: BTreeMap<ElementId, Vec<ElementId>>,
-    parents: BTreeMap<ElementId, ElementId>,
+/// A boundary and everything it contains, however deep.
+pub(crate) fn subtree<'a>(
+    graph: &'a ArchitectureGraph,
+    root: &'a ElementId,
+) -> BTreeSet<&'a ElementId> {
+    let mut inside = BTreeSet::from([root]);
+    let mut queue = vec![root];
+    while let Some(current) = queue.pop() {
+        for child in graph.contents_of(current) {
+            inside.insert(child);
+            queue.push(child);
+        }
+    }
+    inside
 }
 
-impl Containment {
-    pub(crate) fn of(graph: &ArchitectureGraph) -> Self {
-        let mut containment = Self::default();
-        for relation in graph.relations() {
-            if relation.kind == RelationKind::Contains {
-                containment
-                    .children
-                    .entry(relation.from.clone())
-                    .or_default()
-                    .push(relation.to.clone());
-                containment
-                    .parents
-                    .insert(relation.to.clone(), relation.from.clone());
-            }
-        }
-        containment
-    }
-
-    /// The boundaries one boundary directly holds, in the order the graph
-    /// declares them. A boundary that holds nothing is a leaf.
-    pub(crate) fn children(&self, frame: &ElementId) -> &[ElementId] {
-        self.children.get(frame).map_or(&[], Vec::as_slice)
-    }
-
-    /// The boundary that directly holds this one, if any.
-    pub(crate) fn parent(&self, id: &ElementId) -> Option<&ElementId> {
-        self.parents.get(id)
-    }
-
-    /// Whether this boundary holds anything, and therefore paints as a frame
-    /// rather than as a box of its own.
-    pub(crate) fn is_frame(&self, id: &ElementId) -> bool {
-        self.children.contains_key(id)
-    }
-
-    /// A boundary and everything it contains, however deep.
-    pub(crate) fn subtree<'a>(&'a self, root: &'a ElementId) -> BTreeSet<&'a ElementId> {
-        let mut inside = BTreeSet::from([root]);
-        let mut queue = vec![root];
-        while let Some(current) = queue.pop() {
-            for child in self.children(current) {
-                if inside.insert(child) {
-                    queue.push(child);
-                }
-            }
-        }
-        inside
-    }
-
-    /// The containing boundaries above the given elements, excluding the
-    /// elements themselves.
-    fn ancestors_of<'a>(&'a self, of: &BTreeSet<&'a ElementId>) -> BTreeSet<&'a ElementId> {
-        let mut context = BTreeSet::new();
-        for id in of {
-            // Containment of a view is a tree, but a walk that trusts that
-            // and meets a cycle never ends; the seen set bounds every walk.
-            let mut seen = BTreeSet::new();
-            let mut current = self.parent(id);
-            while let Some(parent) = current {
-                if !seen.insert(parent) {
-                    break;
-                }
-                if !of.contains(parent) {
-                    context.insert(parent);
-                }
-                current = self.parent(parent);
-            }
-        }
-        context
-    }
-}
-
-/// The boundaries one boundary directly contains, in id order. A boundary
-/// with contents paints as a frame; an empty answer names a leaf.
-pub(crate) fn contents_of<'a>(
+/// The containing boundaries above the given elements, excluding the
+/// elements themselves.
+fn context_of<'a>(
     view: &'a ArchitectureGraph,
-    frame: &ElementId,
-) -> Vec<&'a ElementId> {
-    view.relations()
-        .filter(|relation| relation.kind == RelationKind::Contains && relation.from == *frame)
-        .map(|relation| &relation.to)
+    of: &BTreeSet<&'a ElementId>,
+) -> BTreeSet<&'a ElementId> {
+    of.iter()
+        .flat_map(|id| view.ancestors_of(id))
+        .filter(|frame| !of.contains(frame))
         .collect()
 }
 
@@ -258,10 +186,10 @@ mod tests {
 
     #[test]
     fn selecting_a_frame_keeps_its_subtree_and_border_crossing_edges_lit() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let selected = id("a");
-        let focus = focus_of(&containment, &edges, Selected::Node(&selected));
+        let focus = focus_of(&view, &edges, Selected::Node(&selected));
 
         for member in ["a", "a/one.rs", "a/two.rs"] {
             assert_eq!(focus.element(&id(member)), Strength::Focused, "{member}");
@@ -283,10 +211,10 @@ mod tests {
 
     #[test]
     fn ancestors_of_focused_elements_stay_readable() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let frame = id("a");
-        let focus = focus_of(&containment, &edges, Selected::Node(&frame));
+        let focus = focus_of(&view, &edges, Selected::Node(&frame));
         assert_eq!(
             focus.element(&id("b")),
             Strength::Context,
@@ -294,16 +222,16 @@ mod tests {
         );
 
         let leaf = id("a/one.rs");
-        let focus = focus_of(&containment, &edges, Selected::Node(&leaf));
+        let focus = focus_of(&view, &edges, Selected::Node(&leaf));
         assert_eq!(focus.element(&id("a")), Strength::Context);
     }
 
     #[test]
     fn edges_fully_outside_a_selected_frame_fade() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let selected = id("a");
-        let focus = focus_of(&containment, &edges, Selected::Node(&selected));
+        let focus = focus_of(&view, &edges, Selected::Node(&selected));
 
         assert_eq!(focus.edge(&depends("c", "d")), Strength::Faded);
         assert_eq!(focus.element(&id("c")), Strength::Faded);
@@ -312,10 +240,10 @@ mod tests {
 
     #[test]
     fn selecting_a_leaf_lights_only_the_dependencies_that_touch_it() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let selected = id("a/one.rs");
-        let focus = focus_of(&containment, &edges, Selected::Node(&selected));
+        let focus = focus_of(&view, &edges, Selected::Node(&selected));
 
         assert_eq!(
             focus.edge(&depends("a/one.rs", "a/two.rs")),
@@ -331,10 +259,10 @@ mod tests {
 
     #[test]
     fn a_selected_boundary_tells_its_dependencies_from_its_dependents() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let selected = id("a");
-        let focus = focus_of(&containment, &edges, Selected::Node(&selected));
+        let focus = focus_of(&view, &edges, Selected::Node(&selected));
 
         assert_eq!(
             focus.direction(&depends("a/two.rs", "b/one.rs")),
@@ -355,10 +283,10 @@ mod tests {
 
     #[test]
     fn a_connection_reaching_the_selection_runs_inward() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let selected = id("b");
-        let focus = focus_of(&containment, &edges, Selected::Node(&selected));
+        let focus = focus_of(&view, &edges, Selected::Node(&selected));
 
         assert_eq!(
             focus.direction(&depends("a/two.rs", "b/one.rs")),
@@ -369,10 +297,10 @@ mod tests {
 
     #[test]
     fn a_selected_connection_runs_no_way_about_itself() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let selected = depends("a/two.rs", "b/one.rs");
-        let focus = focus_of(&containment, &edges, Selected::Edge(&selected));
+        let focus = focus_of(&view, &edges, Selected::Edge(&selected));
 
         assert_eq!(focus.edge(&selected), Strength::Focused);
         assert_eq!(
@@ -384,10 +312,10 @@ mod tests {
 
     #[test]
     fn selecting_a_connection_lights_its_endpoints_alone() {
-        let containment = Containment::of(&view());
+        let view = view();
         let edges = edges();
         let selected = depends("a/two.rs", "b/one.rs");
-        let focus = focus_of(&containment, &edges, Selected::Edge(&selected));
+        let focus = focus_of(&view, &edges, Selected::Edge(&selected));
 
         assert_eq!(focus.edge(&selected), Strength::Focused);
         assert_eq!(

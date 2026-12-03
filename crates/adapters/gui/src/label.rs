@@ -31,14 +31,12 @@
 //! Layout measures the label the canvas paints, so both ask this module and
 //! no box is ever too narrow for its text.
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cutaway_architecture::{ArchitectureGraph, Element, ElementId, ElementKind, Mark};
 use cutaway_planning::{ModificationKind, Plan};
 use eframe::egui::Color32;
 
-use crate::focus::Containment;
 use crate::glyph;
 use crate::layout::FileCounts;
 
@@ -164,11 +162,9 @@ pub(crate) fn mark_ink(mark: &Mark) -> Color32 {
 
 /// The labels of one graph: a view, whose names are the names its boxes draw
 /// with, or a whole architecture, whose names are the elements' own. A name
-/// reads against the frame around it, so the containment resolves once and
-/// every box then answers directly.
+/// reads against the frame around it.
 pub(crate) struct Labels<'a> {
     graph: &'a ArchitectureGraph,
-    containment: Cow<'a, Containment>,
     renames: &'a Renames,
     /// The files beneath each element, for the picture's closed
     /// directories. A text beside the picture writes no count and leaves
@@ -186,24 +182,6 @@ impl<'a> Labels<'a> {
     pub(crate) fn renaming(graph: &'a ArchitectureGraph, renames: &'a Renames) -> Self {
         Self {
             graph,
-            containment: Cow::Owned(Containment::of(graph)),
-            renames,
-            counts: None,
-        }
-    }
-
-    /// The same labels over a containment the caller already resolved for
-    /// this very graph. A picture asks for its labels every frame and its
-    /// containment stands between rebuilds, so the labels borrow it instead
-    /// of walking the graph again.
-    pub(crate) fn over(
-        graph: &'a ArchitectureGraph,
-        containment: &'a Containment,
-        renames: &'a Renames,
-    ) -> Self {
-        Self {
-            graph,
-            containment: Cow::Borrowed(containment),
             renames,
             counts: None,
         }
@@ -223,7 +201,7 @@ impl<'a> Labels<'a> {
     /// because the box around its children already says what it is; a leaf
     /// writes its closed label.
     pub(crate) fn label(&self, id: &ElementId) -> Label {
-        if self.containment.is_frame(id) {
+        if self.graph.contents_of(id).next().is_some() {
             return Label {
                 name: self.name(id),
                 aside: Aside::Nothing,
@@ -306,21 +284,11 @@ impl<'a> Labels<'a> {
     /// stays out.
     fn above(&self, id: &ElementId) -> Vec<Step> {
         let root = ElementId::root();
-        let mut names = Vec::new();
-        // Containment is a tree, but a walk that trusts that and meets a
-        // cycle never ends; the seen set bounds it.
-        let mut seen = BTreeSet::new();
-        let mut current = self.containment.parent(id);
-        while let Some(frame) = current {
-            if !seen.insert(frame) {
-                break;
-            }
-            if *frame != root {
-                names.push(self.step(frame));
-            }
-            current = self.containment.parent(frame);
-        }
-        names
+        self.graph
+            .ancestors_of(id)
+            .filter(|frame| **frame != root)
+            .map(|frame| self.step(frame))
+            .collect()
     }
 
     /// An element as one step of a path. A renamed directory reads "old »
@@ -343,7 +311,7 @@ impl<'a> Labels<'a> {
     /// leaves the names inside it as short as they were.
     fn name(&self, id: &ElementId) -> String {
         let own = self.source_name(id);
-        let painted = match self.containment.parent(id) {
+        let painted = match self.graph.container_of(id) {
             Some(frame) if self.is_declaration(id) && self.is_declaration(frame) => {
                 contextual(&own, &self.source_name(frame)).to_owned()
             }

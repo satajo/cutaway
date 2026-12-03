@@ -45,9 +45,9 @@
 //! The whole computation is pure geometry and containment over the laid-out
 //! view, so it is unit-testable without a screen.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
-use cutaway_architecture::{ArchitectureGraph, ElementId, Relation, RelationKind};
+use cutaway_architecture::{ArchitectureGraph, ElementId, Relation};
 use eframe::egui::{Pos2, Rect, Vec2, pos2};
 
 use crate::layout::{HEADER, Layout};
@@ -829,55 +829,26 @@ fn at(c: [Pos2; 4], t: f32) -> Pos2 {
         .to_pos2()
 }
 
-/// The frame around every element: which boundary holds which, and the
-/// top-level boundary each belongs to.
+/// The frame around every element of a view: which boundary holds which, and
+/// the top-level boundary each belongs to.
 struct Roots<'a> {
-    frame_of: BTreeMap<&'a ElementId, &'a ElementId>,
+    view: &'a ArchitectureGraph,
 }
 
 impl<'a> Roots<'a> {
     fn of(view: &'a ArchitectureGraph) -> Self {
-        let mut frame_of = BTreeMap::new();
-        for relation in view.relations() {
-            if relation.kind == RelationKind::Contains {
-                frame_of.insert(&relation.to, &relation.from);
-            }
-        }
-        Self { frame_of }
+        Self { view }
     }
 
     /// The outermost boundary around an element, which is the element itself
     /// while nothing contains it.
-    ///
-    /// Containment of a view is a tree, but a walk that trusts that and
-    /// meets a cycle never ends; the seen set bounds every walk.
     fn root_of<'b>(&'b self, id: &'b ElementId) -> &'b ElementId {
-        let mut current = id;
-        let mut seen = BTreeSet::new();
-        while let Some(frame) = self.frame_of.get(current) {
-            if !seen.insert(*frame) {
-                break;
-            }
-            current = frame;
-        }
-        current
+        self.view.ancestors_of(id).last().unwrap_or(id)
     }
 
-    /// Whether `outer` holds `inner`, directly or at any depth. The seen
-    /// set bounds the climb as it bounds [`Roots::root_of`].
+    /// Whether `outer` holds `inner`, directly or at any depth.
     fn encloses(&self, outer: &ElementId, inner: &ElementId) -> bool {
-        let mut current = inner;
-        let mut seen = BTreeSet::new();
-        while let Some(frame) = self.frame_of.get(current) {
-            if *frame == outer {
-                return true;
-            }
-            if !seen.insert(*frame) {
-                return false;
-            }
-            current = frame;
-        }
-        false
+        self.view.ancestors_of(inner).any(|frame| frame == outer)
     }
 }
 
@@ -951,6 +922,8 @@ impl Path {
 
 #[cfg(test)]
 mod tests {
+    use cutaway_architecture::RelationKind;
+
     use super::*;
     use crate::layout::Nested;
 

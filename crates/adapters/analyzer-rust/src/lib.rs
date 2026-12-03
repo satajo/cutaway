@@ -69,7 +69,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cutaway_architecture::{AnalyzerName, Colour, ElementId, MarkLabel};
 use cutaway_inspection::ports::source_analyzer::{
     AnalysisGap, DeclarationRef, Dependency, DependencyEnd, DependencyStart, DirectoryMark,
-    GapReason, OtherManifests, SourceAnalyzer, SourceStructure,
+    FileReading, GapReason, OtherManifests, SourceAnalyzer, SourceStructure, Surveyed,
 };
 use cutaway_inspection::ports::source_tree::{SourceFile, SourcePath};
 
@@ -88,8 +88,16 @@ const CRATE_COLOUR: Colour = Colour {
     blue: 132,
 };
 
+/// What the manifests and the module structure say of the project as a
+/// whole.
+pub struct Survey {
+    catalog: ModuleCatalog,
+    /// Declared dependencies, each once however many sections name it.
+    declared: BTreeSet<Dependency>,
+}
+
 /// What one source file contributes before import resolution.
-struct ParsedFile {
+pub struct ParsedFile {
     declarations: FileDeclarations,
     imports: Vec<Import>,
     /// Paths the file mentions outside its `use` declarations.
@@ -105,76 +113,88 @@ impl ParsedFile {
 }
 
 impl SourceAnalyzer for RustSourceAnalyzer {
+    type Survey = Survey;
+    /// Nothing for a file that is not UTF-8.
+    type Reading = Option<ParsedFile>;
+
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Rust").expect("the analyzer's name is not empty")
     }
 
-    fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
+    fn survey(&self, files: &[SourceFile]) -> Surveyed<Survey> {
         let manifest::Manifests {
             packages,
             dependencies: declared,
             mut gaps,
         } = manifest::read(files);
-        let (catalog, conflicting_definitions) = ModuleCatalog::build(&packages, files);
+        let (catalog, conflicting_definitions) = ModuleCatalog::build(packages, files);
         gaps.extend(conflicting_definitions);
+        Surveyed {
+            survey: Survey { catalog, declared },
+            gaps,
+        }
+    }
 
-        let marks = packages.iter().map(crate_mark).collect();
+    fn reads(&self, survey: &Survey, path: &SourcePath) -> bool {
+        survey.catalog.module_of(path).is_some()
+    }
 
-        // Two passes over the sources: imports resolve against the
-        // declarations and re-exports of every file, so all files parse
-        // before any import resolves.
-        let mut parsed = Vec::new();
-        let mut declaration_index = DeclarationIndex::default();
-        let mut reexports = ReexportTable::default();
-        for file in files {
-            if catalog.module_of(&file.path).is_none() {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&file.contents) else {
-                gaps.push(AnalysisGap {
+    fn read(&self, _survey: &Survey, file: &SourceFile) -> FileReading<Option<ParsedFile>> {
+        let Ok(text) = std::str::from_utf8(&file.contents) else {
+            return FileReading {
+                reading: None,
+                gaps: vec![AnalysisGap {
                     path: file.path.clone(),
                     reason: GapReason::NonUtf8Text,
-                });
-                continue;
+                }],
             };
-            let (tree, gap) = cutaway_syntax_treesitter::parse(
-                text,
-                &file.path,
-                &tree_sitter_rust::LANGUAGE.into(),
-            );
-            gaps.extend(gap);
-            let root = tree.root_node();
-            let declarations = FileDeclarations::read(root, text, &file.path);
-            declaration_index.add(&declarations);
-            let imports = imports::declared(root, text);
-            reexports.add(&file.path, &imports);
-            let references = imports::referenced(root, text);
-            let attributions = declarations.attributions(root, text);
-            parsed.push(ParsedFile {
+        };
+        let (tree, gap) =
+            cutaway_syntax_treesitter::parse(text, &file.path, &tree_sitter_rust::LANGUAGE.into());
+        let root = tree.root_node();
+        let declarations = FileDeclarations::read(root, text, &file.path);
+        let attributions = declarations.attributions(root, text);
+        FileReading {
+            reading: Some(ParsedFile {
                 declarations,
-                imports,
-                references,
+                imports: imports::declared(root, text),
+                references: imports::referenced(root, text),
                 attributions,
-            });
+            }),
+            gaps: gap.into_iter().collect(),
         }
+    }
 
+    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
+        let Survey { catalog, declared } = survey;
+        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
+
+        // Imports resolve against the declarations and re-exports of every
+        // file, indexed in file order so the first file to state a name
+        // answers for it.
+        let mut declaration_index = DeclarationIndex::default();
+        let mut reexports = ReexportTable::default();
+        for file in &parsed {
+            declaration_index.add(&file.declarations);
+            reexports.add(file.path(), &file.imports);
+        }
         let surface = ModuleSurface {
             declarations: &declaration_index,
             reexports: &reexports,
         };
+
         let mut declarations = Vec::new();
         let mut witnessed = Witnessed::default();
         for file in &parsed {
             declarations.extend(file.declarations.declared());
             witness_dependencies(file, &catalog, surface, &mut witnessed);
         }
-        gaps.extend(shared_name_gaps(&packages, &witnessed.shared_names));
 
         SourceStructure {
-            marks,
+            marks: catalog.packages().iter().map(crate_mark).collect(),
             declarations,
             dependencies: declared.into_iter().chain(witnessed.dependencies).collect(),
-            gaps,
+            gaps: shared_name_gaps(catalog.packages(), &witnessed.shared_names),
         }
     }
 }
@@ -202,13 +222,13 @@ struct Witnessed {
 /// file; a reference starts at the declaration enclosing it.
 fn witness_dependencies(
     file: &ParsedFile,
-    catalog: &ModuleCatalog<'_>,
+    catalog: &ModuleCatalog,
     surface: ModuleSurface<'_>,
     witnessed: &mut Witnessed,
 ) {
     let module = catalog
         .module_of(file.path())
-        .expect("the first pass kept only cataloged files");
+        .expect("only files the catalog holds are read");
 
     // What a `use` binds in this file, so a bare name resolves to what the
     // import brought in. The first `use` of a name in source order answers,

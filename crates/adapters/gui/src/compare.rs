@@ -26,7 +26,6 @@ use eframe::egui::{self, Rect};
 
 use crate::camera::{self, Camera};
 use crate::canvas::{self, CanvasAction, Content, EdgeStatus, EdgeVisual, NodeStatus};
-use crate::focus::Containment;
 use crate::label::{Labels, Renames};
 use crate::layout::FileCounts;
 use crate::palette::Palette;
@@ -230,7 +229,6 @@ impl CompareSession {
                 let layout = layout::compute(&view.graph, weights, counts, renames);
                 Scene {
                     generation,
-                    containment: Containment::of(&view.graph),
                     edges: edge_visuals(&view, comparison),
                     nodes: node_statuses(&view, comparison),
                     world: canvas::world_bounds(&layout),
@@ -380,10 +378,7 @@ impl CompareSession {
     /// selection the camera moves to.
     fn locate(&mut self, hit: &Hit) {
         let before = self.cut.clone();
-        if let Err(error) = self.cut.reveal(self.comparison.union(), hit) {
-            self.status = Some(error.to_string());
-            return;
-        }
+        self.cut.reveal(self.comparison.union(), hit);
         if self.cut != before {
             self.repaint();
         }
@@ -433,7 +428,7 @@ fn default_pair(versions: &[Version]) -> Option<(VersionId, VersionId)> {
 /// a connection drawn between two surviving boundaries is as much a change
 /// as a boundary of its own.
 fn boundaries_hiding_changes(comparison: &Comparison) -> BTreeSet<ElementId> {
-    let containment = Containment::of(comparison.union());
+    let union = comparison.union();
     let delta = comparison.delta();
     let changed = delta
         .added_elements
@@ -451,14 +446,11 @@ fn boundaries_hiding_changes(comparison: &Comparison) -> BTreeSet<ElementId> {
         );
     let mut above = BTreeSet::new();
     for id in changed {
-        let mut current = id;
-        while let Some(frame) = containment.parent(current) {
-            // A frame already collected brought its own ancestors with it,
-            // and the same check bounds the walk should containment cycle.
+        for frame in union.ancestors_of(id) {
+            // A frame already collected brought its own ancestors with it.
             if !above.insert(frame.clone()) {
                 break;
             }
-            current = frame;
         }
     }
     above
@@ -712,7 +704,7 @@ fn boundary(ui: &mut egui::Ui, session: &CompareSession, id: &ElementId) {
     let Ok(scene) = &session.scene else {
         return;
     };
-    let labels = Labels::over(&scene.view.graph, &scene.containment, &session.renames);
+    let labels = Labels::renaming(&scene.view.graph, &session.renames);
     ui.label(labels.qualified(id));
     if let Some(element) = scene.view.graph.element(id) {
         inspector::marks(ui, element);
@@ -742,7 +734,7 @@ fn connection(ui: &mut egui::Ui, session: &mut CompareSession, relation: &Relati
     let Ok(scene) = &session.scene else {
         return;
     };
-    let labels = Labels::over(&scene.view.graph, &scene.containment, &session.renames);
+    let labels = Labels::renaming(&scene.view.graph, &session.renames);
     ui.label(format!(
         "{} {} {}",
         labels.qualified(&relation.from),
@@ -836,7 +828,6 @@ pub(crate) fn picture(ui: &mut egui::Ui, session: &mut CompareSession) {
             generation: scene.generation,
             view: &scene.view.graph,
             layout: &scene.layout,
-            containment: &scene.containment,
             world: scene.world,
             edges: &scene.edges,
             nodes: &scene.nodes,

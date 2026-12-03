@@ -182,7 +182,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cutaway_architecture::AnalyzerName;
 use cutaway_inspection::ports::source_analyzer::{
     AnalysisGap, DeclarationRef, DeclaredEnd, Dependency, DependencyEnd, DependencyStart,
-    GapReason, ImportCandidates, SourceAnalyzer, SourceStructure,
+    FileReading, GapReason, ImportCandidates, SourceAnalyzer, SourceStructure, Surveyed,
 };
 use cutaway_inspection::ports::source_tree::{SourceFile, SourcePath};
 
@@ -196,8 +196,15 @@ use crate::references::{Head, Reference};
 
 pub struct PythonSourceAnalyzer;
 
+/// What the manifests and the module layout say of the project as a whole.
+pub struct Survey {
+    packages: Packages,
+    requirements: Vec<Requirement>,
+    catalogue: ModuleCatalogue,
+}
+
 /// What one source file contributes before its names resolve.
-struct ParsedFile {
+pub struct ParsedFile {
     path: SourcePath,
     declarations: FileDeclarations,
     imports: Vec<Import>,
@@ -342,55 +349,83 @@ impl Witnessed {
 }
 
 impl SourceAnalyzer for PythonSourceAnalyzer {
+    type Survey = Survey;
+    /// Nothing for a file that is not UTF-8.
+    type Reading = Option<ParsedFile>;
+
     fn name(&self) -> AnalyzerName {
         AnalyzerName::new("Python").expect("the analyzer name is not empty")
     }
 
-    fn analyze(&self, files: &[SourceFile]) -> SourceStructure {
+    fn survey(&self, files: &[SourceFile]) -> Surveyed<Survey> {
         let Manifests {
             packages,
             requirements,
-            mut gaps,
+            gaps,
         } = manifest::read(files);
-        let catalogue = ModuleCatalogue::build(files);
+        Surveyed {
+            survey: Survey {
+                packages,
+                requirements,
+                catalogue: ModuleCatalogue::build(files),
+            },
+            gaps,
+        }
+    }
 
-        // Two passes over the sources: a name resolves against the
-        // declarations and bindings of every file, so all files parse before
-        // any name resolves.
-        let mut parsed = Vec::new();
-        let mut index = DeclarationIndex::default();
-        let mut bindings = Bindings::default();
-        for file in files.iter().filter(|file| catalogue.holds(&file.path)) {
-            let Ok(text) = std::str::from_utf8(&file.contents) else {
-                gaps.push(AnalysisGap {
+    fn reads(&self, survey: &Survey, path: &SourcePath) -> bool {
+        survey.catalogue.holds(path)
+    }
+
+    fn read(&self, _survey: &Survey, file: &SourceFile) -> FileReading<Option<ParsedFile>> {
+        let Ok(text) = std::str::from_utf8(&file.contents) else {
+            return FileReading {
+                reading: None,
+                gaps: vec![AnalysisGap {
                     path: file.path.clone(),
                     reason: GapReason::NonUtf8Text,
-                });
-                continue;
+                }],
             };
-            let (tree, gap) = cutaway_syntax_treesitter::parse(
-                text,
-                &file.path,
-                &tree_sitter_python::LANGUAGE.into(),
-            );
-            gaps.extend(gap);
-            let root = tree.root_node();
-            let declarations = declarations::read(root, text, &file.path);
-            index.add(&file.path, &declarations.top_level);
-            let imports = imports::read(root, text);
-            bindings.add(&file.path, &imports, &catalogue);
-            parsed.push(ParsedFile::new(
+        };
+        let (tree, gap) = cutaway_syntax_treesitter::parse(
+            text,
+            &file.path,
+            &tree_sitter_python::LANGUAGE.into(),
+        );
+        let root = tree.root_node();
+        FileReading {
+            reading: Some(ParsedFile::new(
                 file.path.clone(),
-                declarations,
-                imports,
+                declarations::read(root, text, &file.path),
+                imports::read(root, text),
                 references::read(root, text),
-            ));
+            )),
+            gaps: gap.into_iter().collect(),
         }
+    }
 
+    fn resolve(&self, survey: Survey, readings: Vec<Option<ParsedFile>>) -> SourceStructure {
+        let Survey {
+            packages,
+            requirements,
+            catalogue,
+        } = survey;
+        let parsed: Vec<ParsedFile> = readings.into_iter().flatten().collect();
+
+        // A name resolves against the declarations and bindings of every
+        // file, indexed in file order so the first file to state a name
+        // answers for it.
+        let mut index = DeclarationIndex::default();
+        let mut bindings = Bindings::default();
+        for file in &parsed {
+            index.add(&file.path, &file.declarations.top_level);
+            bindings.add(&file.path, &file.imports, &catalogue);
+        }
         let surface = ModuleSurface {
             declarations: &index,
             bindings: &bindings,
         };
+
         let mut witnessed = Witnessed::default();
         for file in &parsed {
             witness_imports(file, &catalogue, surface, &mut witnessed);
@@ -399,7 +434,7 @@ impl SourceAnalyzer for PythonSourceAnalyzer {
         for requirement in &requirements {
             witnessed.require(requirement, &packages);
         }
-        gaps.extend(packages.shared_name_gaps(&witnessed.shared_names));
+        let mut gaps = packages.shared_name_gaps(&witnessed.shared_names);
         gaps.extend(witnessed.ambiguity_gaps());
 
         SourceStructure {

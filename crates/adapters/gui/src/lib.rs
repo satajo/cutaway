@@ -57,6 +57,7 @@ mod label;
 mod layout;
 mod minimap;
 mod palette;
+mod project;
 mod routing;
 mod summary;
 mod switches;
@@ -81,10 +82,10 @@ use eframe::egui::{self, Rect};
 use crate::camera::Camera;
 use crate::canvas::{CanvasAction, Content, EdgeStatus, EdgeVisual, NodeStatus};
 use crate::continuity::Piece;
-use crate::focus::Containment;
 use crate::label::{Labels, Renames};
 use crate::layout::{FileCounts, Layout};
 use crate::palette::Palette;
+use crate::project::Project;
 
 /// Everything the GUI needs about one opened project. The composition root
 /// builds this from the real adapters.
@@ -107,7 +108,8 @@ pub struct OpenedProject {
 /// renders the entire cause chain down to the file that could not be read. It
 /// still never reacts to individual causes - the variants say where the
 /// opening stopped, never what to do about it.
-pub type ProjectOpener = Box<dyn Fn(&Path) -> Result<OpenedProject, OpenProjectError>>;
+pub type ProjectOpener =
+    Box<dyn Fn(&Path) -> Result<OpenedProject, OpenProjectError> + Send + Sync>;
 
 /// Why a project could not be opened, named by the step that failed. What
 /// stands behind the repository and the plan is whatever adapter serves them,
@@ -138,7 +140,8 @@ pub enum OpenProjectError {
 /// Reads the architecture of one version of the opened project. What a
 /// version is stays with the adapter that listed it; the GUI only ever
 /// hands back an id it was given.
-pub type VersionInspector = Box<dyn Fn(&VersionId) -> Result<Inspection, InspectVersionError>>;
+pub type VersionInspector =
+    Box<dyn Fn(&VersionId) -> Result<Inspection, InspectVersionError> + Send + Sync>;
 
 /// Why one version of the project could not be read. No plan is read when a
 /// version is pinned - a comparison states what happened, not what should -
@@ -313,9 +316,6 @@ struct Scene {
     /// between frames and reroutes when the number rises, so the count is
     /// what tells one scene from the next without comparing whole graphs.
     generation: u64,
-    /// The containment of the view graph, which every walk over the picture
-    /// reads: the focus of a selection, the summary, and the labels.
-    containment: Containment,
     edges: Vec<EdgeVisual>,
     nodes: BTreeMap<ElementId, NodeStatus>,
     /// The rectangle the whole picture occupies in world coordinates.
@@ -493,7 +493,6 @@ impl Session {
                 let layout = layout::compute(&view.graph, weights, counts, renames);
                 Scene {
                     generation,
-                    containment: Containment::of(&view.graph),
                     edges: edge_visuals(&view, plan),
                     nodes: node_statuses(&view.graph, viewed, plan),
                     world: canvas::world_bounds(&layout),
@@ -797,10 +796,7 @@ impl Session {
     /// folded-away directory.
     fn locate(&mut self, hit: &Hit) {
         let before = self.cut.clone();
-        if let Err(error) = self.cut.reveal(&self.viewed, hit) {
-            self.status = Some(error.to_string());
-            return;
-        }
+        self.cut.reveal(&self.viewed, hit);
         if self.cut != before {
             self.status = None;
             self.rebuild_view();
@@ -1453,14 +1449,7 @@ struct CutawayApp {
     /// dialog is open.
     picker: Option<mpsc::Receiver<Option<PathBuf>>>,
     mode: Mode,
-    session: Option<Result<Session, OpenProjectError>>,
-    /// The versions of the open project and the way to read one. It answers
-    /// for the whole project, so it stands beside the comparison rather than
-    /// inside it and outlives every pair the reader puts against each other.
-    history: Option<compare::History>,
-    /// The comparison in front of the reader, built on the frame that first
-    /// shows it and thrown away when another project opens.
-    compare: Option<Result<compare::CompareSession, String>>,
+    project: Project,
 }
 
 impl CutawayApp {
@@ -1470,9 +1459,7 @@ impl CutawayApp {
             repository: None,
             picker: None,
             mode: Mode::default(),
-            session: None,
-            history: None,
-            compare: None,
+            project: Project::Empty,
         }
     }
 
@@ -1499,26 +1486,7 @@ impl CutawayApp {
         };
         match receiver.try_recv() {
             Ok(Some(path)) => {
-                let opened = (self.opener)(&path);
-                // A new project is a new history and a new comparison: the
-                // ones standing spoke about another repository.
-                self.history = None;
-                self.compare = None;
-                self.session = Some(match opened {
-                    Ok(project) => {
-                        self.history = Some(compare::History::new(
-                            project.versions,
-                            project.inspect_version,
-                        ));
-                        Ok(Session::open(
-                            project.graph,
-                            project.gaps,
-                            &project.plan,
-                            project.store,
-                        ))
-                    }
-                    Err(error) => Err(error),
-                });
+                self.project.receive((self.opener)(&path));
                 self.repository = Some(path);
             }
             Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {}
@@ -1530,12 +1498,14 @@ impl CutawayApp {
     /// palette owns every key of the frame, so the shell's own keys wait.
     fn searching(&self) -> bool {
         match self.mode {
-            Mode::Explore => {
-                matches!(&self.session, Some(Ok(session)) if session.palette.is_open())
-            }
-            Mode::Compare => {
-                matches!(&self.compare, Some(Ok(comparison)) if comparison.searching())
-            }
+            Mode::Explore => self
+                .project
+                .session()
+                .is_some_and(|session| session.palette.is_open()),
+            Mode::Compare => self
+                .project
+                .comparison()
+                .is_some_and(compare::CompareSession::searching),
         }
     }
 
@@ -1559,14 +1529,12 @@ impl CutawayApp {
                 }
                 match self.mode {
                     Mode::Explore => {
-                        if let Some(Ok(session)) = &mut self.session {
+                        if let Some(session) = self.project.session_mut() {
                             project_tools(ui, session);
                         }
                     }
                     Mode::Compare => {
-                        if let Some((history, Ok(comparison))) =
-                            comparing(self.history.as_ref(), &mut self.compare)
-                        {
+                        if let Some((history, Ok(comparison))) = self.project.comparing() {
                             compare::tools(ui, history, comparison);
                         }
                     }
@@ -1581,16 +1549,14 @@ impl CutawayApp {
     fn switches(&mut self, ui: &mut egui::Ui) {
         match self.mode {
             Mode::Explore => {
-                if let Some(Ok(session)) = &mut self.session
+                if let Some(session) = self.project.session_mut()
                     && let Some(flip) = switches::panel(ui, &session.cut, &session.board)
                 {
                     session.flip(&flip);
                 }
             }
             Mode::Compare => {
-                if let Some((_, Ok(comparison))) =
-                    comparing(self.history.as_ref(), &mut self.compare)
-                {
+                if let Some((_, Ok(comparison))) = self.project.comparing() {
                     compare::switches(ui, comparison);
                 }
             }
@@ -1602,8 +1568,8 @@ impl CutawayApp {
     /// window: the invitation in the middle carries the whole of it instead.
     fn details(&mut self, ui: &mut egui::Ui) {
         let stands = match self.mode {
-            Mode::Explore => self.session.is_some(),
-            Mode::Compare => self.history.is_some(),
+            Mode::Explore => !matches!(self.project, Project::Empty),
+            Mode::Compare => matches!(self.project, Project::Open(_)),
         };
         if !stands {
             return;
@@ -1611,12 +1577,12 @@ impl CutawayApp {
         egui::Panel::right("inspector")
             .default_size(280.0)
             .show(ui, |ui| match self.mode {
-                Mode::Explore => match &mut self.session {
-                    Some(Err(error)) => failure(ui, &whole_reason(error)),
-                    Some(Ok(session)) => inspector::show(ui, session),
-                    None => {}
+                Mode::Explore => match &mut self.project {
+                    Project::Failed(error) => failure(ui, &whole_reason(error)),
+                    Project::Open(open) => inspector::show(ui, open.session_mut()),
+                    Project::Empty => {}
                 },
-                Mode::Compare => match comparing(self.history.as_ref(), &mut self.compare) {
+                Mode::Compare => match self.project.comparing() {
                     Some((_, Ok(comparison))) => compare::panel(ui, comparison),
                     Some((_, Err(reason))) => failure(ui, reason),
                     None => {}
@@ -1630,17 +1596,17 @@ impl CutawayApp {
         let picking = self.picker.is_some();
         let mut asked_to_open = false;
         egui::CentralPanel::default().show(ui, |ui| match self.mode {
-            Mode::Explore => match &mut self.session {
-                Some(Ok(session)) => picture(ui, session),
+            Mode::Explore => match self.project.session_mut() {
+                Some(session) => picture(ui, session),
                 // A repository that failed to open leaves the invitation
                 // standing: the reader reads the reason beside it and picks
                 // another one from here.
-                None | Some(Err(_)) => asked_to_open = invitation(ui, picking),
+                None => asked_to_open = invitation(ui, picking),
             },
-            Mode::Compare => match comparing(self.history.as_ref(), &mut self.compare) {
+            Mode::Compare => match self.project.comparing() {
                 Some((_, Ok(comparison))) => compare::picture(ui, comparison),
                 Some((_, Err(reason))) => {
-                    ui.colored_label(ui.visuals().error_fg_color, reason.as_str());
+                    ui.colored_label(ui.visuals().error_fg_color, reason);
                 }
                 // Compare with no project open asks the same question
                 // Explore does, so it asks it the same way.
@@ -1658,14 +1624,12 @@ impl CutawayApp {
     fn overlays(&mut self, ui: &mut egui::Ui) {
         match self.mode {
             Mode::Explore => {
-                if let Some(Ok(session)) = &mut self.session {
+                if let Some(session) = self.project.session_mut() {
                     explore_overlay(ui.ctx(), session);
                 }
             }
             Mode::Compare => {
-                if let Some((_, Ok(comparison))) =
-                    comparing(self.history.as_ref(), &mut self.compare)
-                {
+                if let Some((_, Ok(comparison))) = self.project.comparing() {
                     compare::overlay(ui.ctx(), comparison);
                 }
             }
@@ -1679,22 +1643,6 @@ impl CutawayApp {
             self.mode = mode;
         }
     }
-}
-
-/// The comparison of the open project, together with the history it reads.
-/// The first frame that asks for one builds it, which inspects two versions
-/// of the sources and blocks the UI thread while it does - exactly as
-/// opening the project already does. None while no project is open.
-fn comparing<'a>(
-    history: Option<&'a compare::History>,
-    compare: &'a mut Option<Result<compare::CompareSession, String>>,
-) -> Option<(
-    &'a compare::History,
-    &'a mut Result<compare::CompareSession, String>,
-)> {
-    let history = history?;
-    let built = compare.get_or_insert_with(|| compare::CompareSession::build(history));
-    Some((history, built))
 }
 
 /// The rail that names the two modes. It stands whether or not a project is
@@ -1942,7 +1890,6 @@ fn picture(ui: &mut egui::Ui, session: &mut Session) {
             generation: scene.generation,
             view: &scene.view.graph,
             layout: &scene.layout,
-            containment: &scene.containment,
             world: scene.world,
             edges: &scene.edges,
             nodes: &scene.nodes,
@@ -1964,14 +1911,13 @@ fn picture(ui: &mut egui::Ui, session: &mut Session) {
 mod tests {
     use cutaway_inspection::ports::source_analyzer::GapReason;
     use cutaway_inspection::ports::source_tree::SourceTreeError;
-    use cutaway_planning::ports::plan_store::PlanStoreError;
     use eframe::egui::emath::TSTransform;
     use eframe::egui::{pos2, vec2};
 
     use cutaway_architecture::{AnalyzerName, DeclarationKind, Element};
 
     use super::*;
-    use crate::fixture::{depends, graph_of, id};
+    use crate::fixture::{Nowhere, depends, graph_of, id};
     use crate::label::{Aside, FileCount};
     use crate::layout::Nested;
 
@@ -1987,6 +1933,28 @@ mod tests {
     #[derive(Debug, thiserror::Error)]
     #[error("unexpected token at line 3")]
     struct Corruption;
+
+    fn sendable<T: Send>() {}
+
+    fn shareable<T: Send + Sync>() {}
+
+    #[test]
+    fn a_project_can_be_opened_on_a_background_thread_and_handed_to_the_window() {
+        shareable::<ProjectOpener>();
+        sendable::<OpenedProject>();
+        sendable::<Result<OpenedProject, OpenProjectError>>();
+    }
+
+    #[test]
+    fn a_session_can_be_built_on_one_thread_and_used_on_another() {
+        sendable::<Session>();
+    }
+
+    #[test]
+    fn versions_can_be_read_on_several_background_threads_at_once() {
+        shareable::<VersionInspector>();
+        sendable::<Result<Inspection, InspectVersionError>>();
+    }
 
     #[test]
     fn a_failure_reads_out_to_the_last_cause_under_it() {
@@ -2400,20 +2368,6 @@ mod tests {
         );
     }
 
-    /// A store that keeps nothing: a session must be able to save its plan
-    /// somewhere, and what the picture shows does not depend on where.
-    struct Nowhere;
-
-    impl PlanStore for Nowhere {
-        fn load(&self) -> Result<Option<Plan>, PlanStoreError> {
-            Ok(None)
-        }
-
-        fn save(&self, _plan: &Plan) -> Result<(), PlanStoreError> {
-            Ok(())
-        }
-    }
-
     /// A session over [`two_directories`] with an empty plan, both
     /// directories closed, read whole.
     fn session() -> Session {
@@ -2616,7 +2570,7 @@ mod tests {
     /// What the picture writes beside the name of a box of the session's scene.
     fn aside_on(session: &Session, box_id: &str) -> Aside {
         let scene = scene(session);
-        Labels::over(&scene.view.graph, &scene.containment, &session.renames)
+        Labels::renaming(&scene.view.graph, &session.renames)
             .counting(&session.counts)
             .label(&id(box_id))
             .aside

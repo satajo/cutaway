@@ -6,12 +6,12 @@ use cutaway_architecture::{
 };
 use cutaway_inspection::ports::source_analyzer::{
     DeclarationRef, DeclaredEnd, Dependency, GapReason, ImportCandidate, ImportCandidates,
-    OtherManifests, SourceAnalyzer,
+    OtherManifests,
 };
 use cutaway_inspection::ports::source_tree::{
     DirectoryPath, ProjectName, SourceFile, SourcePath, SourceTree, SourceTreeError,
 };
-use cutaway_inspection::{Inspection, inspect};
+use cutaway_inspection::{Inspection, analyze, inspect};
 
 use crate::PythonSourceAnalyzer;
 
@@ -367,22 +367,25 @@ fn every_requirement_list_counts_alike() {
 
 #[test]
 fn a_package_named_in_several_lists_is_one_dependency() {
-    let structure = PythonSourceAnalyzer.analyze(&sources(&[
-        (
-            APP,
-            "[project]\n\
+    let structure = analyze(
+        &PythonSourceAnalyzer,
+        &sources(&[
+            (
+                APP,
+                "[project]\n\
              name = \"app\"\n\
              dependencies = [\"core\", \"core[extra]\"]\n\
              [project.optional-dependencies]\n\
              cli = [\"Core>=2\"]\n\
              [build-system]\n\
              requires = [\"core\"]\n",
-        ),
-        (
-            "packages/core/pyproject.toml",
-            "[project]\nname = \"core\"\n",
-        ),
-    ]));
+            ),
+            (
+                "packages/core/pyproject.toml",
+                "[project]\nname = \"core\"\n",
+            ),
+        ]),
+    );
 
     assert_eq!(
         structure.dependencies,
@@ -3279,13 +3282,16 @@ fn the_bound_of_a_type_parameter_is_read() {
 
 #[test]
 fn a_name_used_several_times_is_one_dependency() {
-    let structure = PythonSourceAnalyzer.analyze(&sources(&[
-        ENGINE_BODY,
-        (
-            "app.py",
-            "from engine.body import make\n\ndef run():\n    make()\n    make()\n",
-        ),
-    ]));
+    let structure = analyze(
+        &PythonSourceAnalyzer,
+        &sources(&[
+            ENGINE_BODY,
+            (
+                "app.py",
+                "from engine.body import make\n\ndef run():\n    make()\n    make()\n",
+            ),
+        ]),
+    );
 
     assert_eq!(
         structure.dependencies.len(),
