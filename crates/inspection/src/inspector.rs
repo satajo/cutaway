@@ -454,13 +454,10 @@ mod tests {
     }
 
     fn contains(graph: &ArchitectureGraph, from: &str, to: &str) -> bool {
-        graph.relations().any(|relation| {
-            *relation
-                == Relation {
-                    from: id(from),
-                    to: id(to),
-                    kind: RelationKind::Contains,
-                }
+        graph.holds(&Relation {
+            from: id(from),
+            to: id(to),
+            kind: RelationKind::Contains,
         })
     }
 

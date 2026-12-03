@@ -332,7 +332,7 @@ mod tests {
             .unwrap();
 
         let viewed = plan.viewed_architecture(&base);
-        assert!(viewed.relations().any(|r| *r == relation("a", "b")));
+        assert!(viewed.holds(&relation("a", "b")));
         assert!(
             base.relations().next().is_none(),
             "the base architecture stays untouched"

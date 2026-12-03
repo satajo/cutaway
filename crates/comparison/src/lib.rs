@@ -63,12 +63,12 @@ impl ArchitectureDelta {
                 .collect(),
             added_relations: after
                 .relations()
-                .filter(|relation| !before.relations().any(|r| r == *relation))
+                .filter(|relation| !before.holds(relation))
                 .cloned()
                 .collect(),
             removed_relations: before
                 .relations()
-                .filter(|relation| !after.relations().any(|r| r == *relation))
+                .filter(|relation| !after.holds(relation))
                 .cloned()
                 .collect(),
         }
@@ -139,11 +139,8 @@ impl Comparison {
         let relations = union
             .relations()
             .map(|relation| {
-                let presence = Presence::of(
-                    before.relations().any(|r| r == relation),
-                    after.relations().any(|r| r == relation),
-                )
-                .expect("every union relation comes from one of the two versions");
+                let presence = Presence::of(before.holds(relation), after.holds(relation))
+                    .expect("every union relation comes from one of the two versions");
                 (relation.clone(), presence)
             })
             .collect();

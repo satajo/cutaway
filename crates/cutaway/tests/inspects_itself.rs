@@ -64,10 +64,10 @@ fn drawn_name(view: &BoundaryView, box_id: &ElementId) -> String {
 }
 
 fn holds(graph: &ArchitectureGraph, container: &ElementId, content: &ElementId) -> bool {
-    graph.relations().any(|relation| {
-        relation.kind == RelationKind::Contains
-            && relation.from == *container
-            && relation.to == *content
+    graph.holds(&Relation {
+        from: container.clone(),
+        to: content.clone(),
+        kind: RelationKind::Contains,
     })
 }
 

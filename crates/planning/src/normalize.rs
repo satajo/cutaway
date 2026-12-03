@@ -165,7 +165,7 @@ fn concrete_forms(
     parents: &BTreeMap<ElementId, ElementId>,
 ) -> Vec<Relation> {
     let relation = stripped_relation(relation);
-    if base.relations().any(|concrete| *concrete == relation) {
+    if base.holds(&relation) {
         return vec![relation];
     }
     if relation.kind != RelationKind::DependsOn {

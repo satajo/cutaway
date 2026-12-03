@@ -105,6 +105,11 @@ impl ArchitectureGraph {
         self.relations.iter()
     }
 
+    #[must_use]
+    pub fn holds(&self, relation: &Relation) -> bool {
+        self.relations.contains(relation)
+    }
+
     /// Who witnessed the relation; empty for a containment, for a relation
     /// the graph does not hold, and for a dependency nobody witnessed.
     #[must_use]
@@ -212,6 +217,19 @@ mod tests {
                 relation: relation("a", "b")
             })
         );
+    }
+
+    #[test]
+    fn a_graph_holds_exactly_the_relations_added_and_not_retracted() {
+        let mut graph = graph_of(&["a", "b"]);
+        graph.add_relation(relation("a", "b")).unwrap();
+        graph.add_relation(dependency("b", "a")).unwrap();
+        graph.remove_relation(&dependency("b", "a")).unwrap();
+
+        assert!(graph.holds(&relation("a", "b")));
+        assert!(!graph.holds(&dependency("a", "b")));
+        assert!(!graph.holds(&relation("b", "a")));
+        assert!(!graph.holds(&dependency("b", "a")));
     }
 
     #[test]

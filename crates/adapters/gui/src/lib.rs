@@ -1205,7 +1205,7 @@ impl Session {
             self.status = Some("a boundary cannot depend on itself".to_owned());
             return;
         }
-        if self.graph.relations().any(|r| *r == relation) {
+        if self.graph.holds(&relation) {
             self.status = Some("that dependency already exists".to_owned());
             return;
         }
@@ -1413,7 +1413,7 @@ fn note_behind<'p>(
 fn edge_exists(scene: &Result<Scene, String>, relation: &Relation) -> bool {
     scene
         .as_ref()
-        .is_ok_and(|scene| scene.view.graph.relations().any(|r| r == relation))
+        .is_ok_and(|scene| scene.view.graph.holds(relation))
 }
 
 /// Which story the window tells: the architecture as it stands, or what

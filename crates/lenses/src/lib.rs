@@ -1264,7 +1264,7 @@ mod tests {
     }
 
     fn draws_edge(view: &BoundaryView, edge: &Relation) -> bool {
-        view.graph.relations().any(|relation| relation == edge)
+        view.graph.holds(edge)
     }
 
     /// . ⊃ {a ⊃ {a/lib ⊃ a/lib/util.rs, a/beside.rs},
